@@ -1008,7 +1008,7 @@ Panel {
       id: clientValue
       textFormat: Text.PlainText
       text: clientRow.row
-        ? root.formatMoney(clientRow.row.pricedApiEquivalentUsd) + " · " + root.formatTokens(clientRow.row.tokens) + " tok · " + (Number(clientRow.row.requests) || 0) + " req"
+        ? root.formatMoney(clientRow.row.pricedApiEquivalentUsd) + " · " + (clientRow.row.tokenUsageUnknown ? "≥ " + root.formatTokens(clientRow.row.tokens) + " known" : root.formatTokens(clientRow.row.tokens)) + " tok · " + (Number(clientRow.row.requests) || 0) + " req"
         : ""
       color: root.dim
       font.family: root.fontFamily

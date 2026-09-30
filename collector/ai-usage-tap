@@ -70,8 +70,28 @@ def account_label(value, keymap):
         return "key:sha256:" + hashlib.sha256(text.encode()).hexdigest()[:10]
     return value
 
+# The source envelope retains future accounting metadata, never transport credentials
+# or request/response payloads. Apply the exclusions at every nesting level.
+PRIVATE_FIELDS = frozenset({
+    "apikey", "apikeys", "authorization", "proxyauthorization", "accesstoken",
+    "refreshtoken", "idtoken", "token", "secret", "password", "credentials",
+    "headers", "requestheaders", "responseheaders", "cookie", "cookies", "setcookie",
+    "requestbody", "responsebody", "prompt", "messages",
+})
+
+def usage_envelope(value, keymap):
+    """`source` can hold a client or upstream key at any level (the event itself or a
+    terminal summary), so it is labelled exactly like the `account` column."""
+    if isinstance(value, dict):
+        return {key: account_label(item, keymap) if key == "source" and isinstance(item, str) else usage_envelope(item, keymap)
+                for key, item in value.items()
+                if key.lower().replace("_", "").replace("-", "") not in PRIVATE_FIELDS}
+    if isinstance(value, list):
+        return [usage_envelope(item, keymap) for item in value]
+    return value
+
 def project(rec, keymap):
-    """Slim, stable projection. Raw api_key and response headers are dropped."""
+    """Stable accounting columns plus a versioned, sanitized source envelope."""
     tb = rec.get("token_breakdown") or {}
     inp = tb.get("input") or {}
     out = tb.get("output") or {}
@@ -85,6 +105,12 @@ def project(rec, keymap):
     if isinstance(upstream, list):
         upstream = upstream[0] if upstream else None
     return {
+        "ledger_schema_version": 2,
+        "usage_event": usage_envelope(rec, keymap),
+        "correlation_id": rec.get("correlation_id"),
+        "attempt_number": rec.get("attempt_number"),
+        "retry_round": rec.get("retry_round"),
+        "terminal": usage_envelope(rec.get("terminal"), keymap),
         "upstream_request_id": upstream,
         "ts": rec.get("timestamp"),
         "via": "proxy",

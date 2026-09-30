@@ -201,6 +201,25 @@ def previous_version(model, models):
             best = (rank, key)
     return best[1] if best else None
 
+TOKEN_FIELDS = ("in_uncached", "cache_read", "cache_write", "out_total")
+
+def known_token_counts(row):
+    """Validated known subtotal, never a guessed full total for incomplete events."""
+    if row.get("ledger_schema_version") is not None:
+        if row.get("ledger_schema_version") != 2 or row.get("schema") not in (None, 2) or row.get("quality") not in (None, "complete"):
+            return dict.fromkeys(TOKEN_FIELDS, 0)
+        return {field: row[field] if type(row.get(field)) is int and row[field] >= 0 else 0
+                for field in TOKEN_FIELDS}
+    return {field: row.get(field) or 0 for field in TOKEN_FIELDS}
+
+def token_usage_known(row):
+    # Preserve legacy interpretation, but never turn absent v2 evidence into zero.
+    if row.get("ledger_schema_version") is None:
+        return True
+    return (row.get("ledger_schema_version") == 2 and row.get("schema") in (None, 2) and row.get("quality") in (None, "complete")
+            and all(isinstance(row.get(field), int) and not isinstance(row[field], bool) and row[field] >= 0
+                    for field in TOKEN_FIELDS))
+
 def resolve_price(model, models, prefixes=()):
     """Price-table row for a logged model id -> (entry, basis, source key).
 
@@ -272,7 +291,10 @@ def price_row(row, defaults, models, resolved=None):
 
     `priced` means a verified price (exact or alias). A lineage estimate is reported beside
     it as (estimated_usd, source model) and never enters api_equivalent_usd. `resolved`
-    is an optional per-call cache of model -> resolve_price()."""
+    is an optional per-call cache of model -> resolve_price(). Incomplete token evidence
+    (token_usage_known) is never priced: its known subtotal is not the full usage."""
+    if not token_usage_known(row):
+        return 0.0, None, False, None, None
     model = row.get("model")
     if resolved is None or model not in resolved:
         found = resolve_price(model, models, route_prefixes(defaults))
@@ -364,8 +386,10 @@ def base_model(model):
     return re.sub(r"-\d{8}$", "", (model or "").split(":", 1)[0])
 
 def fingerprint(row):
-    """Model plus the four token buckets. All-zero tuples carry no identity and never match."""
-    key = (base_model(row.get("model")),) + tuple(row.get(field) or 0 for field in ("in_uncached", "cache_read", "cache_write", "out_total"))
+    """Model plus known token buckets. Unknown and all-zero usage never match."""
+    if not token_usage_known(row):
+        return None
+    key = (base_model(row.get("model")),) + tuple(known_token_counts(row).values())
     return key if any(key[1:]) else None
 
 def matches_proxy(row, proxy_prints):
@@ -381,6 +405,20 @@ def matches_proxy(row, proxy_prints):
         return False
     del candidates[nearest]
     return True
+
+def observation_identity(row, shared=lambda value: value):
+    """Read-projection identity of one observation. A proxy attempt with telemetry is one
+    physical call: correlation plus positive attempt number, scoped by client and session
+    (one request may retry the same account). Older rows keep request/message identity."""
+    identity = row.get("attempt_id") or row.get("request_id") or row.get("upstream_request_id") or row.get("native_message_id")
+    number = row.get("attempt_number")
+    if row.get("via") == "proxy" and row.get("correlation_id") and type(number) is int and number > 0:
+        identity = ("proxy_attempt", shared(row.get("client")), shared(row.get("session_id")),
+                    row.get("correlation_id"), number)
+    if not identity:
+        return None
+    return (shared(row.get("provider")), shared(row.get("account")), shared(row.get("via")),
+            shared(row.get("session")) if row.get("native_message_id") else None, identity)
 
 def ledger_files(start=None, end=None):
     """Snapshot append-only partitions before either pass reads them.
@@ -412,6 +450,10 @@ def ledger_rows(files, day=None):
                     row = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if row.get("terminal") is not None:
+                    # Terminal summaries close a request; they are not physical calls.
+                    # Keep them in the ledger, outside usage totals and native joins.
+                    continue
                 if not day or local_day(row.get("ts")) == day:
                     yield row
 
@@ -441,8 +483,16 @@ def rows_for(day, keymap=None, *, start=None, end=None):
     # Multiple Claude assistant content blocks describe one provider message.
     # Keep its latest usage snapshot; equal token tuples alone are never identity.
     native_messages = {}
+    # A reimported proxy observation must not add a second fingerprint slot that could
+    # consume a distinct native observation before the final identity deduplication.
+    proxy_seen = set()
     for position, row in enumerate(ledger_rows(files, day)):
         if row.get("via") == "proxy":
+            identity = observation_identity(row, shared)
+            if identity is not None:
+                if identity in proxy_seen:
+                    continue
+                proxy_seen.add(identity)
             if row.get("upstream_request_id"):
                 proxy_ids.add(row["upstream_request_id"])
             print_key, instant = fingerprint(row), parse_ts(row.get("ts"))
@@ -454,6 +504,7 @@ def rows_for(day, keymap=None, *, start=None, end=None):
             previous = native_messages.get(key)
             if previous is None or (row.get("ts") or "") >= previous[0]:
                 native_messages[key] = (row.get("ts") or "", position)
+    del proxy_seen  # the second pass keeps its own identity set; do not hold both
     seen = set()
     selected = (row for position, row in enumerate(ledger_rows(files, day))
                 if not (row.get("via") == "direct" and row.get("native_message_id"))
@@ -472,10 +523,8 @@ def rows_for(day, keymap=None, *, start=None, end=None):
             if not row.get("account"):
                 # Without a join and without the signed-in identity the row cannot be placed.
                 row = dict(row, accounting_status="unreconciled_native")
-        identity = row.get("attempt_id") or row.get("request_id") or upstream or row.get("native_message_id")
-        if identity:
-            key = (shared(row.get("provider")), shared(row.get("account")), shared(row.get("via")),
-                   shared(row.get("session")) if row.get("native_message_id") else None, identity)
+        key = observation_identity(row, shared)
+        if key is not None:
             if key in seen: continue
             seen.add(key)
         label = credential_label(row.get("account"), keymap)
@@ -541,19 +590,22 @@ def rollup(defaults, models, days=30, projects=None):
         counter["marg_unknown"] += marginal is None
         # A row without billable tokens costs nothing at any price (failed probes, 404s):
         # only billable tokens without a verified price leave the API-equivalent unknown.
-        unverified = not priced and tokens > 0
-        counter["api_unknown"] += unverified
+        # Incomplete token evidence is not zero usage and leaves it unknown as well.
+        known = token_usage_known(row)
+        unverified = not priced and tokens > 0 and known
+        counter["api_unknown"] += unverified or not known
         if unverified and estimated is not None:
             counter["est_micro"] += round(estimated * 1e6)
             counter["est_requests"] += 1
         elif unverified:
             counter["unpriced_requests"] += 1
         counter["tokens"] += tokens
+        counter["token_usage_unknown"] += not known
         counter["requests"] += 1
         counter["failed"] += bool(row.get("failed"))
         counter["rate_limited"] += is_rate_limited(row)
-        for field in ("in_uncached", "cache_read", "cache_write", "out_total"):
-            counter[field] += row.get(field) or 0
+        for field, amount in known_token_counts(row).items():
+            counter[field] += amount
 
     def group_key(row, dim):
         if dim == "upstream":
@@ -570,7 +622,7 @@ def rollup(defaults, models, days=30, projects=None):
         selected = (("today", day == today), ("month", day.startswith(month + "-")),
                     ("last_24h", instant is not None and instant >= window_start))
         api, marginal, priced, estimated, source = price_row(row, defaults, models, resolved)
-        tokens = sum((row.get(field) or 0) for field in ("in_uncached", "cache_read", "cache_write", "out_total"))
+        tokens = sum(known_token_counts(row).values())
         if row.get("accounting_status") == "unreconciled_native":
             for name, chosen in selected:
                 if chosen:
@@ -624,10 +676,11 @@ def rollup(defaults, models, days=30, projects=None):
                   "requests": None if unresolved["requests"] else total["requests"], "failed": total["failed"],
                   "rate_limited": total["rate_limited"],
                   "counts": {field: total[field] for field in ("in_uncached", "cache_read", "cache_write", "out_total")},
-                  "tokens_total": None if unresolved["requests"] else total["tokens"], **amounts(total), "unpriced": dict(period["unpriced"]),
+                  "tokens_total": None if unresolved["requests"] or total["token_usage_unknown"] else total["tokens"],
+                  "token_usage_unknown": total["token_usage_unknown"], **amounts(total), "unpriced": dict(period["unpriced"]),
                   "estimated": {model: {"tokens": value["tokens"], "usd": value["micro"] / 1e6, "from": period["estimated_from"][model]}
                                 for model, value in sorted(period["estimated"].items())},
-                  "reconciliation": {"status": "partial" if unresolved["requests"] else "observations_only",
+                  "reconciliation": {"status": "partial" if unresolved["requests"] else "incomplete_usage" if total["token_usage_unknown"] else "observations_only",
                       "confirmed_tokens": total["tokens"], "confirmed_requests": total["requests"],
                       "unreconciled_native_observations": unresolved["requests"],
                       "unreconciled_native_token_observations": unresolved["tokens"]}}
@@ -645,6 +698,7 @@ def rollup(defaults, models, days=30, projects=None):
             entries = []
             for key, value in sorted(groups.items(), key=lambda item: (-item[1]["tokens"], item[0] if isinstance(item[0], tuple) else (item[0],))):
                 entry = {"name": key[1] if dim == "upstream" else key, **amounts(value), "tokens": value["tokens"],
+                         "token_usage_unknown": value["token_usage_unknown"],
                          "requests": value["requests"], "failed": value["failed"], "rate_limited": value["rate_limited"]}
                 if dim == "upstream":
                     entry["provider"] = key[0]
@@ -660,7 +714,7 @@ def rollup(defaults, models, days=30, projects=None):
     return {"generated": stamp(now),
             "today": project("today", today), "month": project("month", month), "last_24h": project("last_24h", today),
             "trend_scope": "confirmed_observations",
-            "trend": [{"date": day, **amounts(value), "tokens": value["tokens"]}
+            "trend": [{"date": day, **amounts(value), "tokens": value["tokens"], "token_usage_unknown": value["token_usage_unknown"]}
                       for day, value in sorted(per_day.items()) if day >= cutoff]}
 
 def main():
@@ -709,17 +763,20 @@ def main():
         k = project_of(r, rules) if args.by == "project" else (r.get(args.by) or "?")
         a = agg[k]
         a["attempts"] += 1
+        a["token_usage_unknown"] += not token_usage_known(r)
         a["ok"] += 0 if r.get("failed") else 1
-        for f in ("in_uncached", "cache_read", "cache_write", "out_total"):
-            a[f] += r.get(f) or 0
+        for field, amount in known_token_counts(r).items():
+            a[field] += amount
         api, marg, priced, est, source = price_row(r, defaults, models, resolved)
-        tok = sum((r.get(f) or 0) for f in ("in_uncached", "cache_read", "cache_write", "out_total"))
+        tok = sum(known_token_counts(r).values())
+        known = token_usage_known(r)
         a["api_cents"] += round(api * 100_000)   # integer-safe hundred-thousandths of a dollar
         a["marg_cents"] += round((marg or 0) * 100_000)
         a["marg_unknown"] += 1 if marg is None else 0
-        # Zero-token rows (failed probes) cost nothing at any price.
-        a["api_unknown"] += 1 if not priced and tok else 0
-        if not priced and tok:
+        # Zero-token rows (failed probes) cost nothing at any price; incomplete
+        # token evidence is not zero and leaves the API-equivalent unknown.
+        a["api_unknown"] += 1 if not priced and (tok or not known) else 0
+        if not priced and tok and known:
             # A flat-rate model (Ollama Cloud et al.) has an entry but no list
             # price on purpose — that is not an action item, so keep it out of
             # the "go add a price" list.
@@ -737,6 +794,7 @@ def main():
         totals["attempts"] += 1
 
     if args.json:
+        unknown_usage = sum(value["token_usage_unknown"] for value in agg.values())
         out = {
             "day": args.day, "by": args.by,
             "groups": {k: {**dict(v),
@@ -747,7 +805,8 @@ def main():
             # Subset of unpriced_models costed at an earlier version's list price; not verified.
             "estimated_models": {m: {"tokens": v["tokens"], "usd": v["cents"] / 100_000, "from": estimated_from[m]}
                                  for m, v in sorted(estimated.items())},
-            "reconciliation": {"status": "partial" if unreconciled else "observations_only",
+            "reconciliation": {"status": "partial" if unreconciled else "incomplete_usage" if unknown_usage else "observations_only",
+                               "unknown_token_observations": unknown_usage,
                                "unreconciled_native_observations": unreconciled,
                                "groups_scope": "confirmed_observations"},
         }
@@ -773,6 +832,8 @@ def main():
     for v in agg.values(): t.update(v)
     print(f"{'TOTAL':<16}{t['ok']:>6}{t['attempts']-t['ok']:>6}{t['in_uncached']:>12,}{t['cache_read']:>13,}"
           f"{t['cache_write']:>12,}{t['out_total']:>10,}{t['api_cents']/100_000:>10.2f}{t['marg_cents']/100_000:>9.2f}")
+    if any(v["token_usage_unknown"] for v in agg.values()):
+        print("* Token usage evidence is incomplete; displayed token amounts are known subtotals, not complete usage.")
     if any(v["marg_unknown"] for v in agg.values()):
         print("* Estimated additional cost is incomplete: account billing mode unknown; displayed amount is a known subtotal, not actual payments.")
     if estimated:

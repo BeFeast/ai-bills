@@ -33,15 +33,15 @@ export function usageCsv(ledgerPeriod: unknown, by: ExportDimension): { filename
   const period = (ledgerPeriod && typeof ledgerPeriod === 'object' ? ledgerPeriod : {}) as Row;
   const groups = Array.isArray(period[`by_${by}`]) ? period[`by_${by}`] as Row[] : [];
   const reconciliation = (period.reconciliation && typeof period.reconciliation === 'object' ? period.reconciliation : {}) as Row;
-  const evidence = text(reconciliation.status) === 'partial' ? 'partial: unreconciled native observations excluded' : 'confirmed observations';
+  const evidence = num(period.token_usage_unknown) ? 'incomplete token usage: known subtotals only' : text(reconciliation.status) === 'partial' ? 'partial: unreconciled native observations excluded' : 'confirmed observations';
   const label = text(period.period) === 'rolling_24h' ? `rolling-24h-${text(period.period_end).slice(0, 13).replace(/[:T]/g, '')}` : `${text(period.period)}-${text(period.date)}`;
   const header = [by, ...(by === 'upstream' ? ['provider'] : []), 'requests', 'failed', 'rate_limited', 'tokens', 'api_equivalent_usd', 'priced_api_equivalent_usd', 'pricing', 'period', 'period_start', 'period_end', 'evidence', 'estimated_api_equivalent_usd', 'estimated_from'];
   const lines = [header.map(csvCell).join(',')];
   for (const g of groups) {
     const api = num(g.api_equivalent_usd); const priced = num(g.priced_api_equivalent_usd); const estimated = num(g.estimated_api_equivalent_usd);
     lines.push([
-      by === 'account' || by === 'upstream' ? credentialSafeName(text(g.name)) : text(g.name), ...(by === 'upstream' ? [text(g.provider)] : []), num(g.requests) ?? 0, num(g.failed) ?? 0, num(g.rate_limited) ?? 0, num(g.tokens) ?? 0,
-      api === null ? '' : api.toFixed(6), priced === null ? '' : priced.toFixed(6), pricing(api, priced, estimated, num(g.unpriced_requests)),
+      by === 'account' || by === 'upstream' ? credentialSafeName(text(g.name)) : text(g.name), ...(by === 'upstream' ? [text(g.provider)] : []), num(g.requests) ?? 0, num(g.failed) ?? 0, num(g.rate_limited) ?? 0, num(g.token_usage_unknown) ? '' : num(g.tokens) ?? 0,
+      api === null ? '' : api.toFixed(6), priced === null ? '' : priced.toFixed(6), num(g.token_usage_unknown) ? 'incomplete usage' : pricing(api, priced, estimated, num(g.unpriced_requests)),
       text(period.period), text(period.period_start), text(period.period_end), evidence,
       estimated === null ? '' : estimated.toFixed(6), sources(g.estimated_from),
     ].map(csvCell).join(','));

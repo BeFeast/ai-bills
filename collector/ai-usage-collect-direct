@@ -56,7 +56,7 @@ def proxy_request_ids():
                     r = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if r.get("via") == "proxy" and r.get("upstream_request_id"):
+                if r.get("via") == "proxy" and r.get("terminal") is None and r.get("upstream_request_id"):
                     ids.add(r["upstream_request_id"])
     return ids
 

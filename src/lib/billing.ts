@@ -80,6 +80,7 @@ export type BillingLedgerGroup = {
   apiEquivalentUsd: Money;
   marginalUsd: Money;
   tokens: number;
+  tokenUsageUnknown?: number;
   requests: number;
 };
 
@@ -88,6 +89,7 @@ export type BillingLedgerPoint = {
   apiEquivalentUsd: Money;
   marginalUsd: Money;
   tokens: number;
+  tokenUsageUnknown?: number;
 };
 
 export type BillingLedger = {
@@ -95,7 +97,8 @@ export type BillingLedger = {
   requests: number;
   failed: number;
   tokens: { inUncached: number; cacheRead: number; cacheWrite: number; outTotal: number };
-  tokensTotal: number;
+  tokensTotal: number | null;
+  tokenUsageUnknown?: number;
   /** What today's tokens would cost at provider list prices. */
   apiEquivalentUsd: Money;
   /** Estimated additional usage cost, never evidence of an actual debit. */
@@ -446,6 +449,7 @@ function ledgerGroups(value: unknown): BillingLedgerGroup[] {
       apiEquivalentUsd: money(r!.api_equivalent_usd),
       marginalUsd: money(r!.marginal_usd),
       tokens: int(r!.tokens) ?? 0,
+      ...(int(r!.token_usage_unknown) ? { tokenUsageUnknown: int(r!.token_usage_unknown)! } : {}),
       requests: int(r!.requests) ?? 0,
     }))
     .filter((g) => g.name);
@@ -478,7 +482,8 @@ function parseLedger(value: unknown): BillingLedger | null {
       cacheWrite: int(tk.cache_write) ?? 0,
       outTotal: int(tk.out_total) ?? 0,
     },
-    tokensTotal: int(today.tokens_total) ?? 0,
+    tokensTotal: int(today.tokens_total),
+    ...(int(today.token_usage_unknown) ? { tokenUsageUnknown: int(today.token_usage_unknown)! } : {}),
     apiEquivalentUsd: money(today.api_equivalent_usd),
     marginalUsd: money(today.marginal_usd),
     byClient: ledgerGroups(today.by_client),
@@ -493,6 +498,7 @@ function parseLedger(value: unknown): BillingLedger | null {
         apiEquivalentUsd: money(r!.api_equivalent_usd),
         marginalUsd: money(r!.marginal_usd),
         tokens: int(r!.tokens) ?? 0,
+        ...(int(r!.token_usage_unknown) ? { tokenUsageUnknown: int(r!.token_usage_unknown)! } : {}),
       })),
   };
 }

@@ -239,7 +239,7 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
     return <div className="rank-col" key={label}>
       <h3 className="t-h3">{label}</h3>
       {rows.map((r,i) => <div className="rank-row" key={r.name}>
-        <div className="rank-row__top"><span className="rank-row__name"><span className="rank-row__pos">{String(i+1).padStart(2,'0')}</span>{r.name}</span><strong className="rank-row__tokens">{fmtTokens(r.tokens)}</strong></div>
+        <div className="rank-row__top"><span className="rank-row__name"><span className="rank-row__pos">{String(i+1).padStart(2,'0')}</span>{r.name}</span><strong className="rank-row__tokens">{r.tokenUsageUnknown ? `≥ ${fmtTokens(r.tokens)} (known)` : fmtTokens(r.tokens)}</strong></div>
         <Progress value={r.tokens/max*100} label={`${r.name} share of the largest ${label.toLowerCase()} entry`} />
         <span className="t-small">{r.requests.toLocaleString()} requests · {groupPrice(r)}</span>
       </div>)}
@@ -258,7 +258,7 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
     {view === 'details' ? <TileGrid>
       <StatTile label="Active subscriptions" value={<>{data.summary.activeSubscriptionCount}{data.summary.subscriptionCountComplete === false ? '+' : ''}</>} note={data.summary.subscriptionCountComplete ? 'Plans and accounts' : 'Some plan statuses need checking'} onClick={() => onView('subscriptions')} />
       <StatTile label="Subscription cost / month" value={`${data.summary.unknownPriceCount && data.summary.knownMonthlyCosts.length ? '≥ ' : ''}${costs}${data.summary.monthlyCostEvidence === 'estimated' ? ' est.' : ''}`} note={data.summary.unknownPriceCount ? `${data.summary.unknownPriceCount} prices still need checking` : data.summary.monthlyCostEvidence === 'estimated' ? 'Includes estimated plan prices' : 'Recurring plan prices'} onClick={() => onView('subscriptions')} />
-      <StatTile label={`If paid by API · ${month}`} value={data.usage.tokens === null ? (confirmedSubset && api !== null ? `≥ ${fmtMoney(api)}` : 'Usage unavailable') : api === null ? 'Pricing incomplete' : apiValue} note={confirmedSubset ? `Confirmed subset · ≥ ${fmtTokens(confirmedTokens ?? 0)} tokens; native observations may overlap` : data.usage.reconciliation?.status === 'partial' ? 'Native observations may overlap; see confirmed subtotal' : data.usage.tokens === null ? 'Monthly usage has not been imported' : estimatedApi !== null ? `Verified prices + ~estimated from earlier versions${noPriceModels.length ? `; ${noPriceModels.length} models unpriced` : ''}` : partialApi ? 'Known prices; some models unpriced' : `${fmtTokens(data.usage.tokens)} tokens measured`} onClick={() => onView('usage')} />
+      <StatTile label={`If paid by API · ${month}`} value={data.usage.tokens === null ? (confirmedSubset && api !== null ? `≥ ${fmtMoney(api)}` : 'Usage unavailable') : api === null ? 'Pricing incomplete' : apiValue} note={confirmedSubset ? `Confirmed subset · ≥ ${fmtTokens(confirmedTokens ?? 0)} tokens; ${data.usage.reconciliation?.status === 'incomplete_usage' ? 'some attempts have incomplete token evidence' : 'native observations may overlap'}` : data.usage.reconciliation?.status === 'partial' ? 'Native observations may overlap; see confirmed subtotal' : data.usage.tokens === null ? 'Monthly usage has not been imported' : estimatedApi !== null ? `Verified prices + ~estimated from earlier versions${noPriceModels.length ? `; ${noPriceModels.length} models unpriced` : ''}` : partialApi ? 'Known prices; some models unpriced' : `${fmtTokens(data.usage.tokens)} tokens measured`} onClick={() => onView('usage')} />
       <StatTile label="Next renewal / expiry" value={upcoming[0] ? date(nextDate(upcoming[0]) || upcoming[0].endsAt) : 'Dates need checking'} note={upcoming[0] ? `${upcoming[0].provider} · ${upcoming[0].label}` : 'Open billing beside each plan'} onClick={() => onView('subscriptions')} />
     </TileGrid> : null}
 
@@ -309,7 +309,7 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
                 <span className="mono-faint">{c.requests.toLocaleString()} requests</span>
                 <strong className="spend-row__amount">{spendAmount(c, amount)}</strong>
               </div>
-              <span className="t-small">{amount === null ? 'excluded from subtotal' : `${priced > 0 ? (amount / priced * 100).toFixed(1) : '0.0'}% of verified cost`} · {fmtTokens(c.tokens)} tokens · {c.name}</span>
+              <span className="t-small">{amount === null ? 'excluded from subtotal' : `${priced > 0 ? (amount / priced * 100).toFixed(1) : '0.0'}% of verified cost`} · {c.tokenUsageUnknown ? `≥ ${fmtTokens(c.tokens)} known` : fmtTokens(c.tokens)} tokens · {c.name}</span>
               {c.estimatedApiEquivalentUsd != null ? <span className="t-small"><EstimateBadge amount={c.estimatedApiEquivalentUsd} title={estimateSource(c.name, c.estimatedFrom)} /> not in the verified amount{c.unpricedRequests ? ` · ${c.unpricedRequests.toLocaleString()} requests unpriced` : ''}</span> : null}
             </Panel>;
           })}</div>
@@ -320,6 +320,7 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
 
     {view === 'overview' || view === 'usage' ? <Card title="Who uses the most?" subtitle={`${month} · ${usageSubtitle}`} actions={view === 'overview' ? <Button variant="secondary" size="sm" onClick={() => onView('usage')}>Usage details →</Button> : null}>
       <div className="stack stack--loose">
+        {data.usage.reconciliation?.status === 'incomplete_usage' ? <Notice tone="info" role="status">Token usage is incomplete: some attempts have incomplete token evidence. Rankings show known subtotals; complete token and cost totals remain unknown.</Notice> : null}
         {data.usage.reconciliation?.status === 'partial' ? <Notice tone="info" role="status">Combined usage is unknown: {data.usage.reconciliation.nativeObservations?.toLocaleString()} native observations may overlap with proxy traffic. Rankings below show the confirmed subtotal of {fmtTokens(data.usage.reconciliation.confirmedTokens ?? 0)} tokens and {data.usage.reconciliation.confirmedRequests?.toLocaleString()} requests. No repeated observations are added to that subtotal.</Notice> : null}
         <div className="rank-grid">
           {data.usage.byProject?.length ? rankColumn('By project', data.usage.byProject) : null}

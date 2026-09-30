@@ -15,6 +15,7 @@
       "out_total": 25
     },
     "tokens_total": null,
+    "token_usage_unknown": 0,
     "api_equivalent_usd": null,
     "priced_api_equivalent_usd": 0.000112,
     "estimated_api_equivalent_usd": 2.00004,
@@ -52,6 +53,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000079,
+        "token_usage_unknown": 0,
         "requests": 5,
         "failed": 1,
         "rate_limited": 1,
@@ -67,6 +69,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 15,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -79,6 +82,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 14,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -91,6 +95,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 13,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -105,6 +110,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 1000010,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0,
@@ -120,6 +126,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 101,
+        "token_usage_unknown": 0,
         "requests": 6,
         "failed": 1,
         "rate_limited": 1
@@ -132,6 +139,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 10,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -146,6 +154,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000093,
+        "token_usage_unknown": 0,
         "requests": 6,
         "failed": 1,
         "rate_limited": 1,
@@ -161,6 +170,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 28,
+        "token_usage_unknown": 0,
         "requests": 2,
         "failed": 0,
         "rate_limited": 0
@@ -175,6 +185,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000117,
+        "token_usage_unknown": 0,
         "requests": 7,
         "failed": 1,
         "rate_limited": 1,
@@ -191,6 +202,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 4,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0,
@@ -206,6 +218,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000117,
+        "token_usage_unknown": 0,
         "requests": 7,
         "failed": 1,
         "rate_limited": 1,
@@ -223,6 +236,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 4,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0,
@@ -239,6 +253,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000106,
+        "token_usage_unknown": 0,
         "requests": 7,
         "failed": 1,
         "rate_limited": 1,
@@ -254,6 +269,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 15,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -275,6 +291,7 @@
       "out_total": 25
     },
     "tokens_total": null,
+    "token_usage_unknown": 0,
     "api_equivalent_usd": null,
     "priced_api_equivalent_usd": 0.000112,
     "estimated_api_equivalent_usd": 2.00004,
@@ -312,6 +329,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000079,
+        "token_usage_unknown": 0,
         "requests": 5,
         "failed": 1,
         "rate_limited": 1,
@@ -327,6 +345,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 15,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -339,6 +358,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 14,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -351,6 +371,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 13,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -365,6 +386,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 1000010,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0,
@@ -380,6 +402,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 101,
+        "token_usage_unknown": 0,
         "requests": 6,
         "failed": 1,
         "rate_limited": 1
@@ -392,6 +415,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 10,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -406,6 +430,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000093,
+        "token_usage_unknown": 0,
         "requests": 6,
         "failed": 1,
         "rate_limited": 1,
@@ -421,6 +446,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 28,
+        "token_usage_unknown": 0,
         "requests": 2,
         "failed": 0,
         "rate_limited": 0
@@ -435,6 +461,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000117,
+        "token_usage_unknown": 0,
         "requests": 7,
         "failed": 1,
         "rate_limited": 1,
@@ -451,6 +478,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 4,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0,
@@ -466,6 +494,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000117,
+        "token_usage_unknown": 0,
         "requests": 7,
         "failed": 1,
         "rate_limited": 1,
@@ -483,6 +512,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 4,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0,
@@ -499,6 +529,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000106,
+        "token_usage_unknown": 0,
         "requests": 7,
         "failed": 1,
         "rate_limited": 1,
@@ -514,6 +545,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 15,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -535,6 +567,7 @@
       "out_total": 25
     },
     "tokens_total": null,
+    "token_usage_unknown": 0,
     "api_equivalent_usd": null,
     "priced_api_equivalent_usd": 0.000112,
     "estimated_api_equivalent_usd": 2.00004,
@@ -573,6 +606,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000079,
+        "token_usage_unknown": 0,
         "requests": 5,
         "failed": 1,
         "rate_limited": 1,
@@ -588,6 +622,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 15,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -600,6 +635,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 14,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -612,6 +648,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 13,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -626,6 +663,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 1000010,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0,
@@ -641,6 +679,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 101,
+        "token_usage_unknown": 0,
         "requests": 6,
         "failed": 1,
         "rate_limited": 1
@@ -653,6 +692,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 10,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -667,6 +707,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000093,
+        "token_usage_unknown": 0,
         "requests": 6,
         "failed": 1,
         "rate_limited": 1,
@@ -682,6 +723,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 28,
+        "token_usage_unknown": 0,
         "requests": 2,
         "failed": 0,
         "rate_limited": 0
@@ -696,6 +738,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000117,
+        "token_usage_unknown": 0,
         "requests": 7,
         "failed": 1,
         "rate_limited": 1,
@@ -712,6 +755,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 4,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0,
@@ -727,6 +771,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000117,
+        "token_usage_unknown": 0,
         "requests": 7,
         "failed": 1,
         "rate_limited": 1,
@@ -744,6 +789,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 4,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0,
@@ -760,6 +806,7 @@
         "unpriced_requests": 1,
         "marginal_usd": null,
         "tokens": 1000106,
+        "token_usage_unknown": 0,
         "requests": 7,
         "failed": 1,
         "rate_limited": 1,
@@ -775,6 +822,7 @@
         "unpriced_requests": 0,
         "marginal_usd": null,
         "tokens": 15,
+        "token_usage_unknown": 0,
         "requests": 1,
         "failed": 0,
         "rate_limited": 0
@@ -790,7 +838,8 @@
       "estimated_api_equivalent_usd": null,
       "unpriced_requests": 0,
       "marginal_usd": null,
-      "tokens": 3
+      "tokens": 3,
+      "token_usage_unknown": 0
     },
     {
       "date": "2026-11-01",
@@ -799,7 +848,8 @@
       "estimated_api_equivalent_usd": 2.00004,
       "unpriced_requests": 1,
       "marginal_usd": null,
-      "tokens": 1000121
+      "tokens": 1000121,
+      "token_usage_unknown": 0
     }
   ]
 }
