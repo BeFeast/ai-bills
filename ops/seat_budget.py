@@ -157,7 +157,14 @@ def observations(snapshot, now, inventory):
         for name, field in (('5h', 'five_hour'), ('7d', 'seven_day')):
             item = data.get(field)
             if isinstance(item, dict):
-                add(name, item.get('utilization'), item.get('resets_at'))
+                # A fresh, unused rolling window has no reset until first use.
+                # Keep that evidence explicit rather than inventing a reset.
+                if (name == '5h' and finite(item.get('utilization'))
+                        and item['utilization'] == 0 and 'resets_at' in item
+                        and item['resets_at'] is None):
+                    buckets[name] = (0, None)
+                else:
+                    add(name, item.get('utilization'), item.get('resets_at'))
         limits = data.get('limits')
         for item in limits if isinstance(limits, list) else []:
             if not isinstance(item, dict) or item.get('kind') != 'weekly_scoped':
@@ -248,6 +255,11 @@ def ingest(state, obs, now):
     for account, entry in obs.items():
         for bucket, (used, reset) in entry['buckets'].items():
             key = account + '|' + bucket
+            if bucket == '5h' and used == 0 and reset is None:
+                # Idle evidence ends the old window, including any old latch.
+                for field in ('series', 'archive', 'latch'):
+                    state[field].pop(key, None)
+                continue
             series = state['series'].get(key)
             reset = round(reset / 60) * 60
             if series and abs(series['reset'] - reset) > 120:
@@ -405,6 +417,8 @@ def evaluate(raw_state, obs, inventory, dead, now):
     for account, entry in sorted(obs.items()):
         for bucket in sorted(entry['buckets']):
             key = account + '|' + bucket
+            if bucket == '5h' and entry['buckets'][bucket] == (0, None):
+                continue
             series = state['series'][key]
             scope = '5h' if bucket == '5h' else 'weekly'
             fire, exhausted, text = assess(bucket, series, state, key, now)

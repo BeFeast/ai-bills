@@ -397,6 +397,47 @@ class CliTests(unittest.TestCase):
         self.assertIn('BLIND', result['scopes']['5h']['message'])
         self.assertTrue(result['pool']['brake'])
 
+    def test_idle_five_hour_on_weekly_exhausted_seat_preserves_up_and_weekly_crit(self):
+        # Real upstream shape: an unused rolling window has an explicit null
+        # reset, including on a seat whose weekly allowance is exhausted.
+        self.snap['claude_usage']['seat-b']['data']['five_hour'] = {
+            'utilization': 0.0, 'resets_at': None}
+        key = 'seat-b|5h'
+        reset = self.now + 3600
+        self.state['series'][key] = {'reset': reset, 'pts': [[self.now - 300, 1]]}
+        self.state['latch'][key] = {'reset': reset, 'text': 'old window exhausted',
+                                   'quiet': 0, 'since': self.now - 300}
+        self.write()
+        before = (self.directory / 'state.json').read_bytes()
+        result = self.run_cli('check-claude-fastburn', extra=('--dry-run', '--json'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        verdict = json.loads(result.stdout)
+        self.assertEqual(verdict['scopes']['5h']['status'], 'up')
+        self.assertEqual(verdict['scopes']['weekly']['status'], 'down')
+        self.assertIn('CRIT runway', verdict['scopes']['weekly']['message'])
+        self.assertTrue(verdict['pool']['brake'])
+        self.assertEqual(before, (self.directory / 'state.json').read_bytes())
+        obs = seat.observations(self.snap, self.now + 1, self.inventory)
+        state, _ = seat.evaluate(self.state, obs, self.inventory, set(), self.now)
+        self.assertNotIn(key, state['series'])
+        self.assertNotIn(key, state['latch'])
+        # An idle seat with weekly allowance can serve; no fabricated reset.
+        obs['seat-b']['buckets']['7d'] = (.5, self.now + 3600)
+        self.assertIn('seat-b', seat.serving_accounts(self.inventory, obs, set()))
+        self.assertEqual(obs['seat-b']['buckets']['5h'], (0, None))
+
+    def test_invalid_five_hour_does_not_masquerade_as_idle(self):
+        for bucket in ({'utilization': 1, 'resets_at': None},
+                       {'utilization': False, 'resets_at': None},
+                       {'utilization': 0},
+                       {'utilization': 0, 'resets_at': 'invalid'},
+                       {'utilization': 0, 'resets_at': iso(self.now - 1)}):
+            with self.subTest(bucket=bucket):
+                self.snap['claude_usage']['seat-b']['data']['five_hour'] = bucket
+                obs = seat.observations(self.snap, self.now + 1, self.inventory)
+                _, verdict = seat.evaluate(self.state, obs, self.inventory, set(), self.now)
+                self.assertIn('BLIND', verdict['scopes']['5h']['message'])
+
     def test_alert_persists_history_and_skips_unconfigured_push(self):
         result = self.run_cli('check-claude-fastburn', extra=('--json',))
         self.assertEqual(result.returncode, 0, result.stderr)
