@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+"""Explicitly configured Claude seat alert; see docs/seat-alerts.md."""
+from seat_budget import alert_main
+
+if __name__ == '__main__':
+    raise SystemExit(alert_main())

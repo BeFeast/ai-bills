@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Fail-open PreToolUse gate for Agent/Task; see docs/seat-alerts.md."""
+import signal
+import sys
+
+
+def fail_open(_signum, _frame):
+    raise TimeoutError('hook startup deadline')
+
+
+if __name__ == '__main__':
+    try:
+        # Arm before shared-module imports; hook_main preserves the time left.
+        signal.signal(signal.SIGALRM, fail_open)
+        signal.setitimer(signal.ITIMER_REAL, 1)
+        from seat_budget import hook_main
+        result = hook_main()
+    except Exception:
+        print('runway hook fail-open: module unavailable or startup deadline exceeded', file=sys.stderr)
+        result = 0
+    finally:
+        if hasattr(signal, 'setitimer'):
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    raise SystemExit(result)
