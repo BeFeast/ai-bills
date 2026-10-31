@@ -432,6 +432,12 @@ def rows_for(day, keymap=None, *, start=None, end=None):
     # carries selected account/attempt metadata. Do not merge separate attempts.
     proxy_ids = set()
     proxy_prints = collections.defaultdict(list)
+    # Parsed rows own separate copies of repeated metadata. Share only the
+    # strings retained in reconciliation keys, within this report's lifetime.
+    strings = {}
+    def shared(value):
+        return strings.setdefault(value, value) if isinstance(value, str) else value
+
     # Multiple Claude assistant content blocks describe one provider message.
     # Keep its latest usage snapshot; equal token tuples alone are never identity.
     native_messages = {}
@@ -441,9 +447,10 @@ def rows_for(day, keymap=None, *, start=None, end=None):
                 proxy_ids.add(row["upstream_request_id"])
             print_key, instant = fingerprint(row), parse_ts(row.get("ts"))
             if print_key and instant:
+                print_key = (shared(print_key[0]),) + print_key[1:]
                 proxy_prints[print_key].append(instant)
         if row.get("via") == "direct" and row.get("native_message_id"):
-            key = (row.get("client"), row.get("session"), row["native_message_id"])
+            key = (shared(row.get("client")), shared(row.get("session")), row["native_message_id"])
             previous = native_messages.get(key)
             if previous is None or (row.get("ts") or "") >= previous[0]:
                 native_messages[key] = (row.get("ts") or "", position)
@@ -467,7 +474,8 @@ def rows_for(day, keymap=None, *, start=None, end=None):
                 row = dict(row, accounting_status="unreconciled_native")
         identity = row.get("attempt_id") or row.get("request_id") or upstream or row.get("native_message_id")
         if identity:
-            key = (row.get("provider"), row.get("account"), row.get("via"), row.get("session") if row.get("native_message_id") else None, identity)
+            key = (shared(row.get("provider")), shared(row.get("account")), shared(row.get("via")),
+                   shared(row.get("session")) if row.get("native_message_id") else None, identity)
             if key in seen: continue
             seen.add(key)
         label = credential_label(row.get("account"), keymap)
