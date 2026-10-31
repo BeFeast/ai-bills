@@ -1,0 +1,2 @@
+{"ts":"2026-09-01T12:00:00Z","via":"proxy","model":"priced","client":"old","account":"fixture","in_uncached":999}
+{"ts":"2026-09-30T21:55:00Z","via":"proxy","model":"priced","client":"boundary","account":"fixture","upstream_request_id":"boundary","in_uncached":10,"out_total":2}

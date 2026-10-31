@@ -1,0 +1,11 @@
+{"ts":"2026-10-01T12:00:00Z","via":"proxy","model":"priced","client":"trend","account":"fixture","in_uncached":100,"out_total":10,"billing_mode":"metered"}
+{"ts":"2026-10-31T08:00:00Z","via":"proxy","model":"priced","client":"outside24","account":"fixture","in_uncached":1,"out_total":2}
+{"ts":"2026-10-31T21:59:00Z","via":"direct","model":"priced","client":"native","session":"fixture","native_message_id":"overlap","in_uncached":50,"out_total":5}
+{"ts":"2026-10-31T22:01:00Z","via":"proxy","model":"priced","client":"proxy","account":"fixture","request_id":"proxy-one","upstream_request_id":"upstream-one","in_uncached":50,"out_total":5,"billing_mode":"included"}
+{"ts":"2026-10-31T22:01:00Z","via":"proxy","model":"priced","client":"proxy","account":"fixture","request_id":"proxy-one","upstream_request_id":"upstream-one","in_uncached":50,"out_total":5,"billing_mode":"included"}
+{"ts":"2026-10-31T22:02:00Z","via":"direct","model":"priced","client":"native","upstream_request_id":"upstream-one","in_uncached":99}
+{"ts":"2026-10-31T22:03:00Z","via":"direct","model":"priced","client":"native","session":"fixture","native_message_id":"partial","in_uncached":4,"out_total":1}
+{"ts":"2026-10-31T22:04:00Z","via":"direct","model":"priced","client":"native","session":"fixture","native_message_id":"partial","in_uncached":4,"out_total":3}
+{"ts":"2026-10-31T22:04:00Z","via":"direct","model":"priced","client":"native","session":"fixture","native_message_id":"partial","in_uncached":4,"out_total":7}
+{"ts":"2026-10-31T23:10:00Z","via":"direct","native_kind":"codex","model":"priced","client":"codex","account":"fixture","request_id":"codex","in_uncached":7,"cache_read":2,"cache_write":1,"out_total":3}
+this incomplete line must be ignored

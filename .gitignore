@@ -55,6 +55,10 @@ config.local.toml
 data/
 codex-profiles/
 *.jsonl
+# Synthetic rollup regression data (never copied from an operator ledger).
+!tests/fixtures/rollup/ledger-2026-09.jsonl
+!tests/fixtures/rollup/ledger-2026-10.jsonl
+!tests/fixtures/rollup/ledger-2026-11.jsonl
 payments.yml
 
 /node_modules
