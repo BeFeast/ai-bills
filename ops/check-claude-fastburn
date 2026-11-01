@@ -1,6 +1,20 @@
 #!/usr/bin/env python3
 """Explicitly configured Claude seat alert; see docs/seat-alerts.md."""
-from seat_budget import alert_main
+import signal
+import sys
+
+
+def expired(_signum, _frame):
+    raise TimeoutError('alert startup deadline')
 
 if __name__ == '__main__':
+    try:
+        signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, 10)
+        from seat_budget import alert_main
+    except Exception:
+        print('seat alert: module unavailable or startup deadline exceeded', file=sys.stderr)
+        raise SystemExit(2)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
     raise SystemExit(alert_main())

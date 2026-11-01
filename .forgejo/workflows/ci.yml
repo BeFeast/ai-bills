@@ -1,5 +1,5 @@
 # Continuous checks for every pull request and for main. Runs on the org runner's
-# `docker` label (node:22-bookworm, which also ships python3). Deployment is not
+# `docker` + `heavy` labels (node:22-bookworm, which also ships python3). Deployment is not
 # part of this workflow: live changes still go through an approved package.
 name: ci
 on:
@@ -8,19 +8,20 @@ on:
     branches: [main]
 jobs:
   checks:
-    runs-on: docker
+    runs-on: [docker, heavy]
     steps:
       - uses: https://code.forgejo.org/actions/checkout@v4
       - name: Install Node dependencies (lockfile contract)
-        run: npm ci --no-audit --no-fund
+        run: nice -n 19 npm ci --no-audit --no-fund
       - name: Typecheck
-        run: npm run typecheck
+        run: nice -n 19 npm run typecheck
       - name: Unit tests
-        run: npx vitest run
+        run: nice -n 19 npx vitest run --maxWorkers=1 --no-file-parallelism
       - name: Production build
-        run: npm run build
+        run: nice -n 19 npm run build
       - name: Collector tests (uv, locked collector environment)
         run: |
+          renice 19 -p $$
           curl -LsSf https://astral.sh/uv/install.sh | sh
           export PATH="$HOME/.local/bin:$PATH"
           uv --version
@@ -29,5 +30,6 @@ jobs:
           done
       - name: Seat policy tests (offline synthetic fixtures)
         run: |
+          renice 19 -p $$
           export PATH="$HOME/.local/bin:$PATH"
           uv run --project collector --frozen python -m unittest discover -s tests -p 'test_seat_*.py'

@@ -284,7 +284,7 @@ def lsq_slope(points):
     return sum((p[0] - mx) * (p[1] - my) for p in points) / denominator if denominator else 0
 
 
-def burn_rate(state, key, hours, now):
+def burn_rate(state, key, hours, now, *, recover=False):
     """OLS on cumulative consumed quota, preserving demand across known resets.
 
     Require recent, sufficiently long, contiguous history. Unknown gaps, large
@@ -300,25 +300,31 @@ def burn_rate(state, key, hours, now):
     samples.sort()
     if len(samples) < 3 or not fresh(samples[-1][0], now):
         return None
-    if samples[-1][0] - samples[0][0] < MIN_SPAN[hours]:
-        return None
     cumulative = 0.0
     points = [[samples[0][0], cumulative]]
     for before, after in zip(samples, samples[1:]):
         elapsed = after[0] - before[0]
-        if not 0 < elapsed <= 20 * 60:
-            return None
-        if abs(after[2] - before[2]) > 120:
-            if not before[0] < before[2] <= after[0] + 120:
+        changed = abs(after[2] - before[2]) > 120
+        discontinuity = (not 0 < elapsed <= 20 * 60
+                         or (changed and not before[0] < before[2] <= after[0] + 120)
+                         or (not changed and after[1] < before[1] - .15))
+        if discontinuity:
+            if not recover:
                 return None
+            # Alert estimates may warm up on the contiguous suffix. Never fit
+            # across missing evidence or invent consumption inside a gap.
+            cumulative = 0.0
+            points = [[after[0], cumulative]]
+            continue
+        if changed:
             # Consumption after reset is visible; do not invent the unseen tail.
             delta = after[1]
         else:
             delta = after[1] - before[1]
-            if delta < -.15:
-                return None
         cumulative += max(0, delta)
         points.append([after[0], cumulative])
+    if len(points) < 3 or points[-1][0] - points[0][0] < MIN_SPAN[hours]:
+        return None
     return max(0.0, lsq_slope(points) * 3600)
 
 
@@ -329,7 +335,7 @@ def weekly_metrics(state, obs, now):
         if not weekly:
             continue
         used, reset = weekly
-        rates = {str(h): burn_rate(state, account + '|7d', h, now) for h in WINDOWS}
+        rates = {str(h): burn_rate(state, account + '|7d', h, now, recover=True) for h in WINDOWS}
         etas = {h: exhaustion_time(entry['fetched'], 1 - used, rate) for h, rate in rates.items()}
         fable = entry['buckets'].get('7d-fable')
         result[account] = {
@@ -339,7 +345,7 @@ def weekly_metrics(state, obs, now):
     return result
 
 
-def runway(state, obs, inventory, dead, now):
+def runway(state, obs, inventory, dead, now, *, recover=False):
     """The gate is independent of alert latches and uses the specified strict brake."""
     unknown = {'known': False, 'brake': False}
     if set(obs) != set(inventory) or dead or any(a.get('status') != 'active' for a in inventory.values()):
@@ -355,7 +361,7 @@ def runway(state, obs, inventory, dead, now):
                 or entry['buckets']['7d'][0] < series['pts'][-1][1] - .15):
             return {**unknown, 'reason': 'history missing, stale or reset mismatch'}
         for h in WINDOWS:
-            rates[str(h)].append(burn_rate(state, account + '|7d', h, now))
+            rates[str(h)].append(burn_rate(state, account + '|7d', h, now, recover=recover))
     totals = {h: sum(values) if all(v is not None for v in values) else None for h, values in rates.items()}
     remaining = sum(1 - entry['buckets']['7d'][0] for entry in obs.values())
     next_reset = min(entry['buckets']['7d'][1] for entry in obs.values())
@@ -377,7 +383,7 @@ def assess(bucket, series, state, key, now):
     pts, reset = series['pts'], series['reset']
     last, used = pts[-1]
     if used >= 1:
-        return False, True, f'{used * 100:.0f}% exhausted, resets {local_time(reset)}'
+        return False, True, f'{bucket} {used * 100:.0f}% exhausted, resets {local_time(reset)}'
     if bucket == '5h':
         look = [p for p in pts if p[0] >= now - 1800]
         if len(look) < 3 or look[-1][0] - look[0][0] < 900 or used < .4:
@@ -392,7 +398,7 @@ def assess(bucket, series, state, key, now):
                                     f'-> 100% at {local_time(hit)}, reset {local_time(reset)} '
                                     f'(locked ~{lockout // 60:.0f} min)')
         return False, False, ''
-    rates = {h: burn_rate(state, key, h, now) for h in WINDOWS}
+    rates = {h: burn_rate(state, key, h, now, recover=True) for h in WINDOWS}
     why, eta_parts = [], []
     for h, rate in rates.items():
         hit = exhaustion_time(last, 1 - used, rate)
@@ -414,6 +420,7 @@ def evaluate(raw_state, obs, inventory, dead, now):
     serving = serving_accounts(inventory, obs, dead)
     alerts = {'5h': [], 'weekly': []}
     notes = {'5h': [], 'weekly': []}
+    alerted_accounts = set()
     for account, entry in sorted(obs.items()):
         for bucket in sorted(entry['buckets']):
             key = account + '|' + bucket
@@ -429,27 +436,42 @@ def evaluate(raw_state, obs, inventory, dead, now):
             others = serving - {account}
             if scope == '5h' and fire and others and fire < 600:
                 fire = False
-            if fire or (scope == '5h' and exhausted and (latch or not others)):
+            if fire or (exhausted and (scope == 'weekly' or latch or not others)):
                 state['latch'][key] = {'reset': series['reset'], 'text': text, 'quiet': 0,
                                        'since': latch['since'] if latch else now}
-            elif latch and scope == 'weekly' and exhausted:
-                del state['latch'][key]
             elif latch and scope == 'weekly':
                 latch['quiet'] += 1
                 if latch['quiet'] >= 6:
                     del state['latch'][key]
             active = state['latch'].get(key)
             if active:
-                severity = 'WARN' if others else 'CRIT'
+                # Weekly forecasts are advisory; exhaustion and the aggregate
+                # runway calculation are the actionable weekly failures.
+                severity = ('CRIT' if exhausted else 'WARN') if scope == 'weekly' else ('WARN' if others else 'CRIT')
                 description = text if fire or exhausted or scope == 'weekly' else active['text']
                 alerts[scope].append(f'{severity} {account}: {description} [since {local_time(active["since"])}]')
+                alerted_accounts.add(account)
             elif text:
                 notes[scope].append(f'{account}: {text}')
+    for account in sorted(inventory):
+        if '5h' in obs.get(account, {}).get('buckets', {}):
+            continue
+        active = state['latch'].get(account + '|5h')
+        if active:
+            severity = 'WARN' if serving - {account} else 'CRIT'
+            alerts['5h'].append(f'{severity} {account}: {active["text"]} '
+                                f'[retained until reset {local_time(active["reset"])}; '
+                                f'since {local_time(active["since"])}]')
+            alerted_accounts.add(account)
     metrics = weekly_metrics(state, obs, now)
     for account, item in metrics.items():
         if item['effective_fable_pp'] is not None:
             notes['weekly'].append(f'{account}: effective Fable {item["effective_fable_pp"]:.1f}pp (min of scoped left and ~2 x pool left)')
         rate = item['burn_per_hour']['24']
+        if account in alerted_accounts:
+            state['surplus'][account] = {'reset': item['reset'], 'active': False}
+            item['surplus'] = False
+            continue
         if rate is None:
             continue
         projected = max(0, item['remaining_pp'] - rate * 100 * (item['reset'] - now) / 3600)
@@ -462,7 +484,7 @@ def evaluate(raw_state, obs, inventory, dead, now):
         item['projected_remaining_pp'] = projected
         if active:
             notes['weekly'].append(f'SURPLUS {account}: projected {projected:.1f}pp left at reset {local_time(item["reset"])}')
-    pool = runway(state, obs, inventory, dead, now)
+    pool = runway(state, obs, inventory, dead, now, recover=True)
     if pool['known']:
         runs = ', '.join(f'{h}h burn runway {pool["runway_hours"][h]:.1f}h'
                          if pool['runway_hours'][h] is not None else f'{h}h burn runway unknown/no burn'
@@ -478,10 +500,16 @@ def evaluate(raw_state, obs, inventory, dead, now):
     out = {}
     for scope in ('5h', 'weekly'):
         parts = alerts[scope] + notes[scope]
-        out[scope] = {'status': 'down' if alerts[scope] else 'up',
+        down = bool(alerts[scope]) if scope == '5h' else any(a.startswith('CRIT ') for a in alerts[scope])
+        out[scope] = {'status': 'down' if down else 'up',
                       'message': ' | '.join(parts) or f'no {scope} fast burn; serving: {len(serving)}'}
-    if any('5h' not in entry['buckets'] for entry in obs.values()):
-        out['5h'] = {'status': 'down', 'message': 'BLIND: 5h bucket missing, invalid, or reset expired'}
+    missing = sorted(account for account in inventory if '5h' not in obs.get(account, {}).get('buckets', {}))
+    out['5h']['source_available'] = not missing
+    if missing:
+        message = '5h source unavailable: ' + ', '.join(missing) + ' (missing, invalid, or expired bucket; quota unknown)'
+        # Unknown is neither idle nor exhausted. Keep genuine alerts from the
+        # other observed accounts visible, including their DOWN status.
+        out['5h']['message'] = ' | '.join([message] + alerts['5h'] + notes['5h'])
     return state, {'scopes': out, 'accounts': metrics, 'pool': pool}
 
 
@@ -518,15 +546,17 @@ def push(config, scope, verdict):
     if not config.get('push_base') or not token_path:
         print(f'{scope}: push skipped (configure push_base and push_token_{scope})', file=sys.stderr)
         return
-    token = Path(token_path).read_text().strip()
-    if not token:
-        raise ValueError('empty push token')
-    query = urllib.parse.urlencode({'status': verdict['status'], 'msg': verdict['message'][:2000]})
-    url = config['push_base'].rstrip('/') + '/' + urllib.parse.quote(token, safe='') + '?' + query
     # Never include the exception URL (which contains a push credential) in logs.
     try:
-        with urllib.request.urlopen(url, timeout=5) as response:
-            response.read(1024)
+        # A socket timeout alone does not bound DNS or a trickling response.
+        with deadline(5):
+            token = Path(token_path).read_text().strip()
+            if not token:
+                raise ValueError('empty push token')
+            query = urllib.parse.urlencode({'status': verdict['status'], 'msg': verdict['message'][:2000]})
+            url = config['push_base'].rstrip('/') + '/' + urllib.parse.quote(token, safe='') + '?' + query
+            with urllib.request.urlopen(url, timeout=5) as response:
+                response.read(1024)
     except Exception:
         raise ValueError(f'{scope} push failed') from None
 
@@ -537,39 +567,51 @@ def parser(description):
     return result
 
 
+def alert_assessment(config, now):
+    """Bound local evidence work separately so both pushes retain their budget."""
+    with deadline(20):
+        inventory, obs, dead = inspect_snapshot(config, now)
+        try:
+            raw = read_json(config['state'])
+        except TimeoutError:
+            # A deadline is not missing/corrupt state: the one-shot alarm has
+            # fired, so continuing would be unbounded and could erase history.
+            raise
+        except (OSError, ValueError):
+            raw = {}
+        return evaluate(raw, obs, inventory, dead, now)
+
+
 def alert_main(argv=None):
     args_parser = parser('Claude 5h and weekly seat alerts (explicit JSON config)')
     args_parser.add_argument('--dry-run', action='store_true')
     args_parser.add_argument('--json', action='store_true')
     args = args_parser.parse_args(argv)
     try:
-        config = load_config(args.config)
+        with deadline(5):
+            config = load_config(args.config)
     except (OSError, ValueError, TypeError):
         print('invalid or missing seat alert configuration', file=sys.stderr)
         return 2
     now = time.time()
     try:
-        inventory, obs, dead = inspect_snapshot(config, now)
+        state, result = alert_assessment(config, now)
     except (OSError, ValueError, TypeError):
         result = {'scopes': {scope: {'status': 'down', 'message': 'BLIND: snapshot or account evidence unavailable, stale, or invalid'}
                              for scope in ('5h', 'weekly')}, 'pool': {'known': False, 'brake': False}, 'accounts': {}}
     else:
-        try:
-            raw = read_json(config['state'])
-        except (OSError, ValueError):
-            raw = {}
-        state, result = evaluate(raw, obs, inventory, dead, now)
         if not args.dry_run:
             try:
-                save_state(config['state'], state)
+                with deadline(5):
+                    save_state(config['state'], state)
             except (OSError, ValueError):
                 print('cannot save seat alert history', file=sys.stderr)
                 return 2
     if args.json:
-        print(json.dumps(result, allow_nan=False))
+        print(json.dumps(result, allow_nan=False), flush=True)
     else:
         for scope, verdict in result['scopes'].items():
-            print(f'[{scope}] {verdict["status"]}: {verdict["message"]}')
+            print(f'[{scope}] {verdict["status"]}: {verdict["message"]}', flush=True)
     failed = False
     if not args.dry_run:
         for scope, verdict in result['scopes'].items():
