@@ -445,8 +445,8 @@ def evaluate(raw_state, obs, inventory, dead, now):
                     del state['latch'][key]
             active = state['latch'].get(key)
             if active:
-                # Weekly forecasts are advisory; exhaustion and the aggregate
-                # runway calculation are the actionable weekly failures.
+                # Keep per-account severity in the text; weekly monitor status
+                # is decided separately from pool-wide evidence below.
                 severity = ('CRIT' if exhausted else 'WARN') if scope == 'weekly' else ('WARN' if others else 'CRIT')
                 description = text if fire or exhausted or scope == 'weekly' else active['text']
                 alerts[scope].append(f'{severity} {account}: {description} [since {local_time(active["since"])}]')
@@ -497,10 +497,13 @@ def evaluate(raw_state, obs, inventory, dead, now):
             notes['weekly'].insert(0, text)
     else:
         notes['weekly'].insert(0, 'runway unknown: ' + pool['reason'])
+    all_weekly_exhausted = bool(inventory) and all(
+        obs.get(account, {}).get('buckets', {}).get('7d', (None,))[0] == 1
+        for account in inventory)
     out = {}
     for scope in ('5h', 'weekly'):
         parts = alerts[scope] + notes[scope]
-        down = bool(alerts[scope]) if scope == '5h' else any(a.startswith('CRIT ') for a in alerts[scope])
+        down = bool(alerts[scope]) if scope == '5h' else pool['brake'] or all_weekly_exhausted
         out[scope] = {'status': 'down' if down else 'up',
                       'message': ' | '.join(parts) or f'no {scope} fast burn; serving: {len(serving)}'}
     missing = sorted(account for account in inventory if '5h' not in obs.get(account, {}).get('buckets', {}))

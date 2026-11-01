@@ -21,7 +21,7 @@ class AlertRegressionTests(unittest.TestCase):
             'pts': [[NOW + m * 60, .2] for m in range(-1440, 1, 5)]}
         return state, obs, inventory
 
-    def test_warning_is_up_but_exhaustion_is_critical_until_reset(self):
+    def test_single_weekly_exhaustion_stays_up_and_latched_until_reset(self):
         state, obs, inventory = self.healthy()
         key = 'seat-a|7d'
         reset = obs['seat-a']['buckets']['7d'][1]
@@ -35,7 +35,7 @@ class AlertRegressionTests(unittest.TestCase):
                 entry['fetched'] = now
             obs['seat-a']['buckets']['7d'] = (1, reset)
             state, result = seat.evaluate(state, obs, inventory, set(), now)
-            self.assertEqual(result['scopes']['weekly']['status'], 'down')
+            self.assertEqual(result['scopes']['weekly']['status'], 'up')
             self.assertIn('CRIT seat-a: 7d 100% exhausted', result['scopes']['weekly']['message'])
             self.assertIn(key, state['latch'])
         # A new window clears the exhausted latch even without useful burn history.
@@ -49,14 +49,52 @@ class AlertRegressionTests(unittest.TestCase):
         self.assertNotIn(key, state['latch'])
         self.assertEqual(result['scopes']['weekly']['status'], 'up')
 
-    def test_cold_start_exhaustion_for_pool_and_scoped_bucket(self):
+    def test_cold_start_single_weekly_or_scoped_exhaustion_stays_up(self):
         for bucket in ('7d', '7d-fable'):
             _, obs, inventory = self.healthy()
             obs['seat-a']['buckets'][bucket] = (1, NOW + 3600)
             state, result = seat.evaluate({}, obs, inventory, set(), NOW)
             self.assertIn('seat-a|' + bucket, state['latch'])
-            self.assertEqual(result['scopes']['weekly']['status'], 'down')
+            self.assertEqual(result['scopes']['weekly']['status'], 'up')
             self.assertIn(f'CRIT seat-a: {bucket} 100% exhausted', result['scopes']['weekly']['message'])
+
+    def test_all_canonical_weekly_accounts_exhausted_is_down_without_history(self):
+        for count in (1, 2, 3):
+            inventory = {f'seat-{n}': {'status': 'active'} for n in range(count)}
+            obs = {account: {'fetched': NOW, 'buckets': {'7d': (1, NOW + 3600)}}
+                   for account in inventory}
+            state, result = seat.evaluate({}, obs, inventory, set(), NOW)
+            self.assertFalse(result['pool']['known'])
+            self.assertFalse(result['pool']['brake'])
+            self.assertEqual(result['scopes']['weekly']['status'], 'down')
+            self.assertTrue(all(account + '|7d' in state['latch'] for account in inventory))
+            if count > 1:
+                obs['seat-0']['buckets']['7d'] = (.99, NOW + 3600)
+                _, result = seat.evaluate({}, obs, inventory, set(), NOW)
+                self.assertEqual(result['scopes']['weekly']['status'], 'up')
+
+    def test_both_fable_buckets_exhausted_alone_stay_up(self):
+        state, obs, inventory = self.healthy()
+        for entry in obs.values():
+            entry['buckets']['7d-fable'] = (1, NOW + 3600)
+        state, result = seat.evaluate(state, obs, inventory, set(), NOW)
+        self.assertFalse(result['pool']['brake'])
+        self.assertEqual(result['scopes']['weekly']['status'], 'up')
+        for account in inventory:
+            self.assertIn(f'CRIT {account}: 7d-fable 100% exhausted', result['scopes']['weekly']['message'])
+            self.assertIn(account + '|7d-fable', state['latch'])
+            self.assertFalse(result['accounts'][account]['surplus'])
+
+    def test_pool_runway_crit_is_down_even_without_any_exhausted_account(self):
+        state, obs, inventory = fixture(remaining=.1, slope=.02, reset_hours=20)
+        obs['seat-b']['buckets']['7d'] = (.99, NOW + 20 * 3600)
+        for point in state['series']['seat-b|7d']['pts']:
+            point[1] = .99
+        _, result = seat.evaluate(state, obs, inventory, set(), NOW)
+        self.assertTrue(result['pool']['brake'])
+        self.assertEqual(result['scopes']['weekly']['status'], 'down')
+        self.assertIn('CRIT runway:', result['scopes']['weekly']['message'])
+        self.assertNotIn('100% exhausted', result['scopes']['weekly']['message'])
 
     def test_surplus_suppressed_only_for_alerted_account_including_5h(self):
         for bucket in ('7d', '7d-fable', '5h'):

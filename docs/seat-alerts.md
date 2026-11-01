@@ -85,13 +85,16 @@ alert recovery does not change gate decisions, matcher or brake formula.
 
 Weekly fast burn fires when any valid ETA predicts exhaustion at least 24 hours
 before reset, or usage increased by at least 25 percentage points over the last
-six hours. Weekly forecasts are WARN and stay in the message with monitor UP. Weekly pool
-or scoped-bucket exhaustion is CRIT, including a cold start without a prior
-warning, and remains DOWN through reset. Latches clear after six quiet runs only
+six hours. Weekly forecasts are WARN and stay in the message with monitor UP.
+Per-account weekly or scoped-bucket exhaustion remains CRIT in the text,
+including a cold start without a prior warning, and stays latched through reset.
+It does not by itself drive the weekly monitor DOWN. Latches clear after six quiet runs only
 while the bucket is not exhausted. A changed reset starts a new latch window.
-The pool runway brake is a separate CRIT condition. Thus weekly DOWN means
-exhaustion, proven pool runway shortage, or BLIND evidence; it does not promise
-that capacity will usually be UP. Prolonged exhaustion correctly remains DOWN.
+Weekly DOWN means proven pool runway shortage, all canonical Claude accounts
+simultaneously at 100% in their all-models 7d buckets, or BLIND evidence. One
+exhausted account while another has weekly capacity, or scoped/Fable exhaustion
+alone, stays UP with its existing exhaustion text. Full-pool exhaustion drives
+DOWN even without enough burn history to calculate runway.
 
 The existing 5h policy is preserved: fit the last 30 minutes (at least three points,
 15-minute span), require at least 40% used, and predict at least ten minutes of
