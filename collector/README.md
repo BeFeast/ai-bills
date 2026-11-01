@@ -119,6 +119,16 @@ Both carry per-client/model rankings, full API-equivalent (null if any price is
 missing), and `priced_api_equivalent_usd` as the known subtotal. Ledger files are
 never rewritten. Rankings sort by total tokens; API-equivalent is not a debit.
 
+Rollup reads only timestamp-month ledger partitions overlapping the current month,
+rolling 24 hours, or trend (30 days by default), with adjacent-date padding for timezones
+and fingerprint matching. Keep the writers' `ledger-YYYY-MM.jsonl` naming convention;
+unrecognized import names are read conservatively. Two passes retain reconciliation
+keys and latest native-message positions instead of complete rows. Routing enrichment
+uses batches of 400 rows. Memory therefore follows the selected partitions' distinct
+identities and output groups, rather than the complete ledger history. Both passes
+read the same file-size snapshot so concurrent appends wait until the next report.
+`--day all` remains an explicit full-history report.
+
 Native rows carry the identity the client is signed into on the host: `ai-usage-extract`
 reads the Claude Code config (`~/.claude.json`, or `CLAUDE_CONFIG_DIR`) for the OAuth
 email and each Codex home's `auth.json` for the id-token email, and stamps it as

@@ -1,0 +1,7 @@
+{"ts":"2026-11-01T09:00:00Z","via":"proxy","model":"unknown","client":"proxy","account":"fixture","in_uncached":8,"out_total":2}
+{"ts":"2026-11-01T09:01:00Z","via":"proxy","model":"gpt-5.2","client":"proxy","account":"fixture","in_uncached":1000000,"out_total":10}
+{"ts":"2026-11-01T09:02:00Z","via":"proxy","model":"priced","client":"proxy","account":"fixture","failed":true,"status":429,"in_uncached":0,"out_total":0}
+{"ts":"2026-11-01T09:03:00Z","via":"direct","model":"priced","client":"native","account":"fixture","in_uncached":12,"out_total":3}
+{"ts":"2026-11-01T09:04:00Z","via":"proxy","model":"priced","client":"proxy","account":"sk-fixture-only","in_uncached":3,"out_total":1}
+{"ts":"2026-11-01T09:05:00Z","via":"proxy","model":"priced","client":"managed","account":"fixture","attempt_id":"attempt-fixture","in_uncached":13,"out_total":1}
+{"ts":"2026-11-02T09:00:00Z","via":"proxy","model":"priced","client":"future","account":"fixture","in_uncached":10000}

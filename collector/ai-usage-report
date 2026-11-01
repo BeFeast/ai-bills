@@ -11,7 +11,8 @@ as ESTIMATED with the source model, and never mixed into the verified figures.
 """
 import argparse, glob, hashlib, json, os, re, sys, collections, sqlite3
 from pathlib import Path
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
+from itertools import islice
 from zoneinfo import ZoneInfo
 
 REPORT_TZ = ZoneInfo(os.environ.get("AI_USAGE_TIMEZONE", "Asia/Jerusalem"))
@@ -381,45 +382,83 @@ def matches_proxy(row, proxy_prints):
     del candidates[nearest]
     return True
 
-def rows_for(day, keymap=None):
+def ledger_files(start=None, end=None):
+    """Snapshot append-only partitions before either pass reads them.
+
+    Writers partition by the timestamp's YYYY-MM prefix, not the report timezone.
+    Include adjacent dates for UTC offsets and the fingerprint matching halo.
+    Unknown names remain readable (imports and older ledger formats).
+    """
+    # Two dates cover opposing timestamp/report UTC offsets plus the 10-minute halo.
+    first = (start - timedelta(days=2)).strftime("%Y-%m") if start else None
+    last = (end + timedelta(days=2)).strftime("%Y-%m") if end else None
+    for path in sorted(glob.glob(os.path.join(LEDGER_DIR, "ledger-*.jsonl"))):
+        match = re.fullmatch(r"ledger-(\d{4}-(?:0[1-9]|1[0-2]))(?:-\d{2})?\.jsonl", os.path.basename(path))
+        if match and ((first and match[1] < first) or (last and match[1] > last)):
+            continue
+        yield path, os.path.getsize(path)
+
+def ledger_rows(files, day=None):
+    for path, size in files:
+        with open(path, "rb") as fh:
+            # Both passes see the same prefix if a collector appends meanwhile.
+            remaining = size
+            while remaining:
+                line = fh.readline(remaining)
+                if not line:
+                    break
+                remaining -= len(line)
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not day or local_day(row.get("ts")) == day:
+                    yield row
+
+def routed_rows(records):
+    """Keep routing joins bounded too; each request query still sees all its attempts."""
+    records = iter(records)
+    while batch := list(islice(records, 400)):
+        yield from attribute_routing(batch)
+
+def rows_for(day, keymap=None, *, start=None, end=None):
     # Preserve raw ledger; reconcile observations in the read projection only.
     # Account values are reduced to publishable labels on the way out (credential_label).
     keymap = load_keymap() if keymap is None else keymap
     if not os.path.isdir(LEDGER_DIR):
         raise FileNotFoundError('Token ledger source is unavailable')
-    records = []
-    for path in sorted(glob.glob(os.path.join(LEDGER_DIR, "ledger-*.jsonl"))):
-        with open(path) as fh:
-            for line in fh:
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if day and local_day(row.get("ts")) != day:
-                    continue
-                records.append(row)
+    files = list(ledger_files(start, end))
     # Proxy observation is preferred for matched native observations because it
     # carries selected account/attempt metadata. Do not merge separate attempts.
-    proxy_ids = {r.get("upstream_request_id") for r in records if r.get("via") == "proxy" and r.get("upstream_request_id")}
+    proxy_ids = set()
     proxy_prints = collections.defaultdict(list)
-    for r in records:
-        if r.get("via") == "proxy":
-            print_key, instant = fingerprint(r), parse_ts(r.get("ts"))
-            if print_key and instant:
-                proxy_prints[print_key].append(instant)
+    # Parsed rows own separate copies of repeated metadata. Share only the
+    # strings retained in reconciliation keys, within this report's lifetime.
+    strings = {}
+    def shared(value):
+        return strings.setdefault(value, value) if isinstance(value, str) else value
+
     # Multiple Claude assistant content blocks describe one provider message.
     # Keep its latest usage snapshot; equal token tuples alone are never identity.
     native_messages = {}
-    for row in records:
+    for position, row in enumerate(ledger_rows(files, day)):
+        if row.get("via") == "proxy":
+            if row.get("upstream_request_id"):
+                proxy_ids.add(row["upstream_request_id"])
+            print_key, instant = fingerprint(row), parse_ts(row.get("ts"))
+            if print_key and instant:
+                print_key = (shared(print_key[0]),) + print_key[1:]
+                proxy_prints[print_key].append(instant)
         if row.get("via") == "direct" and row.get("native_message_id"):
-            key = (row.get("client"), row.get("session"), row["native_message_id"])
+            key = (shared(row.get("client")), shared(row.get("session")), row["native_message_id"])
             previous = native_messages.get(key)
-            if previous is None or (row.get("ts") or "") >= (previous.get("ts") or ""):
-                native_messages[key] = row
+            if previous is None or (row.get("ts") or "") >= previous[0]:
+                native_messages[key] = (row.get("ts") or "", position)
     seen = set()
-    selected = [row for row in records if not (row.get("via") == "direct" and row.get("native_message_id"))
-                or native_messages[(row.get("client"), row.get("session"), row["native_message_id"])] is row]
-    for row in attribute_routing(selected):
+    selected = (row for position, row in enumerate(ledger_rows(files, day))
+                if not (row.get("via") == "direct" and row.get("native_message_id"))
+                or native_messages[(row.get("client"), row.get("session"), row["native_message_id"])][1] == position)
+    for row in routed_rows(selected):
         upstream = row.get("upstream_request_id")
         if row.get("via") != "proxy" and upstream and upstream in proxy_ids:
             continue
@@ -435,7 +474,8 @@ def rows_for(day, keymap=None):
                 row = dict(row, accounting_status="unreconciled_native")
         identity = row.get("attempt_id") or row.get("request_id") or upstream or row.get("native_message_id")
         if identity:
-            key = (row.get("provider"), row.get("account"), row.get("via"), row.get("session") if row.get("native_message_id") else None, identity)
+            key = (shared(row.get("provider")), shared(row.get("account")), shared(row.get("via")),
+                   shared(row.get("session")) if row.get("native_message_id") else None, identity)
             if key in seen: continue
             seen.add(key)
         label = credential_label(row.get("account"), keymap)
@@ -476,11 +516,12 @@ def rollup(defaults, models, days=30, projects=None):
     `today` and `month` follow the report timezone; `last_24h` is a rolling window of
     wall-clock instants, so it never empties at midnight and is timezone independent.
     """
-    from datetime import timedelta
     today = local_day()
     month = today[:7]
     now = utc_now()
     window_start = now - timedelta(hours=ROLLING_WINDOW_HOURS)
+    cutoff = (date.fromisoformat(today) - timedelta(days=days)).isoformat()
+    first_day = min(cutoff, month + "-01", local_day(window_start.isoformat()))
     per_day = collections.defaultdict(collections.Counter)
     # `upstream` groups by provider and account: one email can serve several providers,
     # and upstream-key providers are identified by provider alone.
@@ -521,7 +562,7 @@ def rollup(defaults, models, days=30, projects=None):
             return project_of(row, rules)
         return row.get(dim) or "?"
 
-    for row in rows_for(None):
+    for row in rows_for(None, start=date.fromisoformat(first_day), end=date.fromisoformat(today)):
         day = local_day(row.get("ts"))
         if not day or day > today:
             continue
@@ -537,7 +578,8 @@ def rollup(defaults, models, days=30, projects=None):
             # The retained observations remain readable via rows_for; neither
             # trends nor ranked unique-usage totals combine them with proxy data.
             continue
-        add(per_day[day], row, api, marginal, priced, tokens, estimated)
+        if day >= cutoff:
+            add(per_day[day], row, api, marginal, priced, tokens, estimated)
         model = row.get("model") or "?"
         for name, chosen in selected:
             if not chosen:
@@ -615,7 +657,6 @@ def rollup(defaults, models, days=30, projects=None):
             result["by_" + dim] = entries
         return result
 
-    cutoff = (date.fromisoformat(today) - timedelta(days=days)).isoformat()
     return {"generated": stamp(now),
             "today": project("today", today), "month": project("month", month), "last_24h": project("last_24h", today),
             "trend_scope": "confirmed_observations",

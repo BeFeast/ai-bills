@@ -1,0 +1,805 @@
+{
+  "generated": "2026-11-01T10:00:00+00:00",
+  "today": {
+    "date": "2026-11-01",
+    "period": "day",
+    "period_start": "2026-11-01",
+    "period_end": "2026-11-01",
+    "requests": null,
+    "failed": 1,
+    "rate_limited": 1,
+    "counts": {
+      "in_uncached": 1000093,
+      "cache_read": 2,
+      "cache_write": 1,
+      "out_total": 25
+    },
+    "tokens_total": null,
+    "api_equivalent_usd": null,
+    "priced_api_equivalent_usd": 0.000112,
+    "estimated_api_equivalent_usd": 2.00004,
+    "unpriced_requests": 1,
+    "marginal_usd": null,
+    "unpriced": {
+      "unknown": 10,
+      "gpt-5.2": 1000010
+    },
+    "estimated": {
+      "gpt-5.2": {
+        "tokens": 1000010,
+        "usd": 2.00004,
+        "from": "gpt-5.1"
+      }
+    },
+    "reconciliation": {
+      "status": "partial",
+      "confirmed_tokens": 1000121,
+      "confirmed_requests": 8,
+      "unreconciled_native_observations": 1,
+      "unreconciled_native_token_observations": 11
+    },
+    "attribution": {
+      "rules": 1,
+      "assigned_requests": 1,
+      "unassigned_requests": 7
+    },
+    "by_client": [
+      {
+        "name": "proxy",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 6.5e-05,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000079,
+        "requests": 5,
+        "failed": 1,
+        "rate_limited": 1,
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "native",
+        "api_equivalent_usd": 1.8e-05,
+        "priced_api_equivalent_usd": 1.8e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 15,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      },
+      {
+        "name": "managed",
+        "api_equivalent_usd": 1.5e-05,
+        "priced_api_equivalent_usd": 1.5e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 14,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      },
+      {
+        "name": "codex",
+        "api_equivalent_usd": 1.4e-05,
+        "priced_api_equivalent_usd": 1.4e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 13,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      }
+    ],
+    "by_model": [
+      {
+        "name": "gpt-5.2",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 0.0,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 1000010,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0,
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "priced",
+        "api_equivalent_usd": 0.000112,
+        "priced_api_equivalent_usd": 0.000112,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 101,
+        "requests": 6,
+        "failed": 1,
+        "rate_limited": 1
+      },
+      {
+        "name": "unknown",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 0.0,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 10,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      }
+    ],
+    "by_via": [
+      {
+        "name": "proxy",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 8e-05,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000093,
+        "requests": 6,
+        "failed": 1,
+        "rate_limited": 1,
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "direct",
+        "api_equivalent_usd": 3.2e-05,
+        "priced_api_equivalent_usd": 3.2e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 28,
+        "requests": 2,
+        "failed": 0,
+        "rate_limited": 0
+      }
+    ],
+    "by_account": [
+      {
+        "name": "fixture",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 0.000107,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000117,
+        "requests": 7,
+        "failed": 1,
+        "rate_limited": 1,
+        "last_request_at": "2026-11-01T09:05:00+00:00",
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "key:sha256:8ccdf37857",
+        "api_equivalent_usd": 5e-06,
+        "priced_api_equivalent_usd": 5e-06,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 4,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0,
+        "last_request_at": "2026-11-01T09:04:00+00:00"
+      }
+    ],
+    "by_upstream": [
+      {
+        "name": "fixture",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 0.000107,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000117,
+        "requests": 7,
+        "failed": 1,
+        "rate_limited": 1,
+        "provider": "?",
+        "last_request_at": "2026-11-01T09:05:00+00:00",
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "key:sha256:8ccdf37857",
+        "api_equivalent_usd": 5e-06,
+        "priced_api_equivalent_usd": 5e-06,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 4,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0,
+        "provider": "?",
+        "last_request_at": "2026-11-01T09:04:00+00:00"
+      }
+    ],
+    "by_project": [
+      {
+        "name": "unassigned",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 9.4e-05,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000106,
+        "requests": 7,
+        "failed": 1,
+        "rate_limited": 1,
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "native-project",
+        "api_equivalent_usd": 1.8e-05,
+        "priced_api_equivalent_usd": 1.8e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 15,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      }
+    ]
+  },
+  "month": {
+    "date": "2026-11",
+    "period": "month",
+    "period_start": "2026-11-01",
+    "period_end": "2026-11-01",
+    "requests": null,
+    "failed": 1,
+    "rate_limited": 1,
+    "counts": {
+      "in_uncached": 1000093,
+      "cache_read": 2,
+      "cache_write": 1,
+      "out_total": 25
+    },
+    "tokens_total": null,
+    "api_equivalent_usd": null,
+    "priced_api_equivalent_usd": 0.000112,
+    "estimated_api_equivalent_usd": 2.00004,
+    "unpriced_requests": 1,
+    "marginal_usd": null,
+    "unpriced": {
+      "unknown": 10,
+      "gpt-5.2": 1000010
+    },
+    "estimated": {
+      "gpt-5.2": {
+        "tokens": 1000010,
+        "usd": 2.00004,
+        "from": "gpt-5.1"
+      }
+    },
+    "reconciliation": {
+      "status": "partial",
+      "confirmed_tokens": 1000121,
+      "confirmed_requests": 8,
+      "unreconciled_native_observations": 1,
+      "unreconciled_native_token_observations": 11
+    },
+    "attribution": {
+      "rules": 1,
+      "assigned_requests": 1,
+      "unassigned_requests": 7
+    },
+    "by_client": [
+      {
+        "name": "proxy",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 6.5e-05,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000079,
+        "requests": 5,
+        "failed": 1,
+        "rate_limited": 1,
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "native",
+        "api_equivalent_usd": 1.8e-05,
+        "priced_api_equivalent_usd": 1.8e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 15,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      },
+      {
+        "name": "managed",
+        "api_equivalent_usd": 1.5e-05,
+        "priced_api_equivalent_usd": 1.5e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 14,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      },
+      {
+        "name": "codex",
+        "api_equivalent_usd": 1.4e-05,
+        "priced_api_equivalent_usd": 1.4e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 13,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      }
+    ],
+    "by_model": [
+      {
+        "name": "gpt-5.2",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 0.0,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 1000010,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0,
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "priced",
+        "api_equivalent_usd": 0.000112,
+        "priced_api_equivalent_usd": 0.000112,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 101,
+        "requests": 6,
+        "failed": 1,
+        "rate_limited": 1
+      },
+      {
+        "name": "unknown",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 0.0,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 10,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      }
+    ],
+    "by_via": [
+      {
+        "name": "proxy",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 8e-05,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000093,
+        "requests": 6,
+        "failed": 1,
+        "rate_limited": 1,
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "direct",
+        "api_equivalent_usd": 3.2e-05,
+        "priced_api_equivalent_usd": 3.2e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 28,
+        "requests": 2,
+        "failed": 0,
+        "rate_limited": 0
+      }
+    ],
+    "by_account": [
+      {
+        "name": "fixture",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 0.000107,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000117,
+        "requests": 7,
+        "failed": 1,
+        "rate_limited": 1,
+        "last_request_at": "2026-11-01T09:05:00+00:00",
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "key:sha256:8ccdf37857",
+        "api_equivalent_usd": 5e-06,
+        "priced_api_equivalent_usd": 5e-06,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 4,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0,
+        "last_request_at": "2026-11-01T09:04:00+00:00"
+      }
+    ],
+    "by_upstream": [
+      {
+        "name": "fixture",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 0.000107,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000117,
+        "requests": 7,
+        "failed": 1,
+        "rate_limited": 1,
+        "provider": "?",
+        "last_request_at": "2026-11-01T09:05:00+00:00",
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "key:sha256:8ccdf37857",
+        "api_equivalent_usd": 5e-06,
+        "priced_api_equivalent_usd": 5e-06,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 4,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0,
+        "provider": "?",
+        "last_request_at": "2026-11-01T09:04:00+00:00"
+      }
+    ],
+    "by_project": [
+      {
+        "name": "unassigned",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 9.4e-05,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000106,
+        "requests": 7,
+        "failed": 1,
+        "rate_limited": 1,
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "native-project",
+        "api_equivalent_usd": 1.8e-05,
+        "priced_api_equivalent_usd": 1.8e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 15,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      }
+    ]
+  },
+  "last_24h": {
+    "date": "2026-11-01",
+    "period": "rolling_24h",
+    "period_start": "2026-10-31T10:00:00+00:00",
+    "period_end": "2026-11-01T10:00:00+00:00",
+    "requests": null,
+    "failed": 1,
+    "rate_limited": 1,
+    "counts": {
+      "in_uncached": 1000093,
+      "cache_read": 2,
+      "cache_write": 1,
+      "out_total": 25
+    },
+    "tokens_total": null,
+    "api_equivalent_usd": null,
+    "priced_api_equivalent_usd": 0.000112,
+    "estimated_api_equivalent_usd": 2.00004,
+    "unpriced_requests": 1,
+    "marginal_usd": null,
+    "unpriced": {
+      "unknown": 10,
+      "gpt-5.2": 1000010
+    },
+    "estimated": {
+      "gpt-5.2": {
+        "tokens": 1000010,
+        "usd": 2.00004,
+        "from": "gpt-5.1"
+      }
+    },
+    "reconciliation": {
+      "status": "partial",
+      "confirmed_tokens": 1000121,
+      "confirmed_requests": 8,
+      "unreconciled_native_observations": 1,
+      "unreconciled_native_token_observations": 11
+    },
+    "window_hours": 24,
+    "attribution": {
+      "rules": 1,
+      "assigned_requests": 1,
+      "unassigned_requests": 7
+    },
+    "by_client": [
+      {
+        "name": "proxy",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 6.5e-05,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000079,
+        "requests": 5,
+        "failed": 1,
+        "rate_limited": 1,
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "native",
+        "api_equivalent_usd": 1.8e-05,
+        "priced_api_equivalent_usd": 1.8e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 15,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      },
+      {
+        "name": "managed",
+        "api_equivalent_usd": 1.5e-05,
+        "priced_api_equivalent_usd": 1.5e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 14,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      },
+      {
+        "name": "codex",
+        "api_equivalent_usd": 1.4e-05,
+        "priced_api_equivalent_usd": 1.4e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 13,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      }
+    ],
+    "by_model": [
+      {
+        "name": "gpt-5.2",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 0.0,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 1000010,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0,
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "priced",
+        "api_equivalent_usd": 0.000112,
+        "priced_api_equivalent_usd": 0.000112,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 101,
+        "requests": 6,
+        "failed": 1,
+        "rate_limited": 1
+      },
+      {
+        "name": "unknown",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 0.0,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 10,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      }
+    ],
+    "by_via": [
+      {
+        "name": "proxy",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 8e-05,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000093,
+        "requests": 6,
+        "failed": 1,
+        "rate_limited": 1,
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "direct",
+        "api_equivalent_usd": 3.2e-05,
+        "priced_api_equivalent_usd": 3.2e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 28,
+        "requests": 2,
+        "failed": 0,
+        "rate_limited": 0
+      }
+    ],
+    "by_account": [
+      {
+        "name": "fixture",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 0.000107,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000117,
+        "requests": 7,
+        "failed": 1,
+        "rate_limited": 1,
+        "last_request_at": "2026-11-01T09:05:00+00:00",
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "key:sha256:8ccdf37857",
+        "api_equivalent_usd": 5e-06,
+        "priced_api_equivalent_usd": 5e-06,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 4,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0,
+        "last_request_at": "2026-11-01T09:04:00+00:00"
+      }
+    ],
+    "by_upstream": [
+      {
+        "name": "fixture",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 0.000107,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000117,
+        "requests": 7,
+        "failed": 1,
+        "rate_limited": 1,
+        "provider": "?",
+        "last_request_at": "2026-11-01T09:05:00+00:00",
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "key:sha256:8ccdf37857",
+        "api_equivalent_usd": 5e-06,
+        "priced_api_equivalent_usd": 5e-06,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 4,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0,
+        "provider": "?",
+        "last_request_at": "2026-11-01T09:04:00+00:00"
+      }
+    ],
+    "by_project": [
+      {
+        "name": "unassigned",
+        "api_equivalent_usd": null,
+        "priced_api_equivalent_usd": 9.4e-05,
+        "estimated_api_equivalent_usd": 2.00004,
+        "unpriced_requests": 1,
+        "marginal_usd": null,
+        "tokens": 1000106,
+        "requests": 7,
+        "failed": 1,
+        "rate_limited": 1,
+        "estimated_from": {
+          "gpt-5.2": "gpt-5.1"
+        }
+      },
+      {
+        "name": "native-project",
+        "api_equivalent_usd": 1.8e-05,
+        "priced_api_equivalent_usd": 1.8e-05,
+        "estimated_api_equivalent_usd": null,
+        "unpriced_requests": 0,
+        "marginal_usd": null,
+        "tokens": 15,
+        "requests": 1,
+        "failed": 0,
+        "rate_limited": 0
+      }
+    ]
+  },
+  "trend_scope": "confirmed_observations",
+  "trend": [
+    {
+      "date": "2026-10-31",
+      "api_equivalent_usd": 5e-06,
+      "priced_api_equivalent_usd": 5e-06,
+      "estimated_api_equivalent_usd": null,
+      "unpriced_requests": 0,
+      "marginal_usd": null,
+      "tokens": 3
+    },
+    {
+      "date": "2026-11-01",
+      "api_equivalent_usd": null,
+      "priced_api_equivalent_usd": 0.000112,
+      "estimated_api_equivalent_usd": 2.00004,
+      "unpriced_requests": 1,
+      "marginal_usd": null,
+      "tokens": 1000121
+    }
+  ]
+}
