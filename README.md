@@ -71,6 +71,12 @@ provider APIs are separate implementation tasks, not claims completed by onboard
 
 ## Publication and deployment
 
+Standalone seat-utilization tools live in `ops/`: [quota alerts and the spawn
+runway hook](docs/seat-alerts.md), [offline policy evaluation](docs/seat-shadow.md),
+and the [subagent pilot protocol](docs/seat-pilot.md). They use explicitly supplied
+inputs and configuration. Their synthetic tests run in CI; installation and
+operational acceptance require a separate approved package.
+
 Source publication does not activate collectors, replace a production checkout, run
 scheduled jobs, modify accounts, or deploy the application. Preserve the current runtime
 until a separately approved deployment and recovery package passes acceptance.
