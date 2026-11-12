@@ -6,7 +6,8 @@ history. Both use Python 3.10+ and the standard library; the host must provide t
 `Asia/Jerusalem` timezone database. They do not collect quota, call inference,
 select models, or modify existing sessions.
 
-Source implementation is tracked by issue #126 (P1). Installation, monitor creation,
+Source implementation is tracked by issue #126 (P1), with alert corrections in
+issue #131 (P1). Installation, monitor creation,
 settings changes and any restart require a separately approved operational package.
 Keep the three files in `ops/` together when preparing an installation: both
 entrypoints import `seat_budget.py` from their own directory.
@@ -43,7 +44,13 @@ uv run --no-project python ops/check-claude-fastburn --config operator.json --dr
 the configured state file and pushes separate `5h` and `weekly` monitors. Missing
 push configuration skips that monitor with a diagnostic; a configured but missing
 or invalid token is an error. A weekly monitor needs its own token. Each push has a
-five-second timeout. Exit status is 0 after assessment, or 2 for configuration,
+five-second wall-clock deadline covering token reads, DNS, connection and response
+reads. Startup imports have a 10-second deadline, configuration 5 seconds, local
+assessment 20 seconds and state save 5 seconds: at most 50 seconds of scheduled
+work including both pushes, within a 60-second service timeout. Severe host
+starvation or uninterruptible filesystem I/O can still prevent timely delivery.
+Verdicts are flushed before network operations so journal evidence survives a
+failed push. Exit status is 0 after assessment, or 2 for configuration,
 state-write or push failures. An assessment of stale/unavailable quota is `down`
 (`BLIND`), not a process failure. `--json` emits `scopes`, `accounts`, and `pool`.
 Runtime output includes configured account labels; it is operational evidence.
@@ -67,21 +74,38 @@ never subtracts the reset drop. Unobserved consumption just before a reset canno
 be recovered. Large same-window drops restart history. Rates need at least three
 points, spans of 45 minutes / 90 minutes / 6 hours respectively, a fresh final
 point, and no inter-sample gap above 20 minutes. During warm-up these are averages
-over the available span, not complete 3h/6h/24h windows. Missing rates print unknown.
+over the available span, not complete 3h/6h/24h windows. Missing rates print unknown. For C1 alert estimates, a gap over 20 minutes,
+invalid reset transition or large correction starts a new contiguous suffix.
+The suffix must independently meet the same sample-count and minimum-span
+requirements. It never bridges a gap or assumes zero consumption within it.
+A 24h estimate can recover after six hours of new continuous evidence instead
+of waiting for the gap to leave the entire 24h window. This is a warm-up estimate,
+not a full-day measurement. K1 retains its strict whole-window history validation;
+alert recovery does not change gate decisions, matcher or brake formula.
 
 Weekly fast burn fires when any valid ETA predicts exhaustion at least 24 hours
 before reset, or usage increased by at least 25 percentage points over the last
-six hours. An account alert is WARN when another credential serves, otherwise
-CRIT. Weekly latches clear at exhaustion or after six quiet alert runs. The pool
-runway alert is a separate current calculation and can remain CRIT after an
-individual exhausted bucket unlatches.
+six hours. Weekly forecasts are WARN and stay in the message with monitor UP.
+Per-account weekly or scoped-bucket exhaustion remains CRIT in the text,
+including a cold start without a prior warning, and stays latched through reset.
+It does not by itself drive the weekly monitor DOWN. Latches clear after six quiet runs only
+while the bucket is not exhausted. A changed reset starts a new latch window.
+Weekly DOWN means proven pool runway shortage, all canonical Claude accounts
+simultaneously at 100% in their all-models 7d buckets, or BLIND evidence. One
+exhausted account while another has weekly capacity, or scoped/Fable exhaustion
+alone, stays UP with its existing exhaustion text. Full-pool exhaustion drives
+DOWN even without enough burn history to calculate runway.
 
 The existing 5h policy is preserved: fit the last 30 minutes (at least three points,
 15-minute span), require at least 40% used, and predict at least ten minutes of
 lockout with another serving account, or two minutes when alone. A fired 5h alert
 holds until that bucket resets, including quiet periods and exhaustion. Exhaustion
 without an earlier alert pages only when there is no other serving credential.
-Missing 5h observations produce a blind 5h result.
+Missing, null, invalid or expired 5h buckets produce an explicit `5h source
+unavailable` message and `source_available: false`, without creating a quota
+DOWN. Unknown is not idle or zero consumption. Genuine alerts from other
+observed accounts retain their DOWN status. A stale or invalid whole snapshot
+still reports BLIND for both monitors. No proxy-header fallback is inferred.
 
 Pool runway sums weekly remaining capacity and burn across canonical Claude seats,
 including recent demand on an exhausted seat. It compares 3h/24h runway with the
@@ -106,7 +130,9 @@ at reset: enter at **at least 15pp**, remain active at **at least 10pp**, exit b
 10pp. Each active notice includes projected leftover and reset time. A changed
 reset starts fresh hysteresis. SURPLUS is informational and does not mark the
 monitor down; delivery of informational notices depends on the monitor's configured
-notifications. Unknown burn produces no new SURPLUS decision.
+notifications. Unknown burn produces no new SURPLUS decision. Any active 5h or weekly
+WARN/CRIT for the same account suppresses SURPLUS and clears its hysteresis.
+An alert for another account does not suppress that account's surplus.
 
 State retains 26 hours of series and reset-separated archives, 5h/weekly latches,
 per-account surplus state and `updated_at`. Baseline `series`/`latch` state is
@@ -167,7 +193,9 @@ uv run --no-project python -m unittest discover -s tests -p test_seat_budget.py 
 
 Synthetic tests exercise burst ETA before known exhaustion, timezone/DST, the
 pool brake, exhausted-seat demand, Fable min, 41pp surplus, both hysteresis
-thresholds, 5h latches and solo/pooled thresholds, weekly quiet/exhaustion clearing,
+thresholds, 5h latches and solo/pooled thresholds, weekly quiet clearing and exhaustion retention, critical-only weekly DOWN,
+unavailable 5h sources, contradictory SURPLUS suppression, gap recovery, push
+deadlines,
 rollovers, stale/missing/malformed/NaN inputs, dry-run, hook override and a blocked
 stdin deadline. CLI functional tests allow startup slack under host contention; dedicated deadline
 tests separately verify blocked stdin and slow module import. Production collectors

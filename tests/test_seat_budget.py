@@ -187,7 +187,7 @@ class ProjectionTests(unittest.TestCase):
         self.assertIn('effective Fable 40.0pp', result['scopes']['weekly']['message'])
         self.assertIn('runway unknown', result['scopes']['weekly']['message'])
 
-    def test_weekly_unlatches_on_exhaustion_or_six_quiet_runs(self):
+    def test_weekly_latches_on_exhaustion_and_clears_after_six_quiet_runs(self):
         state, obs, inventory = fixture(slope=0)
         key = 'seat-a|7d'
         state['latch'][key] = {'reset': state['series'][key]['reset'], 'text': 'prior burst', 'quiet': 0, 'since': NOW - 600}
@@ -198,7 +198,7 @@ class ProjectionTests(unittest.TestCase):
         obs['seat-a']['buckets']['7d'] = (1, obs['seat-a']['buckets']['7d'][1])
         obs['seat-a']['fetched'] = NOW + 1
         state, _ = seat.evaluate(state, obs, inventory, set(), NOW + 1)
-        self.assertNotIn(key, state['latch'])
+        self.assertIn(key, state['latch'])
 
     def test_reset_rollover_preserves_pool_burn_without_negative_delta(self):
         reset = NOW - 3600
@@ -389,12 +389,13 @@ class CliTests(unittest.TestCase):
         result = self.run_cli('check-claude-fastburn', extra=('--dry-run', '--json'))
         self.assertTrue(all(x['status'] == 'down' for x in json.loads(result.stdout)['scopes'].values()))
 
-    def test_missing_five_hour_is_blind_without_erasing_weekly_budget(self):
+    def test_missing_five_hour_is_unavailable_without_erasing_weekly_budget(self):
         del self.snap['claude_usage']['seat-a']['data']['five_hour']
         self.write()
         result = self.run_cli('check-claude-fastburn', extra=('--dry-run', '--json'))
         result = json.loads(result.stdout)
-        self.assertIn('BLIND', result['scopes']['5h']['message'])
+        self.assertIn('source unavailable', result['scopes']['5h']['message'])
+        self.assertEqual(result['scopes']['5h']['status'], 'up')
         self.assertTrue(result['pool']['brake'])
 
     def test_idle_five_hour_on_weekly_exhausted_seat_preserves_up_and_weekly_crit(self):
@@ -436,7 +437,8 @@ class CliTests(unittest.TestCase):
                 self.snap['claude_usage']['seat-b']['data']['five_hour'] = bucket
                 obs = seat.observations(self.snap, self.now + 1, self.inventory)
                 _, verdict = seat.evaluate(self.state, obs, self.inventory, set(), self.now)
-                self.assertIn('BLIND', verdict['scopes']['5h']['message'])
+                self.assertIn('source unavailable', verdict['scopes']['5h']['message'])
+                self.assertFalse(verdict['scopes']['5h']['source_available'])
 
     def test_alert_persists_history_and_skips_unconfigured_push(self):
         result = self.run_cli('check-claude-fastburn', extra=('--json',))
