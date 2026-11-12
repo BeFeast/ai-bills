@@ -27,6 +27,11 @@ KEEP = 26 * 3600
 MAX_FILE = 8 * 1024 * 1024
 WINDOWS = (3, 6, 24)
 MIN_SPAN = {3: 45 * 60, 6: 90 * 60, 24: 6 * 3600}
+# The runway gate extrapolates a window's rate to the next reset. A window
+# counts as that window only when its contiguous evidence really spans most
+# of it: a "24h" fit over 10h of daytime work after an unannounced refill is
+# a daytime rate, not a daily one (2026-11-12 false deny).
+FULL_SPAN = {3: 150 * 60, 6: 5 * 3600, 24: 20 * 3600}
 
 
 def finite(value):
@@ -285,6 +290,11 @@ def lsq_slope(points):
 
 
 def burn_rate(state, key, hours, now, *, recover=False):
+    rate, _span = burn_rate_span(state, key, hours, now, recover=recover)
+    return rate
+
+
+def burn_rate_span(state, key, hours, now, *, recover=False):
     """OLS on cumulative consumed quota, preserving demand across known resets.
 
     Require recent, sufficiently long, contiguous history. Unknown gaps, large
@@ -294,12 +304,12 @@ def burn_rate(state, key, hours, now, *, recover=False):
     samples = []
     for segment in segments:
         if not segment or not valid_series(segment):
-            return None
+            return None, 0
         samples.extend((t, u, segment['reset']) for t, u in segment['pts']
                        if now - hours * 3600 <= t <= now)
     samples.sort()
     if len(samples) < 3 or not fresh(samples[-1][0], now):
-        return None
+        return None, 0
     cumulative = 0.0
     points = [[samples[0][0], cumulative]]
     for before, after in zip(samples, samples[1:]):
@@ -310,7 +320,7 @@ def burn_rate(state, key, hours, now, *, recover=False):
                          or (not changed and after[1] < before[1] - .15))
         if discontinuity:
             if not recover:
-                return None
+                return None, 0
             # Alert estimates may warm up on the contiguous suffix. Never fit
             # across missing evidence or invent consumption inside a gap.
             cumulative = 0.0
@@ -323,9 +333,10 @@ def burn_rate(state, key, hours, now, *, recover=False):
             delta = after[1] - before[1]
         cumulative += max(0, delta)
         points.append([after[0], cumulative])
-    if len(points) < 3 or points[-1][0] - points[0][0] < MIN_SPAN[hours]:
-        return None
-    return max(0.0, lsq_slope(points) * 3600)
+    span = points[-1][0] - points[0][0]
+    if len(points) < 3 or span < MIN_SPAN[hours]:
+        return None, span
+    return max(0.0, lsq_slope(points) * 3600), span
 
 
 def weekly_metrics(state, obs, now):
@@ -353,6 +364,7 @@ def runway(state, obs, inventory, dead, now, *, recover=False):
     if any('7d' not in entry['buckets'] for entry in obs.values()):
         return {**unknown, 'reason': 'missing weekly bucket or expired reset'}
     rates = {str(h): [] for h in WINDOWS}
+    covered = {str(h): True for h in WINDOWS}
     for account, entry in obs.items():
         series = state['series'].get(account + '|7d')
         if (not valid_series(series) or not fresh(series['pts'][-1][0], now)
@@ -361,16 +373,24 @@ def runway(state, obs, inventory, dead, now, *, recover=False):
                 or entry['buckets']['7d'][0] < series['pts'][-1][1] - .15):
             return {**unknown, 'reason': 'history missing, stale or reset mismatch'}
         for h in WINDOWS:
-            rates[str(h)].append(burn_rate(state, account + '|7d', h, now, recover=recover))
+            rate, span = burn_rate_span(state, account + '|7d', h, now, recover=recover)
+            rates[str(h)].append(rate)
+            covered[str(h)] = covered[str(h)] and rate is not None and span >= FULL_SPAN[h]
     totals = {h: sum(values) if all(v is not None for v in values) else None for h, values in rates.items()}
     remaining = sum(1 - entry['buckets']['7d'][0] for entry in obs.values())
     next_reset = min(entry['buckets']['7d'][1] for entry in obs.values())
     hours = (next_reset - now) / 3600
-    result = {'known': totals['6'] is not None and totals['24'] is not None,
+    # Brake on the worst fully covered long window. When the 24h window is
+    # short (fresh refill, gap), fall back to the 6h rate and a covered 3h burst.
+    basis = ['6', '24'] if covered['24'] and totals['24'] is not None else ['6'] + (
+        ['3'] if covered['3'] and totals['3'] is not None else [])
+    # Known-ness is unchanged (strict K1: gaps/short history fail open); only
+    # the extrapolated rate changes when the 24h fit covers less than 20h.
+    result = {'known': totals['6'] is not None and totals['24'] is not None, 'brake_basis': basis,
               'remaining_pp': remaining * 100, 'next_reset': next_reset, 'hours_to_reset': hours,
               'burn_per_hour': totals,
               'runway_hours': {h: remaining / rate if rate else None for h, rate in totals.items()}}
-    required = max(totals['6'], totals['24']) * hours if result['known'] else None
+    required = max(totals[h] for h in basis) * hours if result['known'] else None
     # Ignore sub-picofraction representation noise at the strict boundary.
     result['brake'] = result['known'] and remaining < required and not math.isclose(
         remaining, required, rel_tol=0, abs_tol=1e-12)
@@ -670,7 +690,8 @@ def hook_main(argv=None):
                 reason = (f'runway CRIT: queue this work or delegate to Codex; '
                           f'{pool["remaining_pp"]:.1f}pp remaining cannot cover '
                           f'{pool["hours_to_reset"]:.1f}h to the next account reset '
-                          f'at max(6h, 24h) burn. Explicit override: SEAT_RUNWAY_OVERRIDE=1.')
+                          f'at max({", ".join(h + "h" for h in pool["brake_basis"])}) burn. '
+                          f'Explicit override: SEAT_RUNWAY_OVERRIDE=1.')
                 print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
                                   'permissionDecision': 'deny', 'permissionDecisionReason': reason}}))
     except (Exception, SystemExit):
