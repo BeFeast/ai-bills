@@ -119,6 +119,12 @@ Both carry per-client/model rankings, full API-equivalent (null if any price is
 missing), and `priced_api_equivalent_usd` as the known subtotal. Ledger files are
 never rewritten. Rankings sort by total tokens; API-equivalent is not a debit.
 
+`ai-bill-collect.sh` runs the rollup inline only when `AI_USAGE_ROLLUP_CACHE` is unset.
+With it set, `ai-usage-rollup-cache` (own schedule, e.g. every 15 minutes) writes the
+rollup to that file atomically and the collector reads it; a file older than
+`AI_USAGE_ROLLUP_MAX_AGE` seconds (default 1800) is reported as a failed
+`token-ledger` source with an empty ledger, never as zero usage.
+
 Rollup reads only timestamp-month ledger partitions overlapping the current month,
 rolling 24 hours, or trend (30 days by default), with adjacent-date padding for timezones
 and fingerprint matching. Keep the writers' `ledger-YYYY-MM.jsonl` naming convention;
