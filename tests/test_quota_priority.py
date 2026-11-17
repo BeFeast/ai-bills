@@ -6,7 +6,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 import tempfile
 import unittest
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 loader = importlib.machinery.SourceFileLoader('quota_priority', str(Path(__file__).parents[1] / 'collector' / 'ai-quota-priority'))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -218,25 +218,31 @@ class StaleDataTests(unittest.TestCase):
 
 
 class FakeOpen:
-    def __init__(self, files, fail=False):
+    def __init__(self, files, fail=False, hold_patch=False):
         self.files = files
         self.fail = fail
+        self.hold_patch = hold_patch
         self.patches = []
+        self.headers = []
 
     def __call__(self, request, timeout):
         if self.fail:
             raise URLError('refused')
+        self.headers.append((request.get_method(), {k.lower(): v for k, v in request.header_items()}))
         if request.get_method() == 'PATCH':
             self.patches.append(json.loads(request.data))
+            if self.hold_patch:
+                body = b'{"error":{"type":"managed_admission_hold","code":"authentication_failed"}}'
+                raise HTTPError(request.full_url, 403, 'Forbidden', {}, io.BytesIO(body))
             return io.BytesIO(b'{"status":"ok"}')
         return io.BytesIO(json.dumps({'files': self.files}).encode())
 
 
 class MainTests(unittest.TestCase):
-    def run_main(self, fake, *extra):
+    def run_main(self, fake, *extra, keys_text='APIKEY=synthetic-client\nMGMT=synthetic-mgmt\n'):
         with tempfile.TemporaryDirectory() as directory:
             keys = Path(directory) / 'keys'
-            keys.write_text('APIKEY=x\nMGMT=synthetic-mgmt\n')
+            keys.write_text(keys_text)
             original = qp.urlopen
             qp.urlopen = fake
             out = io.StringIO()
@@ -265,6 +271,43 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(fake.patches, [{'name': 'claude-a.json', 'priority': 20}])
         self.assertNotIn('synthetic-mgmt', out)
+
+    def test_patch_carries_management_bearer_and_client_key(self):
+        fake = FakeOpen(self.files())
+        code, out = self.run_main(fake)
+        self.assertEqual(code, 0)
+        patches = [h for m, h in fake.headers if m == 'PATCH']
+        self.assertEqual(len(patches), 1)
+        self.assertEqual(patches[0]['authorization'], 'Bearer synthetic-mgmt')
+        self.assertEqual(patches[0]['x-api-key'], 'synthetic-client')
+        gets = [h for m, h in fake.headers if m == 'GET']
+        self.assertEqual(gets[0]['authorization'], 'Bearer synthetic-mgmt')
+        self.assertNotIn('synthetic-client', out)
+
+    def test_managed_admission_403_is_a_clear_error_and_exit_zero(self):
+        files = self.files() + [claude_auth(C, signals=claude_signals(0.2, NOW + 2 * DAY), observed=qp.time.time())]
+        fake = FakeOpen(files, hold_patch=True)
+        code, out = self.run_main(fake)
+        self.assertEqual(code, 0)
+        self.assertIn('managed_admission_hold/authentication_failed', out)
+        self.assertIn('X-Api-Key', out)
+        self.assertEqual(len(fake.patches), 1, 'stops writing after the first held PATCH')
+        self.assertIn('skipped (managed_admission_hold)', out)
+        self.assertNotIn('synthetic-mgmt', out)
+        self.assertNotIn('synthetic-client', out)
+
+    def test_live_run_without_client_key_writes_nothing(self):
+        fake = FakeOpen(self.files())
+        code, out = self.run_main(fake, keys_text='MGMT=synthetic-mgmt\n')
+        self.assertEqual(code, 2)
+        self.assertEqual(fake.patches, [])
+        self.assertIn('APIKEY', out)
+
+    def test_dry_run_without_client_key_still_works(self):
+        fake = FakeOpen(self.files())
+        code, out = self.run_main(fake, '--dry-run', keys_text='MGMT=synthetic-mgmt\n')
+        self.assertEqual(code, 0)
+        self.assertIn('0 -> 20 *', out)
 
     def test_proxy_unreachable_exits_zero(self):
         code, out = self.run_main(FakeOpen([], fail=True))

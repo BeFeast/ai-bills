@@ -237,3 +237,9 @@ Configuration: `AI_BILLS_PRIORITY_SNAPSHOT` (or `AI_BILLS_SNAPSHOT_TARGET`) for 
 `AI_BILLS_CLIPROXY_MGMT_URL`, `AI_USAGE_KEYS_FILE`, and optionally
 `AI_BILLS_PRIORITY_PROVIDERS`, `AI_BILLS_PRIORITY_MAX_AGE`. `--dry-run` prints the decision
 table and writes nothing. Transient failures log one line and exit 0. The script keeps no state.
+
+The keys file needs both `MGMT=` and `APIKEY=`. Every request sends `Authorization: Bearer
+<MGMT>`; writes also send the client key as `X-Api-Key: <APIKEY>`, because a proxy with
+`managed-admission` enabled holds non-GET management requests from unclassified callers
+(`403 managed_admission_hold/authentication_failed`). Never put the client key in the Bearer
+header: the proxy counts it as a failed management login and bans the address after five.

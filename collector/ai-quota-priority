@@ -24,7 +24,9 @@ promoted, and only credentials positively seen as exhausted are lowered. Missing
 lowers a credential.
 
 The proxy applies a priority change at once through `PATCH <mgmt>/auth-files/fields`. Only
-values that differ are written. Transient failures (proxy unreachable, unreadable snapshot,
+values that differ are written. Writes send the management key as Bearer and the client key
+(`APIKEY=`) in `X-Api-Key`: the proxy's managed_admission middleware holds non-GET management
+requests from unclassified callers. Transient failures (proxy unreachable, unreadable snapshot,
 a failed PATCH) log one line and exit 0; the next run retries.
 """
 import argparse
@@ -385,22 +387,54 @@ def log(message):
     print(message, flush=True)
 
 
-def read_mgmt_key(path):
+def read_keys(path):
+    """Return (MGMT, APIKEY) from the proxy keys file; APIKEY may be ''."""
+    values = {}
     with open(path) as handle:
         for line in handle:
-            if line.startswith('MGMT='):
-                return line[5:].strip()
-    raise KeyError('no MGMT= line in keys file')
+            name, sep, value = line.partition('=')
+            if sep and name.strip() in ('MGMT', 'APIKEY'):
+                values.setdefault(name.strip(), value.strip())
+    if not values.get('MGMT'):
+        raise KeyError('no MGMT= line in keys file')
+    return values['MGMT'], values.get('APIKEY', '')
 
 
-def http_json(method, url, key, body=None, timeout=10):
+def http_json(method, url, key, body=None, timeout=10, client_key=None):
+    """Call the management API.
+
+    `Authorization: Bearer` always carries the management key: the proxy counts any other
+    bearer as a failed management login and bans the address after five. With managed
+    admission enabled, non-GET management requests must also be classified as a client, so
+    writes add the client key in `X-Api-Key`, which the proxy's config access provider reads.
+    """
     data = None if body is None else json.dumps(body).encode()
     request = Request(url, data=data, method=method)
     request.add_header('Authorization', 'Bearer ' + key)
+    if client_key:
+        request.add_header('X-Api-Key', client_key)
     if data is not None:
         request.add_header('Content-Type', 'application/json')
     with urlopen(request, timeout=timeout) as response:
         return json.load(response)
+
+
+def http_error_text(error):
+    """One-line description of an HTTP error without echoing request headers."""
+    if not isinstance(error, HTTPError):
+        return str(error)
+    try:
+        payload = json.loads(error.read() or b'{}')
+    except (OSError, ValueError):
+        payload = {}
+    detail = payload.get('error') if isinstance(payload, dict) else None
+    if isinstance(detail, dict) and detail.get('type') == 'managed_admission_hold':
+        return ('HTTP %d managed_admission_hold/%s: the proxy managed_admission middleware rejected '
+                'the write; it needs the management key as Bearer plus a valid client key in X-Api-Key'
+                % (error.code, detail.get('code') or '?'))
+    if isinstance(detail, str):
+        return 'HTTP %d: %s' % (error.code, detail)
+    return 'HTTP %d' % error.code
 
 
 def load_snapshot(path):
@@ -482,9 +516,12 @@ def main(argv=None):
     mgmt = args.mgmt_url.rstrip('/')
 
     try:
-        key = read_mgmt_key(args.keys_file)
+        key, client_key = read_keys(args.keys_file)
     except (OSError, KeyError) as error:
         log('ai-quota-priority: cannot read management key (%s); nothing changed' % error.__class__.__name__)
+        return 2
+    if not client_key and not args.dry_run:
+        log('ai-quota-priority: no APIKEY= line in keys file; managed_admission rejects writes without it; nothing changed')
         return 2
     try:
         auth_files = http_json('GET', mgmt + '/auth-files', key)
@@ -503,18 +540,27 @@ def main(argv=None):
             print(snapshot_note)
         print(render(plans, now))
         return 0
+    held = None
     for plan in plans:
         if plan.frozen:
             log('%s: %s' % (plan.provider, plan.note))
         for row in plan.rows:
             if not row.changed:
                 continue
+            who = '%s %s' % (plan.provider, row.cred.email or row.cred.name)
+            if held:
+                log('%s: PATCH priority %d skipped (%s); retry next run' % (who, row.desired, held))
+                continue
             try:
-                http_json('PATCH', mgmt + '/auth-files/fields', key, {'name': row.cred.name, 'priority': row.desired})
+                http_json('PATCH', mgmt + '/auth-files/fields', key,
+                          {'name': row.cred.name, 'priority': row.desired}, client_key=client_key)
                 log(describe(row))
             except (HTTPError, URLError, OSError, ValueError) as error:
-                log('%s %s: PATCH priority %d failed (%s); retry next run' % (
-                    plan.provider, row.cred.email or row.cred.name, row.desired, error))
+                text = http_error_text(error)
+                log('%s: PATCH priority %d failed (%s); retry next run' % (who, row.desired, text))
+                if 'managed_admission_hold' in text:
+                    # Every further write in this run would be held the same way.
+                    held = 'managed_admission_hold'
     return 0
 
 
