@@ -1,0 +1,10 @@
+[Unit]
+Description=AI quota priority: spend the proxy account whose weekly quota resets soonest first
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Deployment values (snapshot path, management URL, keys file) stay outside git.
+EnvironmentFile=-%h/.config/ai-bills/quota-priority.env
+ExecStart=%h/.local/bin/ai-quota-priority
+TimeoutStartSec=50

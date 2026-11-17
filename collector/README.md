@@ -211,3 +211,29 @@ row's `client`, `client_prefix`, `host` (native rows only: the part of the clien
 wins, and rows no rule claims are reported as `unassigned`, never guessed. Each period carries
 `attribution: {rules, assigned_requests, unassigned_requests}`. `ai-usage-report --by project`
 prints the same grouping in text mode; the dashboard exports it as CSV (`/api/usage/export`).
+
+## Reset-aware credential priority
+
+`ai-quota-priority` makes the proxy spend the account whose weekly quota resets soonest
+first. Each run (the example timer runs it every 60 s) reads the proxy management
+`auth-files` list and the snapshot's `claude_usage` / `codex_usage`, then sets each Claude and
+Codex credential's integer `priority` through `PATCH auth-files/fields`. The proxy treats
+priority as a strict tier and applies it at once; existing session bindings move only when
+they fail or expire.
+
+- The newest observation per credential wins: the proxy's recorded rate-limit headers
+  (fresh after every request) or the snapshot (covers idle accounts and early resets).
+- Exhausted: the proxy holds the credential out of rotation (Codex quota gate, credential-wide
+  cooldown), or a weekly/5h window is at 100 % or rejected with its reset still ahead. A window
+  whose reset has passed counts as reset. Fable-only and overage rejections are ignored.
+- Eligible credentials get `10 * N`, `10 * (N-1)`, ... by weekly reset, earliest first;
+  exhausted ones get 0. Resets within five minutes keep their current order. Only differing
+  values are written.
+- A "has quota" observation older than `--max-age` (default 20 min) is unknown. Any unknown
+  credential freezes its provider: nothing is promoted, only positively exhausted
+  credentials are lowered. Missing data never lowers a credential.
+
+Configuration: `AI_BILLS_PRIORITY_SNAPSHOT` (or `AI_BILLS_SNAPSHOT_TARGET`) for the snapshot,
+`AI_BILLS_CLIPROXY_MGMT_URL`, `AI_USAGE_KEYS_FILE`, and optionally
+`AI_BILLS_PRIORITY_PROVIDERS`, `AI_BILLS_PRIORITY_MAX_AGE`. `--dry-run` prints the decision
+table and writes nothing. Transient failures log one line and exit 0. The script keeps no state.
