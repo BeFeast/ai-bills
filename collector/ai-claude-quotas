@@ -17,7 +17,11 @@ A back-off belongs to the token that was refused, not to the address: it is stam
 fingerprint of that token, and a credential the proxy re-issued after a re-login (new file, new token)
 reads directly at once instead of waiting out the dead token's deadline. The Fable weekly allowance is
 not in the account-wide headers; the proxy records it per model (`7d_oi` on claude-fable* responses), so a
-header fallback takes it from there, and says so when neither source holds it."""
+header fallback takes it from there, and says so when neither source holds it.
+
+A newer observation always beats an older one. A per-model watermark older than the credential's last direct
+observation is not evidence, and an exhausted one is dropped as soon as the account-wide headers seen after it
+show that the weekly window was reset (a manual usage reset keeps the reset date but lowers the utilization)."""
 import hashlib
 import json
 import os
@@ -130,10 +134,41 @@ def proxy_quota_payload(signals):
     return windows or None
 
 
-def proxy_scoped_limits(model_quotas, now):
+def weekly_signal(signals):
+    """(utilization 0..1, reset epoch) of the account-wide 7-day window in one set of headers, or (None, None)."""
+    lower = {str(k).lower(): v for k, v in (signals or {}).items()} if isinstance(signals, dict) else {}
+    try:
+        used = float(lower['anthropic-ratelimit-unified-7d-utilization'])
+    except (KeyError, ValueError, TypeError):
+        used = None
+    try:
+        reset = int(lower['anthropic-ratelimit-unified-7d-reset'])
+    except (KeyError, ValueError, TypeError):
+        reset = None
+    return used, reset
+
+
+def reset_since(observation_signals, observed, account_quota):
+    """Whether the account-wide weekly window was reset after an observation: newer account headers carry a different
+    reset time, or a utilization lower than the one recorded with the observation (usage only grows inside a window)."""
+    if not isinstance(account_quota, dict):
+        return False
+    later = parse_time(account_quota.get('observed_at'))
+    if not later or not observed or later <= observed:
+        return False
+    then_used, then_reset = weekly_signal(observation_signals)
+    now_used, now_reset = weekly_signal(account_quota.get('signals'))
+    if then_reset is not None and now_reset is not None and then_reset != now_reset:
+        return True
+    return then_used is not None and now_used is not None and now_used < then_used - 0.01
+
+
+def proxy_scoped_limits(model_quotas, now, account_quota=None, newer_than=None):
     """The Fable weekly allowance as the proxy last saw it on a claude-fable* response (`7d_oi` headers), in the usage
     endpoint's `weekly_scoped` shape and stamped with its observation time. An exhausted allowance stays true until its
-    reset whatever its age (usage only grows inside a window); a lower value is used for STALE_SECONDS like any header."""
+    reset whatever its age (usage only grows inside a window), unless newer account-wide headers (`account_quota`) show
+    the weekly window was reset since; a lower value is used for STALE_SECONDS like any header. Nothing older than
+    `newer_than` (the credential's last direct observation) is evidence."""
     best = None
     for model, observation in (model_quotas or {}).items() if isinstance(model_quotas, dict) else ():
         if not FABLE_MODEL.match(str(model)) or not isinstance(observation, dict):
@@ -147,7 +182,11 @@ def proxy_scoped_limits(model_quotas, now):
             continue
         if not observed or reset <= now or not 0 <= used <= 100 or observed > now:
             continue
+        if newer_than and observed <= newer_than:
+            continue
         if used < 100 and (now - observed).total_seconds() > STALE_SECONDS:
+            continue
+        if used >= 100 and reset_since(observation.get('signals'), observed, account_quota):
             continue
         status = str(lower.get('anthropic-ratelimit-unified-7d_oi-status') or '').lower()
         limit = {'kind': 'weekly_scoped', 'group': 'weekly', 'percent': round(used, 2),
@@ -157,6 +196,33 @@ def proxy_scoped_limits(model_quotas, now):
         if best is None or observed > parse_time(best['observed_at']):
             best = limit
     return [best] if best else []
+
+
+def scope_name(limit):
+    scope = limit.get('scope') if isinstance(limit, dict) else None
+    model = scope.get('model') if isinstance(scope, dict) else None
+    return str((model or {}).get('display_name') or (model or {}).get('id') or '').lower() if isinstance(model, dict) else ''
+
+
+def newest_scoped(*groups):
+    """One limit per scoped model: the most recently observed among the given groups."""
+    best = {}
+    for group in groups:
+        for limit in group or []:
+            name, observed = scope_name(limit), parse_time(limit.get('observed_at'))
+            if observed and (name not in best or observed > parse_time(best[name]['observed_at'])):
+                best[name] = limit
+    return list(best.values())
+
+
+def last_direct_at(prior):
+    """When the credential last answered the direct request: a direct or retained entry holds that time as fetched_at,
+    a header-based one carries it forward under `last_direct_at`."""
+    if not isinstance(prior, dict) or not prior.get('ok'):
+        return None
+    if prior.get('source') in (None, 'direct', 'retained'):
+        return parse_time(prior.get('fetched_at'))
+    return parse_time(prior.get('last_direct_at'))
 
 
 def load_proxy_rows(path, kind):
@@ -254,14 +320,18 @@ def fallback(entry, identity, email, previous, proxy_quota, now, to_payload, car
     if not candidates:
         return
     observed, source, data = max(candidates, key=lambda item: item[0])
+    direct_at = last_direct_at(prior)
     if source == 'proxy_headers':
-        limits = carry(prior, now) if carry else []
-        if not limits and isinstance(row, dict):
-            limits = proxy_scoped_limits(row.get('model_quotas'), now)
+        carried = carry(prior, now) if carry else []
+        watermarks = proxy_scoped_limits(row.get('model_quotas'), now, account_quota=row, newer_than=direct_at) if isinstance(row, dict) else []
+        # Per scoped model the newer of what the last direct observation carried and what the proxy saw since.
+        limits = newest_scoped(carried, watermarks)
         # Without either, the card must not read "no scoped limit" as "nothing is limited".
         data = dict(data, limits=limits) if limits else dict(data, scoped_limits_observed=False)
     entry.pop('error', None)
     entry.update(ok=True, status=None, fetched_at=observed.isoformat(), data=data, source=source, direct=direct)
+    if source == 'proxy_headers' and direct_at:
+        entry['last_direct_at'] = direct_at.isoformat()
 
 
 def validate(data):

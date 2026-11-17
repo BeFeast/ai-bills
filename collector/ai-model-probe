@@ -9,7 +9,14 @@ pause, so one blip does not page anyone. Only outcome, status and a short messag
 no request or response body leaves this process.
 
 Runs from the snapshot wrapper on every collect but works at most hourly: between runs it
-repeats the previous snapshot's `model_probe` unchanged."""
+repeats the previous snapshot's `model_probe` unchanged.
+
+Two things are account state, not model faults, and are reported as such:
+- A model the provider answered 404 for is retired upstream although the proxy catalogue still lists it. It moves
+  to `retired` (with the time it was first seen) and is not called again for RETIRED_RECHECK, nor listed as a row.
+- When every Claude account is out of quota (the previous snapshot's direct quota observations, all fresh, each with
+  an account-wide window used up), a 1-token request can only answer 429; nothing is sent and the result says
+  `pool: exhausted` with the earliest reset. A run in which every model answered 429 says the same."""
 import json
 import os
 import sys
@@ -28,6 +35,10 @@ TIMEOUT = 30
 # The whole run stays well inside the 5-minute collect slot; models left when it runs out are reported, not skipped silently.
 BUDGET = 150
 ALERTS = {'unknown_model', 'unauthorized', 'server_error', 'unreachable'}
+# A retired model is tried again after a week, in case the provider brings the name back.
+RETIRED_RECHECK = 7 * 86400
+# Quota observations older than this cannot prove that the pool is exhausted (the collector runs every 5 minutes).
+USAGE_MAX_AGE = 15 * 60
 UNKNOWN_MODEL = ('not_found', 'not found', 'unknown provider', 'unknown model')
 
 
@@ -128,18 +139,78 @@ def check(base, key, model, open_url, timeout=TIMEOUT):
     return outcome, status, 'HTTP %s' % status if outcome == 'ok' else short(error_text(text), key)
 
 
-def probe(base, key, previous=None, open_url=urlopen, sleep=time.sleep, now=None, clock=time.monotonic):
+def account_exhausted(entry, now):
+    """(exhausted, earliest reset) of one Claude quota observation, or None when it proves nothing: failed, stale, or
+    without an account-wide window. A per-model allowance (Fable) used up leaves the other models callable."""
+    if not isinstance(entry, dict) or not entry.get('ok') or not isinstance(entry.get('data'), dict):
+        return None
+    observed = parse_time(entry.get('fetched_at'))
+    if not observed or not 0 <= (now - observed).total_seconds() <= USAGE_MAX_AGE:
+        return None
+    data, windows = entry['data'], []
+    for name in ('five_hour', 'seven_day'):
+        window = data.get(name)
+        if isinstance(window, dict) and isinstance(window.get('utilization'), (int, float)):
+            windows.append((float(window['utilization']), parse_time(window.get('resets_at'))))
+    for limit in data.get('limits') or []:
+        if isinstance(limit, dict) and limit.get('kind') in ('session', 'weekly_all') and isinstance(limit.get('percent'), (int, float)):
+            windows.append((float(limit['percent']), parse_time(limit.get('resets_at'))))
+    if not windows:
+        return None
+    resets = [reset for used, reset in windows if used >= 100 and reset and reset > now]
+    return (True, min(resets)) if resets else (False, None)
+
+
+def pool_exhausted(claude_usage, now):
+    """The earliest reset when every Claude account is provably out of quota, else None. One account the collector
+    could not read (other than a disabled one) leaves the question open, and the models are probed."""
+    if not isinstance(claude_usage, dict):
+        return None
+    entries = {id(entry): entry for entry in claude_usage.values() if isinstance(entry, dict)}.values()
+    verdicts = []
+    for entry in entries:
+        if not entry.get('ok') and str(entry.get('error') or '').startswith('Proxy account is disabled'):
+            continue
+        verdict = account_exhausted(entry, now)
+        if verdict is None:
+            return None
+        verdicts.append(verdict)
+    if not verdicts or not all(exhausted for exhausted, _ in verdicts):
+        return None
+    return min(reset for _, reset in verdicts)
+
+
+def carried_retired(previous, now):
+    """{model: row} of models found retired within RETIRED_RECHECK, from the previous result."""
+    rows = (previous or {}).get('retired') if isinstance(previous, dict) else None
+    kept = {}
+    for row in rows if isinstance(rows, list) else []:
+        since = parse_time(row.get('since')) if isinstance(row, dict) else None
+        if since and isinstance(row.get('model'), str) and 0 <= (now - since).total_seconds() < RETIRED_RECHECK:
+            kept[row['model']] = row
+    return kept
+
+
+def probe(base, key, previous=None, open_url=urlopen, sleep=time.sleep, now=None, clock=time.monotonic, claude_usage=None):
     now = now or datetime.now(timezone.utc)
     deadline = clock() + BUDGET
+    retired = carried_retired(previous, now)
+    # Every account out of quota: a request could only answer 429 (after the proxy tried each account), so none is sent.
+    # Checked on every collect, so probing resumes on the first collect after a reset.
+    exhausted_until = pool_exhausted(claude_usage, now)
+    if exhausted_until:
+        return {'checked_at': now.isoformat(), 'status': 'up', 'pool': 'exhausted', 'exhausted_until': exhausted_until.isoformat(),
+                'message': 'Every Claude account is out of quota until %s; models not probed' % exhausted_until.strftime('%Y-%m-%d %H:%M UTC'),
+                'models': [], 'retired': sorted(retired.values(), key=lambda row: row['model'])}
     # A passing result is repeated for the hour; a failing or incomplete one is re-checked after ten minutes, so one bad
-    # run neither pages for an hour nor hides a recovery.
-    if isinstance(previous, dict):
+    # run neither pages for an hour nor hides a recovery. A result that skipped every model for quota is never repeated.
+    if isinstance(previous, dict) and not (previous.get('pool') == 'exhausted' and not previous.get('models')):
         checked = parse_time(previous.get('checked_at'))
-        interval = PROBE_INTERVAL if previous.get('status') == 'up' else RECHECK_INTERVAL
+        interval = PROBE_INTERVAL if previous.get('status') == 'up' and previous.get('pool') != 'exhausted' else RECHECK_INTERVAL
         if checked and 0 <= (now - checked).total_seconds() < interval:
             return previous
     base = base.rstrip('/')
-    result = {'checked_at': now.isoformat(), 'status': 'up', 'message': '', 'models': []}
+    result = {'checked_at': now.isoformat(), 'status': 'up', 'pool': 'available', 'message': '', 'models': [], 'retired': []}
     # Models the last run had no time for go first, so a budget that always runs out never leaves the same ones unchecked.
     skipped_before = {row.get('model') for row in (previous or {}).get('models') or [] if isinstance(row, dict) and row.get('outcome') == 'skipped'} if isinstance(previous, dict) else set()
     try:
@@ -150,6 +221,8 @@ def probe(base, key, previous=None, open_url=urlopen, sleep=time.sleep, now=None
             models = catalog(base, key, open_url)
     except RuntimeError as error:
         return dict(result, status='down', message=short(error, key))
+    result['retired'] = sorted((row for model, row in retired.items() if model in models), key=lambda row: row['model'])
+    models = [model for model in models if model not in retired]
     for model in sorted(models, key=lambda name: name not in skipped_before):
         left = deadline - clock()
         if left < 5:
@@ -161,26 +234,35 @@ def probe(base, key, previous=None, open_url=urlopen, sleep=time.sleep, now=None
         if retried:
             sleep(RETRY_PAUSE)
             outcome, status, message = check(base, key, model, open_url, min(TIMEOUT, max(1, deadline - clock())))
+        if outcome == 'retired':
+            result['retired'].append({'model': model, 'since': now.isoformat(), 'http_status': status, 'message': message})
+            continue
         result['models'].append({'model': model, 'outcome': outcome, 'http_status': status, 'retried': retried, 'message': message})
+    result['retired'].sort(key=lambda row: row['model'])
     failing = [row for row in result['models'] if row['outcome'] in ALERTS]
     skipped = [row for row in result['models'] if row['outcome'] == 'skipped']
+    checked = [row for row in result['models'] if row['outcome'] != 'skipped']
+    retired_note = ', %d retired upstream' % len(result['retired']) if result['retired'] else ''
     if skipped and not failing:
         result['status'] = 'partial'
         result['message'] = '%d of %d Claude models checked before the time budget ran out' % (len(models) - len(skipped), len(models))
     elif failing:
         result['status'] = 'down'
         result['message'] = short('; '.join('%s: %s' % (row['model'], row['outcome']) for row in failing), key)
+    elif checked and all(row['outcome'] == 'rate_limited' for row in checked):
+        # Every model refused for quota: that is the accounts' state, and it says nothing about the model names.
+        result['pool'] = 'exhausted'
+        result['message'] = 'Every Claude model answered 429: the accounts are out of quota; model routing not verified' + retired_note
     else:
-        retired = sum(1 for row in result['models'] if row['outcome'] == 'retired')
-        result['message'] = '%d Claude models callable' % (len(models) - retired) + (', %d retired upstream' % retired if retired else '')
+        result['message'] = '%d Claude models callable' % len(checked) + retired_note
     return result
 
 
-def load_previous(path):
+def load_previous(path, bucket='model_probe'):
     if not path:
         return None
     try:
-        return json.loads(Path(path).read_text()).get('model_probe')
+        return json.loads(Path(path).read_text()).get(bucket)
     except (OSError, ValueError, AttributeError):
         return None
 
@@ -191,4 +273,5 @@ if __name__ == '__main__':
     if not key or not base.startswith(('http://', 'https://')):
         print('ai-model-probe: AI_BILLS_PROBE_URL and AI_BILLS_PROBE_API_KEY are required', file=sys.stderr)
         sys.exit(2)
-    print(json.dumps(probe(base, key, load_previous(os.environ.get('AI_BILLS_PREVIOUS_SNAPSHOT')))))
+    snapshot = os.environ.get('AI_BILLS_PREVIOUS_SNAPSHOT')
+    print(json.dumps(probe(base, key, load_previous(snapshot), claude_usage=load_previous(snapshot, 'claude_usage'))))
