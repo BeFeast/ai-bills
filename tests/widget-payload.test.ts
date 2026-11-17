@@ -102,6 +102,13 @@ describe('widget payload', () => {
     expect([modelTone(0, false), modelTone(5, false), modelTone(24, false), modelTone(25, false), modelTone(50, true), modelTone(null, false)]).toEqual(['bad', 'warn', 'warn', undefined, 'bad', undefined]);
   });
 
+  it('carries the plan the provider reports, not one from a file name or the inventory', () => {
+    const codex: ProviderUsage = { account: account('codex-personal', 'codex', 'Codex · one@example.test'), ok: true, fetchedAt: new Date(now - 60_000).toISOString(), sourceUrl: 'snapshot',
+      data: { plan_type: 'plus', rate_limit: { allowed: true, limit_reached: false, primary_window: { used_percent: 20, limit_window_seconds: 18000, reset_at: 1790000000 } } } as never };
+    const payload = buildWidgetPayload({ usage: usage([codex, claude('work', one, 40, 10)]), snapshot: { body: {}, version: new Date(now - 60_000).toISOString() }, now, timezone: 'UTC' });
+    expect(Object.fromEntries(payload.accounts.map(row => [row.key, row.plan]))).toEqual({ 'codex-personal': 'plus', work: null });
+  });
+
   it('decides "today" in the instance timezone, not in UTC', () => {
     expect(localDate('UTC', new Date('2026-09-23T22:30:00Z'))).toBe('2026-09-23');
     expect(localDate('Asia/Jerusalem', new Date('2026-09-23T22:30:00Z'))).toBe('2026-09-24');

@@ -115,7 +115,7 @@ authenticates management writes as a client request, `client_key` is required.
 
 `GET /api/guards` reports five up/down guards: no usable Claude quota from any
 source for more than 5 hours, proxy and website disagreeing on two consecutive
-checks (state, or more than 10 percentage points), the collector's hourly model
+checks (state, or more than 10 percentage points), the collector's daily model
 probe, configured quota links (`quota_snapshot_key`, a collector-shaped
 `proxy_account_id`, Claude/Codex binding members) that name nothing in the snapshot,
 and Codex credits spent while another Codex account has room.

@@ -20,25 +20,36 @@ export type QuotaState = 'sign_in' | 'available' | 'exhausted' | 'unknown';
 export type QuotaReading = { state: QuotaState; used: Record<string, number> };
 export type CheckVerdict = 'consistent' | 'mismatch' | 'insufficient';
 export type CheckResult = { verdict: CheckVerdict; reason: string; proxy: QuotaReading; second: QuotaReading; maxDeltaPp: number | null };
-export type AccountCheck = CheckResult & { accountKey: string; provider: string; checkedAt: string; streak: number; flagged: boolean };
+/** `lastMismatchAt`: the newest run that found a disagreement; a flag nobody re-confirmed for FLAG_EXPIRES_MS lapses. */
+export type AccountCheck = CheckResult & { accountKey: string; provider: string; checkedAt: string; streak: number; flagged: boolean; lastMismatchAt: string | null };
+/** A flagged disagreement that no run could confirm for this long (only insufficient runs since) is no longer current. */
+export const FLAG_EXPIRES_MS = 2 * 3600_000;
 
 /** Session, weekly and every per-model weekly window of a Claude payload. Exhausted means an account-wide window is
- * used up; a used-up per-model allowance (Fable) is normal and compared only by its percentage. */
-export function claudeReading(data: ClaudeUsagePayload | undefined): QuotaReading {
+ * used up; a used-up per-model allowance (Fable) is normal and compared only by its percentage. With `observedSince`,
+ * a window that carries its own observation time (a per-model allowance carried over from an earlier read) is left
+ * out when it was seen before then: an old value is no current evidence and must not read as a disagreement. */
+export function claudeReading(data: ClaudeUsagePayload | undefined, observedSince?: number): QuotaReading {
+  const current = claudeWindows(data).filter((window) => {
+    if (observedSince === undefined || !window.observedAt) return true;
+    const seen = Date.parse(window.observedAt);
+    return !Number.isFinite(seen) || seen >= observedSince;
+  });
   const used: Record<string, number> = {};
-  for (const window of claudeWindows(data)) used[window.label] = window.usedPercent;
+  for (const window of current) used[window.label] = window.usedPercent;
   if (!Object.keys(used).length) return { state: 'unknown', used };
-  const accountWide = claudeWindows(data).filter((window) => window.kind !== 'weekly_scoped');
+  const accountWide = current.filter((window) => window.kind !== 'weekly_scoped');
   return { state: accountWide.some((window) => window.usedPercent >= 100) ? 'exhausted' : 'available', used };
 }
 
-/** What the proxy knows about the account: its credential state first, then a recent direct or header observation. */
+/** What the proxy knows about the account: its credential state first, then a recent direct or header observation.
+ * Windows older than PROXY_MAX_AGE_MS (a Fable allowance a header fallback carried from hours ago) are not compared. */
 export function proxyClaudeReading(proxy: ProviderUsage, now: number): QuotaReading {
   if (proxy.proxyAuth?.state === 'expired') return { state: 'sign_in', used: {} };
   const observed = Date.parse(proxy.fetchedAt);
   const derived = proxy.source === undefined || proxy.source === 'direct' || proxy.source === 'proxy_headers';
   if (!proxy.ok || !derived || !Number.isFinite(observed) || now - observed > PROXY_MAX_AGE_MS) return { state: 'unknown', used: {} };
-  return claudeReading(proxy.data as ClaudeUsagePayload | undefined);
+  return claudeReading(proxy.data as ClaudeUsagePayload | undefined, now - PROXY_MAX_AGE_MS);
 }
 
 /** The website's own answer: signed out (401/403), or its windows. */
@@ -69,12 +80,16 @@ export function checkDue(scope: string | null, accountKey: string, now = Date.no
 }
 
 /** Records one run. A mismatch extends the streak, agreement ends it; an insufficient run is no evidence either way and
- * leaves the streak as it was (a long proxy back-off must not hide a disagreement on either side of it). */
+ * leaves the streak as it was (a long proxy back-off must not hide a disagreement on either side of it). A flag carried
+ * only by insufficient runs lapses FLAG_EXPIRES_MS after the last mismatch, so a stale disagreement does not stay on
+ * screen for days; the kept streak still flags again on the very next mismatch. */
 export function recordCheck(scope: string | null, accountKey: string, provider: string, result: CheckResult, now = Date.now()): AccountCheck {
   const previous = checks.get(slot(scope, accountKey));
   const streak = result.verdict === 'mismatch' ? (previous?.streak ?? 0) + 1 : result.verdict === 'insufficient' ? previous?.streak ?? 0 : 0;
-  const check: AccountCheck = { ...result, accountKey, provider, checkedAt: new Date(now).toISOString(), streak,
-    flagged: streak >= FLAG_AFTER && (result.verdict === 'mismatch' || previous?.flagged === true) };
+  const lastMismatchAt = result.verdict === 'mismatch' ? new Date(now).toISOString() : result.verdict === 'insufficient' ? previous?.lastMismatchAt ?? null : null;
+  const recent = lastMismatchAt !== null && now - Date.parse(lastMismatchAt) <= FLAG_EXPIRES_MS;
+  const check: AccountCheck = { ...result, accountKey, provider, checkedAt: new Date(now).toISOString(), streak, lastMismatchAt,
+    flagged: streak >= FLAG_AFTER && recent && (result.verdict === 'mismatch' || previous?.flagged === true) };
   checks.set(slot(scope, accountKey), check);
   return check;
 }

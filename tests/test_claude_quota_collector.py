@@ -201,6 +201,63 @@ class QuotaFallbackTests(unittest.TestCase):
         proxy['a@example.invalid']['model_quotas'] = {'claude-fable-5': {'observed_at': '2026-09-21T08:30:00Z', 'signals': expired}}
         self.assertNotIn('limits', self.collect(module, request, proxy_quota=proxy)[0]['data'])
 
+    def test_an_exhausted_fable_watermark_ends_when_newer_headers_show_a_manual_reset(self):
+        # 17.11: a manual usage reset kept the reset date but dropped the weekly utilization from 100 % to 65 %. The Fable
+        # watermark seen before it said exhausted; it must not outlive the reset the account-wide headers already show.
+        module = load('ai-claude-quotas')
+        request, _ = self.rejecting([429])
+        reset = int((self.NOW + timedelta(days=2)).timestamp())
+        before = {'Anthropic-Ratelimit-Unified-7d_oi-Utilization': '1.0', 'Anthropic-Ratelimit-Unified-7d_oi-Reset': str(reset),
+                  'Anthropic-Ratelimit-Unified-7d_oi-Status': 'rejected',
+                  'Anthropic-Ratelimit-Unified-7d-Utilization': '1.0', 'Anthropic-Ratelimit-Unified-7d-Reset': str(reset)}
+        account = {'Anthropic-Ratelimit-Unified-7d-Utilization': '0.65', 'Anthropic-Ratelimit-Unified-7d-Reset': str(reset)}
+        proxy = {'a@example.invalid': {'observed_at': '2026-09-21T08:30:00Z', 'signals': account,
+                                       'model_quotas': {'claude-fable-5': {'observed_at': '2026-09-20T07:00:00Z', 'signals': before}}}}
+        entry, _ = self.collect(module, request, proxy_quota=proxy)
+        self.assertEqual((entry['source'], entry['data']['seven_day']['utilization']), ('proxy_headers', 65.0))
+        self.assertNotIn('limits', entry['data'])
+        self.assertIs(entry['data']['scoped_limits_observed'], False)
+        # A moved reset time is a reset as well.
+        proxy['a@example.invalid']['signals'] = dict(account, **{'Anthropic-Ratelimit-Unified-7d-Utilization': '1.0',
+                                                                  'Anthropic-Ratelimit-Unified-7d-Reset': str(reset + 7 * 86400)})
+        self.assertNotIn('limits', self.collect(module, request, proxy_quota=proxy)[0]['data'])
+        # Without a reset in between the exhausted allowance still holds until its own reset.
+        proxy['a@example.invalid']['signals'] = dict(account, **{'Anthropic-Ratelimit-Unified-7d-Utilization': '1.0'})
+        [limit] = self.collect(module, request, proxy_quota=proxy)[0]['data']['limits']
+        self.assertEqual(limit['percent'], 100.0)
+
+    def test_a_direct_observation_newer_than_the_proxy_watermark_wins(self):
+        # The direct endpoint is the provider's own answer: an older proxy watermark may neither replace nor contradict it.
+        module = load('ai-claude-quotas')
+        request, _ = self.rejecting([429])
+        identity = hashlib.sha256(b'oauth:claude-a.json').hexdigest()[:24]
+        reset = int((self.NOW + timedelta(days=2)).timestamp())
+        exhausted = {'Anthropic-Ratelimit-Unified-7d_oi-Utilization': '1.0', 'Anthropic-Ratelimit-Unified-7d_oi-Reset': str(reset),
+                     'Anthropic-Ratelimit-Unified-7d_oi-Status': 'rejected'}
+        account = {'Anthropic-Ratelimit-Unified-7d-Utilization': '0.6', 'Anthropic-Ratelimit-Unified-7d-Reset': str(reset)}
+        fable = {'kind': 'weekly_scoped', 'percent': 82, 'resets_at': '2026-09-23T08:00:00+00:00', 'is_active': False, 'scope': {'model': {'display_name': 'Fable'}}}
+        # The last direct read (02:00) is older than five hours' retention but newer than the watermark (yesterday).
+        previous = {identity: {'ok': True, 'source': 'direct', 'fetched_at': '2026-09-21T02:00:00+00:00', 'data': {'limits': [fable]}}}
+        proxy = {'a@example.invalid': {'observed_at': '2026-09-21T08:30:00Z', 'signals': account,
+                                       'model_quotas': {'claude-fable-5': {'observed_at': '2026-09-20T07:00:00Z', 'signals': exhausted}}}}
+        entry, _ = self.collect(module, request, previous=previous, proxy_quota=proxy)
+        self.assertEqual(entry['source'], 'proxy_headers')
+        self.assertNotIn('limits', entry['data'])
+        self.assertEqual(entry['last_direct_at'], '2026-09-21T02:00:00+00:00')
+        # The time of the last direct read is carried through consecutive header fallbacks.
+        again, _ = self.collect(module, request, previous={identity: entry}, proxy_quota=proxy)
+        self.assertEqual((again['last_direct_at'], 'limits' in again['data']), ('2026-09-21T02:00:00+00:00', False))
+        # A watermark seen after the direct read is newer evidence and wins over the carried direct value.
+        recent = dict(exhausted, **{'Anthropic-Ratelimit-Unified-7d_oi-Utilization': '0.9', 'Anthropic-Ratelimit-Unified-7d_oi-Status': 'allowed'})
+        proxy['a@example.invalid']['model_quotas'] = {'claude-fable-5': {'observed_at': '2026-09-21T08:20:00Z', 'signals': recent}}
+        within = {identity: dict(previous[identity], fetched_at='2026-09-21T08:00:00+00:00')}
+        [limit] = self.collect(module, request, previous=within, proxy_quota=proxy)[0]['data']['limits']
+        self.assertEqual((limit['percent'], limit['observed_at']), (90.0, '2026-09-21T08:20:00+00:00'))
+        # And the direct value wins when it is the newer of the two.
+        proxy['a@example.invalid']['model_quotas'] = {'claude-fable-5': {'observed_at': '2026-09-21T07:50:00Z', 'signals': recent}}
+        [limit] = self.collect(module, request, previous=within, proxy_quota=proxy)[0]['data']['limits']
+        self.assertEqual((limit['percent'], limit['observed_at']), (82, '2026-09-21T08:00:00+00:00'))
+
     def test_server_error_is_retried_with_jitter_then_succeeds(self):
         module = load('ai-claude-quotas')
         request, calls = self.rejecting([503, 502, 200])

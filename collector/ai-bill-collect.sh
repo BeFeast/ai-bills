@@ -84,7 +84,7 @@ USAGE=$(curl -sf -m 10 "$CLIPROXY_MGMT_URL/api-key-usage" -H "Authorization: Bea
 CLAUDE_USAGE=$(uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-claude-quotas") || CLAUDE_USAGE='{}'
 [ -n "$CLAUDE_USAGE" ] || CLAUDE_USAGE='{}'
 
-# --- hourly synthetic probe: every Claude model the proxy catalogues answers a 1-token request ---
+# --- daily synthetic probe: every Claude model the proxy catalogues answers a 1-token request ---
 # The probe gates itself on the previous snapshot's model_probe.checked_at; between runs it
 # repeats that result. The client key goes to the probe through its environment only.
 MODEL_PROBE='{}'
@@ -149,8 +149,21 @@ print(json.dumps(d.get('payments', []), default=str))
 
 # --- token ledger rollup (see [[ai-usage-ledger]]) — real per-request accounting,
 # --- unlike maestro_cost_today, which only ever saw the Maestro orchestrator.
+# With AI_USAGE_ROLLUP_CACHE set, the rollup is computed outside this 5-minute path
+# (ai-usage-rollup-cache, its own schedule) and only read here: parsing the whole
+# ledger takes minutes once it grows past a gigabyte, which made runs overrun their slot.
+# A cache older than AI_USAGE_ROLLUP_MAX_AGE seconds is a failed source, not usage.
 LEDGER_STATUS=fresh
-LEDGER=$(uv run --project "$COLLECTOR_DIR" --frozen python "${AI_USAGE_REPORT_BIN:-$HOME/.local/bin/ai-usage-report}" --rollup 2>/dev/null) || { LEDGER='{}'; LEDGER_STATUS=error; }
+if [ -n "${AI_USAGE_ROLLUP_CACHE:-}" ]; then
+  LEDGER_AGE=$(( $(date +%s) - $(stat -c %Y "$AI_USAGE_ROLLUP_CACHE" 2>/dev/null || echo 0) ))
+  if [ "$LEDGER_AGE" -le "${AI_USAGE_ROLLUP_MAX_AGE:-1800}" ]; then
+    LEDGER=$(jq -ce 'select(type == "object")' "$AI_USAGE_ROLLUP_CACHE" 2>/dev/null) || { LEDGER='{}'; LEDGER_STATUS=error; }
+  else
+    LEDGER='{}'; LEDGER_STATUS=error
+  fi
+else
+  LEDGER=$(uv run --project "$COLLECTOR_DIR" --frozen python "${AI_USAGE_REPORT_BIN:-$HOME/.local/bin/ai-usage-report}" --rollup 2>/dev/null) || { LEDGER='{}'; LEDGER_STATUS=error; }
+fi
 [ -n "$LEDGER" ] || LEDGER='{}'
 REGISTRY=$(uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-account-inventory") || REGISTRY='{"accounts":[],"sources":[{"id":"inventory","status":"error"}]}'
 

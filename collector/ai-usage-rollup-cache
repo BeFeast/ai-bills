@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# ai-usage-rollup-cache — compute the token-ledger rollup on its own schedule and
+# replace AI_USAGE_ROLLUP_CACHE atomically; ai-bill-collect.sh only reads that file.
+# One run at a time (flock); a failed or empty rollup leaves the previous cache in place,
+# so the collector reports the source as failed once the cache outlives its max age.
+set -euo pipefail
+: "${AI_USAGE_ROLLUP_CACHE:?Set AI_USAGE_ROLLUP_CACHE}"
+COLLECTOR_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+exec 8>"$AI_USAGE_ROLLUP_CACHE.lock"
+flock -n 8 || exit 0
+TMP=$(mktemp "$AI_USAGE_ROLLUP_CACHE.XXXXXX")
+trap 'rm -f "$TMP"' EXIT
+uv run --project "$COLLECTOR_DIR" --frozen python "${AI_USAGE_REPORT_BIN:-$COLLECTOR_DIR/ai-usage-report}" --rollup > "$TMP"
+jq -e 'type == "object" and has("today") and has("month")' "$TMP" >/dev/null
+chmod 0600 "$TMP"
+mv -f -- "$TMP" "$AI_USAGE_ROLLUP_CACHE"

@@ -8,6 +8,7 @@ import { isPendingObservation, type ProviderUsage } from './usage';
 import { usageEvidence, type UsageEvidence } from './usage-evidence';
 import { getUsageResponse, type UsageResponseBody } from './usage-service';
 import { creditDrain, PAYING_FROM_CREDITS, type CreditDrain } from './codex-credits';
+import { reportedPlan } from './plans';
 
 /**
  * The compact answer a desktop widget polls: every account of the tenant with its limit windows (the
@@ -20,6 +21,8 @@ export type WidgetAccountState = UsageEvidence['state'] | 'pending';
 export type WidgetWindow = HeroWindow & { scoped: boolean };
 export type WidgetAccount = {
   key: string; provider: string; label: string; email: string;
+  /** The plan the provider's usage endpoint reports (Codex `plan_type`, e.g. `plus`); null when it reports none. */
+  plan: string | null;
   state: WidgetAccountState; message: string | null; observedAt: string | null;
   /** The window that stops the next request first (as the Overview hero shows it); null while pending or when the source failed without a last answer. */
   limiting: WidgetWindow | null;
@@ -131,7 +134,7 @@ function widgetModels(results: ProviderUsage[], accounts: WidgetAccount[]): Widg
 }
 
 function widgetAccount(result: ProviderUsage, now: number): WidgetAccount {
-  const base = { key: result.account.key, provider: result.account.provider, label: result.account.label, email: result.account.email };
+  const base = { key: result.account.key, provider: result.account.provider, label: result.account.label, email: result.account.email, plan: reportedPlan(result) };
   if (isPendingObservation(result)) return { ...base, state: 'pending', message: 'Waiting for the first quota observation', observedAt: null, limiting: null, headline: null, windows: [], creditDrain: null };
   const evidence = usageEvidence(result, now);
   const { windows: heroWindows, limiting: heroLimiting } = accountWindows(result);

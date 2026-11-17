@@ -55,8 +55,8 @@ the wrapper through `AI_BILLS_PROXY_QUOTA_FILE`, no extra provider request), or
 (Claude: five hours, one session window, which also bounds the age of proxy header quota and carried per-model limits). A fallback entry keeps `ok`
 and `data` with the fallback's own `fetched_at`, has `status: null`, and records how the
 direct request ended under `direct` (`status`, `error`, `attempted_at`). The dashboard
-shows the number with a "Check rate-limited" or "Check failed" badge and the fallback's
-observation time; alerts report the source as degraded, not failed. Only transient
+shows the number with the fallback's observation time and names the failed check
+("Check rate-limited" or "Check failed") in the number's tooltip; alerts report the source as degraded, not failed. Only transient
 failures fall back: a definite rejection such as HTTP 401 or 403 means the credential is
 the problem and the entry stays `ok: false` with the direct status and error, as it does
 when no alternative exists.
@@ -81,7 +81,7 @@ and lists the rename-proof id under `aliases`.
 
 `ai-model-probe` (run by the wrapper when the keys file has an `APIKEY=` line;
 `AI_BILLS_MODEL_PROBE=0` disables it, `AI_BILLS_PROBE_URL` overrides the proxy base derived
-from the management URL) checks hourly that every `claude-*` model in the proxy's
+from the management URL) checks once a day that every `claude-*` model in the proxy's
 `/v1/models` answers a 1-token `/v1/messages` request. The snapshot's `model_probe` holds
 `{checked_at, status: up|down, message, models: [{model, outcome, http_status, retried,
 message}]}`; between checks the previous result is repeated. Outcomes: `ok`, `rate_limited`
@@ -118,6 +118,12 @@ current calendar month in `AI_USAGE_TIMEZONE`, independently of trend length.
 Both carry per-client/model rankings, full API-equivalent (null if any price is
 missing), and `priced_api_equivalent_usd` as the known subtotal. Ledger files are
 never rewritten. Rankings sort by total tokens; API-equivalent is not a debit.
+
+`ai-bill-collect.sh` runs the rollup inline only when `AI_USAGE_ROLLUP_CACHE` is unset.
+With it set, `ai-usage-rollup-cache` (own schedule, e.g. every 15 minutes) writes the
+rollup to that file atomically and the collector reads it; a file older than
+`AI_USAGE_ROLLUP_MAX_AGE` seconds (default 1800) is reported as a failed
+`token-ledger` source with an empty ledger, never as zero usage.
 
 Rollup reads only timestamp-month ledger partitions overlapping the current month,
 rolling 24 hours, or trend (30 days by default), with adjacent-date padding for timezones
@@ -211,3 +217,35 @@ row's `client`, `client_prefix`, `host` (native rows only: the part of the clien
 wins, and rows no rule claims are reported as `unassigned`, never guessed. Each period carries
 `attribution: {rules, assigned_requests, unassigned_requests}`. `ai-usage-report --by project`
 prints the same grouping in text mode; the dashboard exports it as CSV (`/api/usage/export`).
+
+## Reset-aware credential priority
+
+`ai-quota-priority` makes the proxy spend the account whose weekly quota resets soonest
+first. Each run (the example timer runs it every 60 s) reads the proxy management
+`auth-files` list and the snapshot's `claude_usage` / `codex_usage`, then sets each Claude and
+Codex credential's integer `priority` through `PATCH auth-files/fields`. The proxy treats
+priority as a strict tier and applies it at once; existing session bindings move only when
+they fail or expire.
+
+- The newest observation per credential wins: the proxy's recorded rate-limit headers
+  (fresh after every request) or the snapshot (covers idle accounts and early resets).
+- Exhausted: the proxy holds the credential out of rotation (Codex quota gate, credential-wide
+  cooldown), or a weekly/5h window is at 100 % or rejected with its reset still ahead. A window
+  whose reset has passed counts as reset. Fable-only and overage rejections are ignored.
+- Eligible credentials get `10 * N`, `10 * (N-1)`, ... by weekly reset, earliest first;
+  exhausted ones get 0. Resets within five minutes keep their current order. Only differing
+  values are written.
+- A "has quota" observation older than `--max-age` (default 20 min) is unknown. Any unknown
+  credential freezes its provider: nothing is promoted, only positively exhausted
+  credentials are lowered. Missing data never lowers a credential.
+
+Configuration: `AI_BILLS_PRIORITY_SNAPSHOT` (or `AI_BILLS_SNAPSHOT_TARGET`) for the snapshot,
+`AI_BILLS_CLIPROXY_MGMT_URL`, `AI_USAGE_KEYS_FILE`, and optionally
+`AI_BILLS_PRIORITY_PROVIDERS`, `AI_BILLS_PRIORITY_MAX_AGE`. `--dry-run` prints the decision
+table and writes nothing. Transient failures log one line and exit 0. The script keeps no state.
+
+The keys file needs both `MGMT=` and `APIKEY=`. Every request sends `Authorization: Bearer
+<MGMT>`; writes also send the client key as `X-Api-Key: <APIKEY>`, because a proxy with
+`managed-admission` enabled holds non-GET management requests from unclassified callers
+(`403 managed_admission_hold/authentication_failed`). Never put the client key in the Bearer
+header: the proxy counts it as a failed management login and bans the address after five.

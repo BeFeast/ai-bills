@@ -10,6 +10,7 @@ import { fmtMoney, fmtTokens, fmtDate } from './format';
 import { ProviderIcon } from './ProviderIcon';
 import { AccountBrowserAccess } from './AccountBrowserAccess';
 import type { RegistryAccount } from '@/lib/accounts';
+import { planDrift } from '@/lib/plans';
 import { Button, ButtonLink, Card, Cell, Dialog, Input, Notice, Panel, Pill, Progress, Select, StatTile, Table, TileGrid, type Column } from './ui';
 
 type View = 'overview' | 'subscriptions' | 'accounts' | 'usage' | 'alerts' | 'routing' | 'details';
@@ -67,7 +68,7 @@ const subscriptionColumns: Column<'sub' | 'plan' | 'cost' | 'renew' | 'access'>[
   { key: 'sub', label: 'Subscription / account' }, { key: 'plan', label: 'Plan' }, { key: 'cost', label: 'Cost' }, { key: 'renew', label: 'Renewal or expiry' }, { key: 'access', label: 'Access' },
 ];
 
-export function ProductOverviewPanel({ data, accounts, registry = [], view, onView, onUpdated, error, now = Date.now() }: { data: ProductOverview | null; accounts: ProviderUsage[]; registry?: RegistryAccount[]; view: View; onView: (view: View) => void; onUpdated?: () => void | Promise<void>; error?: string; now?: number }) {
+export function ProductOverviewPanel({ data, accounts, registry = [], view, onView, onUpdated, error, now = Date.now(), guardNotes }: { data: ProductOverview | null; accounts: ProviderUsage[]; registry?: RegistryAccount[]; view: View; onView: (view: View) => void; onUpdated?: () => void | Promise<void>; error?: string; now?: number; guardNotes?: Record<string, string[]> }) {
   const [draft, setDraft] = useState<SubscriptionDraft | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
@@ -117,7 +118,8 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
     switch (column.key) {
       // A recorded service period that is over contradicts an `active` status: say so instead of counting the plan as current.
       case 'sub': return <div className="identity"><ProviderIcon provider={s.provider} /><Cell main={s.label} sub={`${s.provider}${s.status === 'cancelled' || s.status === 'expired' ? ` · ${s.status}` : s.status !== 'active' ? ' · status unverified' : endedButActive(s) ? ' · ended, still marked active' : ''}`} /></div>;
-      case 'plan': return s.plan || 'Plan not recorded';
+      // The provider's own usage endpoint outranks the inventory text: show what it reports and what was recorded.
+      case 'plan': { const drift = planDrift(s, accounts); return drift ? <Cell main={drift.plan} sub={`reported by the provider · recorded as ${drift.declared}`} /> : s.plan || 'Plan not recorded'; }
       case 'cost': return <Cell main={<span className="tabular">{money(s.amount, s.currency)}</span>} sub={s.amount !== null ? `per ${s.period === 'year' ? 'year' : s.period === 'month' ? 'month' : 'billing period'}${s.costEvidence === 'estimated' ? ' · estimate' : ''}` : null} />;
       case 'renew': return s.renewsAt ? <Cell main={date(s.renewsAt)} sub={s.renewsAt.slice(0,10) < today ? 'Past renewal; check billing' : 'Renews'} /> : s.endsAt ? <Cell main={date(s.endsAt)} sub={s.endsAt.slice(0,10) < today ? 'Recorded end date' : 'Ends'} /> : <Cell main={<span className="date-missing">Date not recorded</span>} sub="Check account billing" />;
       case 'access': return <AccountBrowserAccess subscription={s}>{view === 'subscriptions' ? <Button variant="ghost" size="sm" aria-label={`Edit ${s.label} subscription`} onClick={() => { setSaveError(''); setDraft({ id: s.id, label: s.label, amount: s.amount === null ? '' : String(s.amount), currency: s.currency, period: s.period, renewsAt: s.renewsAt?.slice(0,10) || '', endsAt: s.endsAt?.slice(0,10) || '', status: s.status }); }}>Edit</Button> : null}</AccountBrowserAccess>;
@@ -140,7 +142,7 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
 
   const hero = view === 'overview' ? buildLimitsHero({ usage: accounts, registry, last24h: data.usage.last24h, now }) : null;
   return <>
-    {hero ? <LimitsHero hero={hero} now={now} subscriptions={subscriptions} onView={onView} /> : null}
+    {hero ? <LimitsHero hero={hero} now={now} subscriptions={subscriptions} onView={onView} notes={guardNotes} /> : null}
 
     {view === 'details' ? <TileGrid>
       <StatTile label="Active subscriptions" value={<>{data.summary.activeSubscriptionCount}{data.summary.subscriptionCountComplete === false ? '+' : ''}</>} note={data.summary.subscriptionCountComplete ? 'Plans and accounts' : 'Some plan statuses need checking'} onClick={() => onView('subscriptions')} />

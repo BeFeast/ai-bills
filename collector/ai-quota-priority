@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""Order proxy credentials so the account whose weekly quota resets soonest is spent first.
+
+Runs once per invocation (a systemd timer calls it every 60 s) and keeps no state of its own.
+For each provider (claude, codex) it reads:
+
+* the proxy management list `GET <mgmt>/auth-files`: per credential the current `priority`,
+  credential-wide cooldowns, Codex `quota_exhausted_until`, and the rate-limit headers the proxy
+  recorded from the account's own traffic (`quota.signals` and `model_quotas.*.signals`);
+* the collector snapshot (`claude_usage`, `codex_usage`), which also covers idle accounts and
+  early or manual resets.
+
+For each credential the newest observation wins. A credential is *exhausted* while the proxy
+holds it out of rotation, or while its newest observation shows a weekly or 5h window at 100 %
+(or rejected) whose reset is still ahead. An exhausted window whose reset has passed counts as
+reset. A credential whose newest observation shows quota is *eligible* only if that observation
+is younger than `--max-age`; otherwise its state is *unknown*.
+
+Eligible credentials are sorted by weekly reset, earliest first, and get the highest priorities
+(`STEP * N`, `STEP * (N-1)`, ... for N active credentials); exhausted ones get `LOWEST`. Resets
+within `--tie-seconds` of each other keep their current relative order, so noise never flips
+them. When any credential of a provider is unknown, that provider is frozen: nothing is
+promoted, and only credentials positively seen as exhausted are lowered. Missing data never
+lowers a credential.
+
+The proxy applies a priority change at once through `PATCH <mgmt>/auth-files/fields`. Only
+values that differ are written. Writes send the management key as Bearer and the client key
+(`APIKEY=`) in `X-Api-Key`: the proxy's managed_admission middleware holds non-GET management
+requests from unclassified callers. Transient failures (proxy unreachable, unreadable snapshot,
+a failed PATCH) log one line and exit 0; the next run retries.
+"""
+import argparse
+import hashlib
+import json
+import os
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+STEP = 10
+LOWEST = 0
+WEEK = 7 * 24 * 3600
+FIVE_HOURS = 5 * 3600
+PERIODS = {'weekly': WEEK, '5h': FIVE_HOURS}
+PROVIDERS = ('claude', 'codex')
+DEFAULT_MGMT_URL = 'http://127.0.0.1:23020/v0/management'
+DEFAULT_KEYS_FILE = '/opt/cliproxyapi/.keys'
+
+
+@dataclass
+class Window:
+    kind: str                # 'weekly' or '5h'
+    used: float | None       # percent, 0..100
+    reset: float | None      # epoch seconds
+    rejected: bool = False
+
+
+@dataclass
+class Observation:
+    source: str
+    observed_at: float
+    windows: list
+    blocked: bool = False    # provider said "limit reached" without naming the window
+
+
+@dataclass
+class Credential:
+    name: str
+    provider: str
+    email: str
+    priority: int = 0
+    active: bool = True
+    hold_until: float | None = None
+    hold_reason: str = ''
+    observations: list = field(default_factory=list)
+
+
+@dataclass
+class Verdict:
+    state: str               # 'eligible' | 'exhausted' | 'unknown'
+    weekly_reset: float | None = None
+    weekly_used: float | None = None
+    until: float | None = None
+    source: str = ''
+    age: float | None = None
+    reason: str = ''
+
+
+# ---------------------------------------------------------------- parsing helpers
+
+def parse_time(value):
+    """ISO-8601 string or epoch number -> epoch seconds, else None."""
+    if value is None or value == '':
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    text = str(value).strip()
+    try:
+        number = float(text)
+        return number if number > 0 else None
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.timestamp()
+
+
+def as_float(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def header_map(signals):
+    return {str(k).lower(): v for k, v in (signals or {}).items()}
+
+
+def claude_signal_windows(signals):
+    """Anthropic unified rate-limit headers -> windows. Fable-only (7d_oi) and overage are model-scoped and ignored."""
+    h = header_map(signals)
+    windows = []
+    for tag, kind in (('7d', 'weekly'), ('5h', '5h')):
+        prefix = 'anthropic-ratelimit-unified-%s-' % tag
+        status = str(h.get(prefix + 'status', '')).strip().lower()
+        used = as_float(h.get(prefix + 'utilization'))
+        reset = parse_time(h.get(prefix + 'reset'))
+        if not status and used is None and reset is None:
+            continue
+        windows.append(Window(kind, None if used is None else used * 100.0, reset, status == 'rejected'))
+    return windows
+
+
+def codex_window_kind(minutes=None, seconds=None):
+    if seconds is None and minutes is not None:
+        seconds = minutes * 60
+    if not seconds:
+        return None
+    if abs(seconds - WEEK) <= 3600:
+        return 'weekly'
+    if abs(seconds - FIVE_HOURS) <= 600:
+        return '5h'
+    return None
+
+
+def codex_signal_observation(signals, source, observed_at):
+    h = header_map(signals)
+    windows = []
+    for slot in ('primary', 'secondary'):
+        prefix = 'x-codex-%s-' % slot
+        kind = codex_window_kind(minutes=as_float(h.get(prefix + 'window-minutes')))
+        if kind is None:
+            continue
+        windows.append(Window(kind, as_float(h.get(prefix + 'used-percent')), parse_time(h.get(prefix + 'reset-at'))))
+    blocked = str(h.get('x-codex-limit-reached', '')).strip().lower() == 'true' or \
+        str(h.get('x-codex-allowed', '')).strip().lower() == 'false'
+    if not windows and not blocked:
+        return None
+    return Observation(source, observed_at, windows, blocked)
+
+
+def proxy_observations(entry, provider):
+    """Every rate-limit header set the proxy recorded for this credential."""
+    sets = []
+    quota = entry.get('quota')
+    if isinstance(quota, dict):
+        sets.append(('proxy', quota))
+    for model, item in (entry.get('model_quotas') or {}).items():
+        if isinstance(item, dict):
+            sets.append(('proxy:' + str(model), item))
+    out = []
+    for source, item in sets:
+        observed = parse_time(item.get('observed_at'))
+        signals = item.get('signals')
+        if observed is None or not isinstance(signals, dict):
+            continue
+        if provider == 'claude':
+            windows = claude_signal_windows(signals)
+            if windows:
+                out.append(Observation(source, observed, windows))
+        else:
+            obs = codex_signal_observation(signals, source, observed)
+            if obs:
+                out.append(obs)
+    return out
+
+
+def snapshot_entry(usage, provider, email):
+    if not isinstance(usage, dict) or not email:
+        return None
+    alias = hashlib.sha256(('oauth-account:%s:%s' % (provider, email.strip().lower())).encode()).hexdigest()[:24]
+    for key in (email, email.lower(), alias):
+        entry = usage.get(key)
+        if isinstance(entry, dict):
+            return entry
+    return None
+
+
+def snapshot_observation(snapshot, provider, email):
+    usage = (snapshot or {}).get('%s_usage' % provider)
+    entry = snapshot_entry(usage, provider, email)
+    if not entry or not entry.get('ok') or not isinstance(entry.get('data'), dict):
+        return None
+    observed = parse_time(entry.get('fetched_at'))
+    if observed is None:
+        return None
+    data = entry['data']
+    windows = []
+    blocked = False
+    if provider == 'claude':
+        for key, kind in (('seven_day', 'weekly'), ('five_hour', '5h')):
+            item = data.get(key)
+            if isinstance(item, dict):
+                windows.append(Window(kind, as_float(item.get('utilization')), parse_time(item.get('resets_at'))))
+    else:
+        rate = data.get('rate_limit') or {}
+        for key in ('primary_window', 'secondary_window'):
+            item = rate.get(key)
+            if not isinstance(item, dict):
+                continue
+            kind = codex_window_kind(seconds=as_float(item.get('limit_window_seconds')))
+            if kind:
+                windows.append(Window(kind, as_float(item.get('used_percent')), parse_time(item.get('reset_at'))))
+        blocked = rate.get('limit_reached') is True or rate.get('allowed') is False
+    if not windows and not blocked:
+        return None
+    return Observation('snapshot', observed, windows, blocked)
+
+
+def credentials_from(auth_files, snapshot, now):
+    """Build Credential objects for every claude/codex auth the proxy lists."""
+    out = {p: [] for p in PROVIDERS}
+    for entry in (auth_files or {}).get('files') or []:
+        provider = str(entry.get('provider') or entry.get('type') or '').lower()
+        if provider not in out:
+            continue
+        name = entry.get('name') or entry.get('id')
+        if not name:
+            continue
+        email = entry.get('email') or entry.get('account') or ''
+        priority = entry.get('priority', 0)
+        try:
+            priority = int(priority)
+        except (TypeError, ValueError):
+            priority = 0
+        active = not entry.get('disabled') and str(entry.get('status') or 'active').lower() == 'active'
+        cred = Credential(name, provider, email, priority, active)
+        holds = []
+        exhausted_until = parse_time(entry.get('quota_exhausted_until'))
+        if exhausted_until and exhausted_until > now:
+            holds.append((exhausted_until, 'proxy quota gate'))
+        for cooldown in entry.get('cooldowns') or []:
+            if isinstance(cooldown, dict) and cooldown.get('scope') == 'credential':
+                retry = parse_time(cooldown.get('retry_at'))
+                if retry and retry > now:
+                    holds.append((retry, 'proxy cooldown (%s)' % (cooldown.get('reason') or 'credential')))
+        if holds:
+            cred.hold_until, cred.hold_reason = max(holds)
+        cred.observations = proxy_observations(entry, provider)
+        snap = snapshot_observation(snapshot, provider, email)
+        if snap:
+            cred.observations.append(snap)
+        out[provider].append(cred)
+    return out
+
+
+# ---------------------------------------------------------------- decision
+
+def roll_forward(window, now):
+    """A window whose reset has passed starts again empty; its next reset is one period later."""
+    if window.reset is None or window.reset > now:
+        return window, False
+    period = PERIODS[window.kind]
+    reset = window.reset
+    while reset <= now:
+        reset += period
+    return Window(window.kind, 0.0, reset, False), True
+
+
+def evaluate(cred, now, max_age):
+    verdict = evaluate_observations(cred, now, max_age)
+    if cred.hold_until and cred.hold_until > now:
+        return Verdict('exhausted', verdict.weekly_reset, verdict.weekly_used, cred.hold_until, 'proxy',
+                       None, cred.hold_reason)
+    return verdict
+
+
+def evaluate_observations(cred, now, max_age):
+    if not cred.observations:
+        return Verdict('unknown', reason='no quota data')
+    latest = max(cred.observations, key=lambda o: o.observed_at)
+    age = max(0.0, now - latest.observed_at)
+    windows = []
+    rolled = False           # a window that was full has reset since: back in rotation without fresh data
+    for window in latest.windows:
+        was_full = window.rejected or (window.used is not None and window.used >= 100.0) or latest.blocked
+        window, was_rolled = roll_forward(window, now)
+        rolled = rolled or (was_rolled and was_full)
+        windows.append(window)
+    weekly = next((w for w in windows if w.kind == 'weekly'), None)
+    full = [w for w in windows if w.rejected or (w.used is not None and w.used >= 100.0)]
+    if full:
+        until = max((w.reset for w in full if w.reset), default=None)
+        names = '+'.join(sorted({w.kind for w in full}))
+        return Verdict('exhausted', weekly.reset if weekly else None, weekly.used if weekly else None,
+                       until, latest.source, age, '%s window full' % names)
+    if latest.blocked:
+        if not rolled:
+            until = max((w.reset for w in windows if w.reset), default=None)
+            return Verdict('exhausted', weekly.reset if weekly else None, weekly.used if weekly else None,
+                           until, latest.source, age, 'limit reached')
+    if weekly is None or weekly.reset is None:
+        return Verdict('unknown', source=latest.source, age=age, reason='no weekly reset in newest data')
+    if age > max_age and not rolled:
+        return Verdict('unknown', weekly.reset, weekly.used, source=latest.source, age=age,
+                       reason='newest data %ds old' % age)
+    return Verdict('eligible', weekly.reset, weekly.used, None, latest.source, age,
+                   'reset passed' if rolled else 'has quota')
+
+
+@dataclass
+class Row:
+    cred: Credential
+    verdict: Verdict
+    desired: int
+
+    @property
+    def changed(self):
+        return self.desired != self.cred.priority
+
+
+@dataclass
+class Plan:
+    provider: str
+    rows: list
+    frozen: bool = False
+    note: str = ''
+
+
+def order_eligible(pairs, tie_seconds):
+    """Sort by weekly reset; resets within tie_seconds keep the current priority order."""
+    pairs = sorted(pairs, key=lambda p: (p[1].weekly_reset, -p[0].priority, p[0].name))
+    swapped = True
+    while swapped:
+        swapped = False
+        for i in range(len(pairs) - 1):
+            a, b = pairs[i], pairs[i + 1]
+            if abs(b[1].weekly_reset - a[1].weekly_reset) <= tie_seconds and b[0].priority > a[0].priority:
+                pairs[i], pairs[i + 1] = b, a
+                swapped = True
+    return pairs
+
+
+def decide(provider, creds, now, max_age=1200, tie_seconds=300):
+    active = [c for c in creds if c.active]
+    verdicts = [(c, evaluate(c, now, max_age)) for c in active]
+    unknown = [c for c, v in verdicts if v.state == 'unknown']
+    rows = []
+    if unknown:
+        for cred, verdict in verdicts:
+            desired = cred.priority
+            if verdict.state == 'exhausted' and cred.priority > LOWEST:
+                desired = LOWEST
+            rows.append(Row(cred, verdict, desired))
+        note = 'frozen: no fresh quota data for %s' % ', '.join(c.email or c.name for c in unknown)
+        return Plan(provider, rows, True, note)
+    eligible = order_eligible([(c, v) for c, v in verdicts if v.state == 'eligible'], tie_seconds)
+    total = len(active)
+    for index, (cred, verdict) in enumerate(eligible):
+        rows.append(Row(cred, verdict, STEP * (total - index)))
+    for cred, verdict in verdicts:
+        if verdict.state == 'exhausted':
+            rows.append(Row(cred, verdict, LOWEST))
+    return Plan(provider, rows)
+
+
+# ---------------------------------------------------------------- I/O
+
+def log(message):
+    print(message, flush=True)
+
+
+def read_keys(path):
+    """Return (MGMT, APIKEY) from the proxy keys file; APIKEY may be ''."""
+    values = {}
+    with open(path) as handle:
+        for line in handle:
+            name, sep, value = line.partition('=')
+            if sep and name.strip() in ('MGMT', 'APIKEY'):
+                values.setdefault(name.strip(), value.strip())
+    if not values.get('MGMT'):
+        raise KeyError('no MGMT= line in keys file')
+    return values['MGMT'], values.get('APIKEY', '')
+
+
+def http_json(method, url, key, body=None, timeout=10, client_key=None):
+    """Call the management API.
+
+    `Authorization: Bearer` always carries the management key: the proxy counts any other
+    bearer as a failed management login and bans the address after five. With managed
+    admission enabled, non-GET management requests must also be classified as a client, so
+    writes add the client key in `X-Api-Key`, which the proxy's config access provider reads.
+    """
+    data = None if body is None else json.dumps(body).encode()
+    request = Request(url, data=data, method=method)
+    request.add_header('Authorization', 'Bearer ' + key)
+    if client_key:
+        request.add_header('X-Api-Key', client_key)
+    if data is not None:
+        request.add_header('Content-Type', 'application/json')
+    with urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+def http_error_text(error):
+    """One-line description of an HTTP error without echoing request headers."""
+    if not isinstance(error, HTTPError):
+        return str(error)
+    try:
+        payload = json.loads(error.read() or b'{}')
+    except (OSError, ValueError):
+        payload = {}
+    detail = payload.get('error') if isinstance(payload, dict) else None
+    if isinstance(detail, dict) and detail.get('type') == 'managed_admission_hold':
+        return ('HTTP %d managed_admission_hold/%s: the proxy managed_admission middleware rejected '
+                'the write; it needs the management key as Bearer plus a valid client key in X-Api-Key'
+                % (error.code, detail.get('code') or '?'))
+    if isinstance(detail, str):
+        return 'HTTP %d: %s' % (error.code, detail)
+    return 'HTTP %d' % error.code
+
+
+def load_snapshot(path):
+    if not path:
+        return None, 'no snapshot path configured'
+    try:
+        with open(path) as handle:
+            return json.load(handle), ''
+    except (OSError, ValueError) as error:
+        return None, 'snapshot unreadable (%s)' % error.__class__.__name__
+
+
+def fmt_time(epoch):
+    if not epoch:
+        return '-'
+    stamp = datetime.fromtimestamp(epoch, timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+        local = stamp.astimezone(ZoneInfo(os.environ.get('AI_BILLS_DISPLAY_TZ', 'Asia/Jerusalem')))
+        return '%s (%s)' % (stamp.strftime('%m-%d %H:%MZ'), local.strftime('%H:%M %Z'))
+    except Exception:
+        return stamp.strftime('%m-%d %H:%MZ')
+
+
+def fmt_age(age):
+    if age is None:
+        return '-'
+    if age < 120:
+        return '%ds' % age
+    if age < 7200:
+        return '%dm' % (age // 60)
+    return '%dh' % (age // 3600)
+
+
+def render(plans, now):
+    lines = ['decision at %s' % datetime.fromtimestamp(now, timezone.utc).isoformat(timespec='seconds')]
+    header = ('provider', 'credential', 'state', 'wk used', 'weekly reset', 'until', 'source', 'age',
+              'prio', 'reason')
+    table = [header]
+    for plan in plans:
+        for row in plan.rows:
+            v = row.verdict
+            table.append((
+                plan.provider, row.cred.email or row.cred.name, v.state,
+                '-' if v.weekly_used is None else '%.0f%%' % v.weekly_used,
+                fmt_time(v.weekly_reset), fmt_time(v.until), v.source or '-', fmt_age(v.age),
+                '%d -> %d%s' % (row.cred.priority, row.desired, ' *' if row.changed else ''), v.reason))
+    widths = [max(len(str(r[i])) for r in table) for i in range(len(header))]
+    for r in table:
+        lines.append('  '.join(str(c).ljust(widths[i]) for i, c in enumerate(r)).rstrip())
+    for plan in plans:
+        if plan.frozen:
+            lines.append('%s: %s' % (plan.provider, plan.note))
+    lines.append('(* = would PATCH)')
+    return '\n'.join(lines)
+
+
+def describe(row):
+    v = row.verdict
+    tail = ' until %s' % fmt_time(v.until) if v.state == 'exhausted' and v.until else ''
+    if v.state == 'eligible':
+        tail = ' weekly reset %s' % fmt_time(v.weekly_reset)
+    return '%s %s: priority %d -> %d (%s, %s%s)' % (
+        row.cred.provider, row.cred.email or row.cred.name, row.cred.priority, row.desired, v.state, v.reason, tail)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    parser.add_argument('--dry-run', action='store_true', help='print the decision table, write nothing')
+    parser.add_argument('--mgmt-url', default=os.environ.get('AI_BILLS_CLIPROXY_MGMT_URL', DEFAULT_MGMT_URL))
+    parser.add_argument('--keys-file', default=os.environ.get('AI_USAGE_KEYS_FILE', DEFAULT_KEYS_FILE))
+    parser.add_argument('--snapshot', default=os.environ.get('AI_BILLS_PRIORITY_SNAPSHOT') or os.environ.get('AI_BILLS_SNAPSHOT_TARGET'))
+    parser.add_argument('--providers', default=os.environ.get('AI_BILLS_PRIORITY_PROVIDERS', ','.join(PROVIDERS)))
+    parser.add_argument('--max-age', type=int, default=int(os.environ.get('AI_BILLS_PRIORITY_MAX_AGE', '1200')),
+                        help='seconds after which a "has quota" observation is too old to act on')
+    parser.add_argument('--tie-seconds', type=int, default=300)
+    args = parser.parse_args(argv)
+    providers = [p.strip() for p in args.providers.split(',') if p.strip() in PROVIDERS]
+    mgmt = args.mgmt_url.rstrip('/')
+
+    try:
+        key, client_key = read_keys(args.keys_file)
+    except (OSError, KeyError) as error:
+        log('ai-quota-priority: cannot read management key (%s); nothing changed' % error.__class__.__name__)
+        return 2
+    if not client_key and not args.dry_run:
+        log('ai-quota-priority: no APIKEY= line in keys file; managed_admission rejects writes without it; nothing changed')
+        return 2
+    try:
+        auth_files = http_json('GET', mgmt + '/auth-files', key)
+    except (HTTPError, URLError, OSError, ValueError) as error:
+        log('ai-quota-priority: proxy auth-files unavailable (%s); priorities frozen' % error)
+        return 0
+    snapshot, snapshot_note = load_snapshot(args.snapshot)
+    if snapshot_note and not args.dry_run:
+        log('ai-quota-priority: %s; deciding from proxy data only' % snapshot_note)
+    now = time.time()
+    creds = credentials_from(auth_files, snapshot, now)
+    plans = [decide(p, creds[p], now, args.max_age, args.tie_seconds) for p in providers]
+
+    if args.dry_run:
+        if snapshot_note:
+            print(snapshot_note)
+        print(render(plans, now))
+        return 0
+    held = None
+    for plan in plans:
+        if plan.frozen:
+            log('%s: %s' % (plan.provider, plan.note))
+        for row in plan.rows:
+            if not row.changed:
+                continue
+            who = '%s %s' % (plan.provider, row.cred.email or row.cred.name)
+            if held:
+                log('%s: PATCH priority %d skipped (%s); retry next run' % (who, row.desired, held))
+                continue
+            try:
+                http_json('PATCH', mgmt + '/auth-files/fields', key,
+                          {'name': row.cred.name, 'priority': row.desired}, client_key=client_key)
+                log(describe(row))
+            except (HTTPError, URLError, OSError, ValueError) as error:
+                text = http_error_text(error)
+                log('%s: PATCH priority %d failed (%s); retry next run' % (who, row.desired, text))
+                if 'managed_admission_hold' in text:
+                    # Every further write in this run would be held the same way.
+                    held = 'managed_admission_hold'
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

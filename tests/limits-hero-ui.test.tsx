@@ -45,13 +45,13 @@ test('overview opens with the Limits now hero and moves money tiles to accountin
   expect(details).not.toContain('Limits now');
 });
 
-test('a rate-limited direct check keeps the number, badges the check and names where the number comes from', () => {
+test('a rate-limited direct check keeps the number, names the check in a tooltip and where the number comes from', () => {
   const limited: ProviderUsage = { ...work, status: undefined, source: 'proxy_headers', direct: { status: 429, error: 'Proxy quota request rejected (HTTP 429)', attemptedAt: fetchedAt } };
   const data = buildProductOverview(config, snapshot, '2026-09');
   const html = renderToStaticMarkup(<ProductOverviewPanel data={data} accounts={[limited]} registry={[]} view="overview" onView={() => {}} now={now} />);
   expect(html).toContain('>17%<');
-  expect(html).toContain('>Check rate-limited<');
-  expect(html).toContain('Proxy quota request rejected (HTTP 429). Showing the quota read by the proxy from the account');
+  expect(html).not.toContain('>Check rate-limited<');
+  expect(html).toContain('title="Check rate-limited: Proxy quota request rejected (HTTP 429). Showing the quota read by the proxy from the account');
   expect(html).toContain('own traffic · observed 18 Sept 2026, 23:19');
   expect(html).not.toContain('Source error');
   expect(html).not.toContain('Unknown');
@@ -95,4 +95,11 @@ test('a per-model window carried from an earlier observation says when it was se
   const html = renderToStaticMarkup(<ProductOverviewPanel data={data} accounts={[carried]} registry={[]} view="overview" onView={() => {}} now={now} />);
   expect(html).toContain('Fable weekly · as of 22:40');
   expect(html).not.toContain('Weekly all models · as of');
+});
+
+test('a cross-check that stopped running is a tooltip on the card, not a badge', () => {
+  const data = buildProductOverview(config, snapshot, '2026-09');
+  const html = renderToStaticMarkup(<ProductOverviewPanel data={data} accounts={[work]} registry={[]} view="overview" onView={() => {}} now={now} guardNotes={{ [work.account.key]: ['Cross-check stopped running (last 21:00 UTC)'] }} />);
+  expect(html).toContain('title="Cross-check stopped running (last 21:00 UTC)"');
+  expect(html).not.toContain('>Cross-check stopped running');
 });

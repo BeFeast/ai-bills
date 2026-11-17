@@ -4,7 +4,7 @@ import type { Guard, GuardsReport } from '@/lib/guards';
 import { fmtDate } from './format';
 import { Card, Cell, Pill, Table, type Column } from './ui';
 
-const guardNames: Record<keyof GuardsReport['guards'], string> = { stale: 'Quota freshness (5 h)', consistency: 'Proxy vs website cross-check', probe: 'Model probe (hourly)', mapping: 'Configured quota links', credits: 'Codex credits spent while quota is free' };
+const guardNames: Record<keyof GuardsReport['guards'], string> = { stale: 'Quota freshness (5 h)', consistency: 'Proxy vs website cross-check', probe: 'Model probe (daily)', mapping: 'Configured quota links', credits: 'Codex credits spent while quota is free' };
 const checkColumns: Column<'account' | 'verdict' | 'proxy' | 'website' | 'at'>[] = [
   { key: 'account', label: 'Account' }, { key: 'verdict', label: 'Verdict' }, { key: 'proxy', label: 'Proxy' }, { key: 'website', label: 'Website' }, { key: 'at', label: 'Checked', mono: true }];
 const probeColumns: Column<'model' | 'outcome'>[] = [{ key: 'model', label: 'Model', mono: true }, { key: 'outcome', label: 'Outcome' }];
@@ -33,8 +33,11 @@ export function QuotaGuards({ report, tz }: { report: GuardsReport | null; tz: s
           case 'at': return fmtDate(check.checkedAt, tz);
         }
       }} /> : null}
-      {report.probe.models.length ? <Table columns={probeColumns} rows={report.probe.models} rowKey={(model) => model.model} renderCell={(model, column) => column.key === 'model' ? model.model
-        : <Cell main={<Pill tone={model.outcome === 'ok' ? 'ok' : model.outcome === 'rate_limited' || model.outcome === 'retired' || model.outcome === 'skipped' ? 'warn' : 'bad'}>{model.outcome}{model.http_status ? ` · HTTP ${model.http_status}` : ''}</Pill>} sub={model.retried ? `retried once${model.message ? ` · ${model.message}` : ''}` : model.message} />} /> : null}
+      {/* Out of quota is the accounts' state (shown on their cards), not a fault of each model: one line, no red rows. */}
+      {report.probe.pool === 'exhausted' ? <p className="t-small">Model probe: every Claude account is out of quota{report.probe.exhaustedUntil ? ` until ${fmtDate(report.probe.exhaustedUntil, tz)}` : ''}, so model routing is not verified right now.</p>
+        : report.probe.models.length ? <Table columns={probeColumns} rows={report.probe.models} rowKey={(model) => model.model} renderCell={(model, column) => column.key === 'model' ? model.model
+        : <Cell main={<Pill tone={model.outcome === 'ok' ? 'ok' : model.outcome === 'rate_limited' ? 'idle' : model.outcome === 'skipped' ? 'warn' : 'bad'}>{model.outcome === 'rate_limited' ? 'account out of quota' : model.outcome}{model.http_status ? ` · HTTP ${model.http_status}` : ''}</Pill>} sub={model.retried ? `retried once${model.message ? ` · ${model.message}` : ''}` : model.message} />} /> : null}
+      {report.probe.retired.length ? <p className="t-small">Retired upstream (still in the proxy catalogue, not probed): {report.probe.retired.map((entry) => entry.model).join(', ')}</p> : null}
     </div>
   </Card>;
 }

@@ -37,15 +37,16 @@ function activityText(activity: HeroActivity | null, recencyKnown: boolean, now:
 }
 const stateLabel: Record<'error' | 'stale' | 'unknown', string> = { error: 'Source error', stale: 'Stale observation', unknown: 'Quota unknown' };
 const fallbackSource: Record<HeroFallback['kind'], string> = { proxy_headers: "quota read by the proxy from the account's own traffic", retained: 'last successful observation', web: 'signed-in claude.ai session' };
-function FallbackPill({ fallback }: { fallback: HeroFallback }) {
-  return <Pill tone="warn" title={`${fallback.error}. Showing the ${fallbackSource[fallback.kind]}.`}>{fallback.status === 429 ? 'Check rate-limited' : 'Check failed'}</Pill>;
+/** Our own direct check failing does not change the number on the card (it comes from the fallback), so it is a tooltip, not a badge. */
+function fallbackNote(fallback: HeroFallback): string {
+  return `${fallback.status === 429 ? 'Check rate-limited' : 'Check failed'}: ${fallback.error}. Showing the ${fallbackSource[fallback.kind]}.`;
 }
 /** Only a proxy re-login fixes this; the account browser is a separate website login. */
 function ProxyAuthPill({ proxyAuth }: { proxyAuth: ProxyAuthEvidence }) {
   return <Pill tone="bad" title={`${proxyAuth.message}. Re-login the proxy credential; opening the account browser does not fix it.`}>Proxy OAuth expired</Pill>;
 }
 
-function HeroCard({ card, now, recencyKnown, subscriptions }: { card: LimitsHeroCard; now: number; recencyKnown: boolean; subscriptions: ProductSubscription[] }) {
+function HeroCard({ card, now, recencyKnown, subscriptions, notes = [] }: { card: LimitsHeroCard; now: number; recencyKnown: boolean; subscriptions: ProductSubscription[]; notes?: string[] }) {
   if (card.kind === 'outcomes') {
     const { activity } = card;
     return <article className={`bf-card hero-card hero-card--muted${card.tone ? ` hero-card--${card.tone}` : ''}`} aria-label={`${card.label} · request outcomes`}>
@@ -74,15 +75,16 @@ function HeroCard({ card, now, recencyKnown, subscriptions }: { card: LimitsHero
     </article>;
   }
   const others = card.windows.filter((window) => window !== card.limiting);
+  const tooltip = [...(card.fallback ? [fallbackNote(card.fallback)] : []), ...notes].join('\n') || undefined;
   const drain = card.creditDrain;
   const badge = drain ? <Pill tone={spendingCredits(drain) ? 'bad' : 'warn'} title={creditDrainSentence(drain)}>Paying from credits</Pill>
     : card.limiting.exhausted ? <Pill tone="bad">Limit reached</Pill> : card.tone === 'warn' ? <Pill tone="warn">Running low</Pill> : null;
   return <article className={`bf-card hero-card${card.tone ? ` hero-card--${card.tone}` : ''}`} aria-label={`${card.account.label} · ${remainingText(card.limiting)} left · ${card.limiting.label}`}>
-    {head(<>{badge}{card.proxyAuth ? <ProxyAuthPill proxyAuth={card.proxyAuth} /> : null}{card.lastKnown ? <Pill tone="warn" title={`Observed ${fmtDate(card.observedAt, TZ)}; no newer observation from any source.`}>Last known</Pill> : null}{card.fallback ? <FallbackPill fallback={card.fallback} /> : null}</>)}
+    {head(<>{badge}{card.proxyAuth ? <ProxyAuthPill proxyAuth={card.proxyAuth} /> : null}{card.lastKnown ? <Pill tone="warn" title={`Observed ${fmtDate(card.observedAt, TZ)}; no newer observation from any source.`}>Last known</Pill> : null}</>)}
     <div className="hero-card__body">
       <div className="hero-card__main">
         <span className="hero-card__window" title="The window currently constraining this account">{card.limiting.label}{asOf(card.limiting)}</span>
-        <div className="hero-card__value"><span className="hero-card__num tabular">{remainingText(card.limiting)}</span>{card.limiting.exhausted ? null : <span className="t-small">left</span>}</div>
+        <div className="hero-card__value" title={tooltip}><span className="hero-card__num tabular">{remainingText(card.limiting)}</span>{card.limiting.exhausted ? null : <span className="t-small">left</span>}</div>
         <ResetChip reset={card.limiting.resetsAt} now={now} />
       </div>
       {others.length ? <ul className="hero-windows" aria-label="Other limit windows">{others.map((window) => <li className={`hero-window${window.tone ? ` hero-window--${window.tone}` : ''}`} key={window.label}>
@@ -97,11 +99,11 @@ function HeroCard({ card, now, recencyKnown, subscriptions }: { card: LimitsHero
   </article>;
 }
 
-export function LimitsHero({ hero, now, subscriptions, onView }: { hero: LimitsHeroData; now: number; subscriptions: ProductSubscription[]; onView: (view: 'accounts') => void }) {
+export function LimitsHero({ hero, now, subscriptions, onView, notes = {} }: { hero: LimitsHeroData; now: number; subscriptions: ProductSubscription[]; onView: (view: 'accounts') => void; notes?: Record<string, string[]> }) {
   const refreshed = hero.refreshedAt && Number.isFinite(Date.parse(hero.refreshedAt)) ? new Date(hero.refreshedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: TZ }) : null;
   return <Card id="limits-now" title="Limits now" subtitle={`Accounts used in the last ${hero.windowHours}h${refreshed ? ` · refreshed ${refreshed}` : ''}`} actions={<Button variant="secondary" size="sm" onClick={() => onView('accounts')}>Accounts &amp; sign-in →</Button>} aria-label="Limits now">
     {hero.loading ? <p className="hero-empty">Loading account quotas…</p>
-      : hero.cards.length ? <div className="hero-grid">{hero.cards.map((card) => <HeroCard key={card.id} card={card} now={now} recencyKnown={hero.recencyKnown} subscriptions={subscriptions} />)}</div>
+      : hero.cards.length ? <div className="hero-grid">{hero.cards.map((card) => <HeroCard key={card.id} card={card} now={now} recencyKnown={hero.recencyKnown} subscriptions={subscriptions} notes={card.kind === 'outcomes' ? [] : notes[card.account.key] ?? []} />)}</div>
       : <p className="hero-empty">{hero.pending ? `Waiting for the first quota observation of ${hero.pending} account${hero.pending === 1 ? '' : 's'}…` : hero.recencyKnown ? 'No account with a quota source was used in the last 24h and none is running low.' : 'No quota observations yet.'}</p>}
   </Card>;
 }

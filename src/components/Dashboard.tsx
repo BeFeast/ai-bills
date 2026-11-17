@@ -13,6 +13,7 @@ import { AccountOverview } from './AccountOverview';
 import { AlertsSection } from './AlertsSection';
 import { QuotaGuards } from './QuotaGuards';
 import type { GuardsReport } from '@/lib/guards';
+import { accountGuardNotes, pageGuardsDown } from '@/lib/guard-notes';
 import { UserButton } from '@clerk/nextjs';
 import type { AlertsReport } from '@/lib/alerts';
 import { RoutingSection } from './RoutingSection';
@@ -173,7 +174,8 @@ export function Dashboard({ hosted = false }: { hosted?: boolean } = {}) {
   const attention = status.tone === 'warn' || status.tone === 'danger';
   // A dead proxy credential has one fix, and it is not the account browser: name it.
   const proxyExpired = usage?.accounts.filter((result) => result.proxyAuth?.state === 'expired') ?? [];
-  const guardsDown = guards ? (Object.entries(guards.guards) as [string, { status: string; message: string }][]).filter(([, guard]) => guard.status === 'down') : [];
+  const guardsDown = guards ? pageGuardsDown(guards) : [];
+  const guardNotes = accountGuardNotes(guards);
 
   return (
     <AppShell
@@ -201,7 +203,7 @@ export function Dashboard({ hosted = false }: { hosted?: boolean } = {}) {
       {view === 'overview' && alerts?.active.length ? <Notice tone={alerts.active.some(c => c.state === 'bad') ? 'bad' : 'warn'} role="status">{alerts.active.length} alert{alerts.active.length === 1 ? '' : 's'} active: {alerts.active.slice(0, 3).map(c => c.title).join(' · ')}{alerts.active.length > 3 ? ' · …' : ''} <button type="button" className="text-link" onClick={() => setView('alerts')}>Open alerts →</button></Notice> : null}
       {view === 'overview' && guardsDown.length ? <Notice tone="bad" role="status">Quota guard down: {guardsDown.map(([, guard]) => guard.message).join(' · ')} <button type="button" className="text-link" onClick={() => setView('alerts')}>Open alerts →</button></Notice> : null}
       {view === 'alerts' ? <><QuotaGuards report={guards} tz={tz} /><AlertsSection report={alerts} now={now} tz={tz} /></> : null}
-      {view !== 'accounts' && view !== 'alerts' && view !== 'desktop' ? <ProductOverviewPanel data={overview} accounts={usage?.accounts ?? []} registry={registry?.accounts ?? []} view={view} onView={setView} error={overviewError} onUpdated={refreshOverview} /> : null}
+      {view !== 'accounts' && view !== 'alerts' && view !== 'desktop' ? <ProductOverviewPanel data={overview} accounts={usage?.accounts ?? []} registry={registry?.accounts ?? []} view={view} onView={setView} error={overviewError} onUpdated={refreshOverview} guardNotes={guardNotes} /> : null}
 
       {view === 'accounts' ? <>
         {proxyExpired.length ? <Notice tone="bad" role="alert">Proxy OAuth expired for {proxyExpired.map((result) => result.account.label).join(', ')} — re-login the proxy credential. The account browser sign-in is separate and does not fix it.</Notice> : null}

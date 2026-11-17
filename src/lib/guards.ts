@@ -13,7 +13,9 @@ import { codexUsedUp, compactCredits, spendingCredits } from './codex-credits';
  * is a plain up/down with a message, so an external push monitor can relay it and deduplicate transitions:
  * - stale: an account had no usable quota observation from any source for longer than one Claude session window;
  * - consistency: the proxy and the website disagreed on consecutive cross-checks (see quota-consistency);
- * - probe: the collector's hourly synthetic call found a catalogued model that cannot be called;
+ * - probe: the collector's daily synthetic call found a catalogued model that cannot be called. Quota is account
+ *   state, not a model fault: when every account is out of quota the probe sends nothing (`pool: exhausted`) and the
+ *   guard stays up; models the provider retired are listed once under `retired`, not as failing rows;
  * - mapping: a configured link to a collector observation (quota_snapshot_key, a browser's proxy_account_id, a quota
  *   binding's members) names something the snapshot no longer has, e.g. after the proxy renamed a credential file.
  *   The card may still look right through the e-mail fallback; the configuration has drifted all the same.
@@ -34,11 +36,18 @@ export type GuardsReport = {
   mappingSkipped: string[];
   stale: { accountKey: string; label: string; lastObservedAt: string | null }[];
   checks: AccountCheck[];
-  probe: { checkedAt: string | null; status: string | null; message: string | null; models: ProbeModel[] };
+  /** Accounts whose cross-check stopped running (the account browser was busy or unreadable). The guard goes down for
+   * the push monitor; the dashboard shows it as a note on the account card, not as a page-wide warning. */
+  silentChecks: { accountKey: string; checkedAt: string | null }[];
+  probe: { checkedAt: string | null; status: string | null; message: string | null; models: ProbeModel[];
+    /** `exhausted`: every Claude account was out of quota, so the models were not (or could not be) verified. */
+    pool: 'available' | 'exhausted' | null; exhaustedUntil: string | null;
+    /** Models the provider answers 404 for while the proxy catalogue still lists them; not called again for a week. */
+    retired: { model: string; since: string | null }[] };
 };
 
-/** The probe runs hourly; two missed runs mean it stopped. */
-const PROBE_MAX_AGE_MS = 2 * 3600_000;
+/** The probe runs daily; a run more than two hours overdue means it stopped. */
+const PROBE_MAX_AGE_MS = 26 * 3600_000;
 /** A check older than three intervals means the checker stopped running for the account. */
 const CHECK_MAX_AGE_MS = 3 * CHECK_INTERVAL_MS;
 
@@ -59,35 +68,44 @@ function staleGuard(accounts: ProviderUsage[], now: number): { guard: Guard; sta
   return { guard: { status: stale.length ? 'down' : 'up', message, lastRunAt: new Date(now).toISOString() }, stale };
 }
 
-function consistencyGuard(checks: AccountCheck[], now: number): Guard {
+function consistencyGuard(checks: AccountCheck[], now: number): { guard: Guard; silent: GuardsReport['silentChecks'] } {
   const lastRunAt = checks.map((check) => check.checkedAt).sort().pop() ?? null;
-  if (!checks.length) return { status: 'up', message: 'No account has a second quota source to cross-check', lastRunAt };
+  const silent = checks.filter((check) => now - (time(check.checkedAt) ?? 0) > CHECK_MAX_AGE_MS).map((check) => ({ accountKey: check.accountKey, checkedAt: check.checkedAt ?? null }));
+  if (!checks.length) return { silent, guard: { status: 'up', message: 'No account has a second quota source to cross-check', lastRunAt } };
   const flagged = checks.filter((check) => check.flagged);
-  if (flagged.length) return { status: 'down', message: `Quota sources disagree: ${flagged.map((check) => `${check.accountKey}: ${check.reason}`).join('; ')}`, lastRunAt };
-  const silent = checks.filter((check) => now - (time(check.checkedAt) ?? 0) > CHECK_MAX_AGE_MS);
-  if (silent.length) return { status: 'down', message: `Cross-check stopped running for ${silent.map((check) => check.accountKey).join(', ')} (last ${clock(silent[0].checkedAt)})`, lastRunAt };
-  return { status: 'up', message: checks.map((check) => `${check.accountKey}: ${check.verdict}${check.streak ? ` (${check.streak}×)` : ''}`).join('; '), lastRunAt };
+  if (flagged.length) return { silent, guard: { status: 'down', message: `Quota sources disagree: ${flagged.map((check) => `${check.accountKey}: ${check.reason}`).join('; ')}`, lastRunAt } };
+  if (silent.length) return { silent, guard: { status: 'down', message: `Cross-check stopped running for ${silent.map((check) => check.accountKey).join(', ')} (last ${clock(silent[0].checkedAt)})`, lastRunAt } };
+  return { silent, guard: { status: 'up', message: checks.map((check) => `${check.accountKey}: ${check.verdict}${check.streak ? ` (${check.streak}×)` : ''}`).join('; '), lastRunAt } };
 }
+
 
 function probeGuard(snapshot: unknown, now: number): { guard: Guard; probe: GuardsReport['probe'] } {
   const raw = row(row(snapshot).model_probe);
   const checkedAt = text(raw.checked_at);
-  const models = Array.isArray(raw.models) ? raw.models.map(row).filter((model) => text(model.model)).map((model) => ({
+  const rows = Array.isArray(raw.models) ? raw.models.map(row).filter((model) => text(model.model)).map((model) => ({
     model: text(model.model)!, outcome: text(model.outcome) ?? 'unknown', http_status: typeof model.http_status === 'number' ? model.http_status : null,
     retried: model.retried === true, message: text(model.message)?.slice(0, 200) ?? undefined })) : [];
-  const probe = { checkedAt, status: text(raw.status), message: text(raw.message), models };
+  // Older collectors listed retired models as rows; they are a catalogue note, not a model to show next to the live ones.
+  const retired = [...(Array.isArray(raw.retired) ? raw.retired.map(row).filter((entry) => text(entry.model)).map((entry) => ({ model: text(entry.model)!, since: text(entry.since) })) : []),
+    ...rows.filter((model) => model.outcome === 'retired').map((model) => ({ model: model.model, since: null }))].sort((a, b) => a.model.localeCompare(b.model));
+  const models = rows.filter((model) => model.outcome !== 'retired');
+  const pool = raw.pool === 'exhausted' ? 'exhausted' : raw.pool === 'available' ? 'available' : null;
+  const probe = { checkedAt, status: text(raw.status), message: text(raw.message), models, pool, exhaustedUntil: text(raw.exhausted_until), retired } as GuardsReport['probe'];
   const checked = time(checkedAt);
   if (checked === null) return { probe, guard: { status: 'down', message: 'No model probe result in the latest snapshot', lastRunAt: null } };
   if (now - checked > PROBE_MAX_AGE_MS) return { probe, guard: { status: 'down', message: `Model probe stopped: last run ${clock(checkedAt)}`, lastRunAt: checkedAt } };
   // `partial`: the run ran out of time before every model; what it did check passed, and the next collect continues.
   if (probe.status !== 'up' && probe.status !== 'partial') {
-    const failing = models.filter((model) => !['ok', 'rate_limited', 'retired', 'skipped'].includes(model.outcome));
+    const failing = models.filter((model) => !['ok', 'rate_limited', 'skipped'].includes(model.outcome));
     return { probe, guard: { status: 'down', message: failing.length ? `Models failing: ${failing.map((model) => `${model.model} ${model.outcome}${model.http_status ? ` (HTTP ${model.http_status})` : ''}`).join(', ')}` : probe.message ?? 'Model probe failed', lastRunAt: checkedAt } };
   }
   if (probe.status === 'partial') return { probe, guard: { status: 'up', message: probe.message ?? 'Model probe ran out of time; checked models are callable', lastRunAt: checkedAt } };
-  const retired = models.filter((model) => model.outcome === 'retired').length;
-  const callable = models.length - retired;
-  return { probe, guard: { status: 'up', message: `${callable} model${callable === 1 ? '' : 's'} callable (${models.filter((model) => model.outcome === 'rate_limited').length} rate-limited${retired ? `, ${retired} retired upstream` : ''})`, lastRunAt: checkedAt } };
+  const retiredNote = retired.length ? `${retired.length} retired upstream, not probed` : '';
+  if (pool === 'exhausted') return { probe, guard: { status: 'up', lastRunAt: checkedAt,
+    message: `Not verified: every Claude account is out of quota${probe.exhaustedUntil ? ` until ${new Date(probe.exhaustedUntil).toISOString().slice(0, 16).replace('T', ' ')} UTC` : ''} (account state, not a model fault)${retiredNote ? `; ${retiredNote}` : ''}` } };
+  const callable = models.filter((model) => model.outcome !== 'skipped').length;
+  const limited = models.filter((model) => model.outcome === 'rate_limited').length;
+  return { probe, guard: { status: 'up', message: `${callable} model${callable === 1 ? '' : 's'} callable (${limited} rate-limited${retired.length ? `, ${retired.length} retired upstream` : ''})`, lastRunAt: checkedAt } };
 }
 
 const keysOf = (value: unknown) => new Set(Object.keys(row(value)));
@@ -196,7 +214,8 @@ export function buildGuardsReport({ accounts, checks, snapshot, now, config }: {
   const { guard: probe, probe: probeReport } = probeGuard(snapshot, now);
   const { problems: mapping, skipped: mappingSkipped } = config ? mappingCheck(config, snapshot) : { problems: [], skipped: [] };
   const { guard: credits, credits: creditAccounts } = creditsGuard(accounts, now);
-  return { generatedAt: new Date(now).toISOString(), guards: { stale, consistency: consistencyGuard(checks, now), probe, mapping: mappingGuard(mapping, mappingSkipped, now), credits }, stale: staleAccounts, checks, probe: probeReport, mapping, mappingSkipped, credits: creditAccounts };
+  const { guard: consistency, silent: silentChecks } = consistencyGuard(checks, now);
+  return { generatedAt: new Date(now).toISOString(), guards: { stale, consistency, probe, mapping: mappingGuard(mapping, mappingSkipped, now), credits }, stale: staleAccounts, checks, silentChecks, probe: probeReport, mapping, mappingSkipped, credits: creditAccounts };
 }
 
 export async function guardsReport(scope: Scope, now = Date.now()): Promise<GuardsReport> {
