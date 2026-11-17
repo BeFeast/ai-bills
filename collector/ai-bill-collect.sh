@@ -84,7 +84,7 @@ USAGE=$(curl -sf -m 10 "$CLIPROXY_MGMT_URL/api-key-usage" -H "Authorization: Bea
 CLAUDE_USAGE=$(uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-claude-quotas") || CLAUDE_USAGE='{}'
 [ -n "$CLAUDE_USAGE" ] || CLAUDE_USAGE='{}'
 
-# --- hourly synthetic probe: every Claude model the proxy catalogues answers a 1-token request ---
+# --- daily synthetic probe: every Claude model the proxy catalogues answers a 1-token request ---
 # The probe gates itself on the previous snapshot's model_probe.checked_at; between runs it
 # repeats that result. The client key goes to the probe through its environment only.
 MODEL_PROBE='{}'

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.hoisted(() => { process.env.AI_BILLS_CONFIG = `${process.cwd()}/tests/fixtures/accounts.toml`; });
 import { buildGuardsReport } from '../src/lib/guards';
+import { accountGuardNotes, pageGuardsDown } from '../src/lib/guard-notes';
 import { claudeReading, compareReadings, consistencyChecks, proxyClaudeReading, recordCheck, resetConsistencyChecksForTests, webClaudeReading, type QuotaReading } from '../src/lib/quota-consistency';
 import type { ProviderUsage } from '../src/lib/usage';
 
@@ -98,10 +99,17 @@ describe('quota guards', () => {
     const result = compareReadings({ state: 'sign_in', used: {} }, reading(74));
     recordCheck(null, 'claude-personal', 'claude', result, now - 30 * 60_000);
     recordCheck(null, 'claude-personal', 'claude', result, now);
-    expect(buildGuardsReport({ accounts: [], checks: consistencyChecks(null), snapshot: {}, now }).guards.consistency).toMatchObject({ status: 'down', message: expect.stringContaining('claude-personal: proxy says sign_in') });
+    const flagged = buildGuardsReport({ accounts: [], checks: consistencyChecks(null), snapshot: {}, now });
+    expect(flagged.guards.consistency).toMatchObject({ status: 'down', message: expect.stringContaining('claude-personal: proxy says sign_in') });
+    expect(pageGuardsDown(flagged).map(([name]) => name)).toContain('consistency');
     resetConsistencyChecksForTests();
     recordCheck(null, 'claude-work', 'claude', compareReadings(reading(40), reading(41)), now - 2 * 3600_000);
-    expect(buildGuardsReport({ accounts: [], checks: consistencyChecks(null), snapshot: {}, now }).guards.consistency).toMatchObject({ status: 'down', message: expect.stringContaining('stopped') });
+    const quiet = buildGuardsReport({ accounts: [], checks: consistencyChecks(null), snapshot: {}, now });
+    expect(quiet.guards.consistency).toMatchObject({ status: 'down', message: expect.stringContaining('stopped') });
+    // The push monitor still sees it; the page shows it on the account card instead of the page-wide notice.
+    expect(quiet.silentChecks).toEqual([{ accountKey: 'claude-work', checkedAt: new Date(now - 2 * 3600_000).toISOString() }]);
+    expect(pageGuardsDown(quiet).map(([name]) => name)).not.toContain('consistency');
+    expect(accountGuardNotes(quiet)['claude-work']).toEqual([expect.stringContaining('Cross-check stopped running')]);
   });
 
   it('treats a rate-limited Fable as normal and an unknown model as down, with the last run time', () => {
@@ -137,7 +145,9 @@ describe('quota guards', () => {
   });
 
   it('goes down when the probe stopped reporting', () => {
-    expect(buildGuardsReport({ accounts: [], checks: [], now, snapshot: probe(2 * 60 + 1, 'up', []) }).guards.probe).toMatchObject({ status: 'down', message: expect.stringContaining('stopped') });
+    expect(buildGuardsReport({ accounts: [], checks: [], now, snapshot: probe(26 * 60 + 1, 'up', []) }).guards.probe).toMatchObject({ status: 'down', message: expect.stringContaining('stopped') });
+    // The probe runs once a day: a result from this morning is current.
+    expect(buildGuardsReport({ accounts: [], checks: [], now, snapshot: probe(20 * 60, 'up', []) }).guards.probe.status).toBe('up');
     expect(buildGuardsReport({ accounts: [], checks: [], now, snapshot: {} }).guards.probe.status).toBe('down');
   });
 });

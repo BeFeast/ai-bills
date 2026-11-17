@@ -55,8 +55,8 @@ the wrapper through `AI_BILLS_PROXY_QUOTA_FILE`, no extra provider request), or
 (Claude: five hours, one session window, which also bounds the age of proxy header quota and carried per-model limits). A fallback entry keeps `ok`
 and `data` with the fallback's own `fetched_at`, has `status: null`, and records how the
 direct request ended under `direct` (`status`, `error`, `attempted_at`). The dashboard
-shows the number with a "Check rate-limited" or "Check failed" badge and the fallback's
-observation time; alerts report the source as degraded, not failed. Only transient
+shows the number with the fallback's observation time and names the failed check
+("Check rate-limited" or "Check failed") in the number's tooltip; alerts report the source as degraded, not failed. Only transient
 failures fall back: a definite rejection such as HTTP 401 or 403 means the credential is
 the problem and the entry stays `ok: false` with the direct status and error, as it does
 when no alternative exists.
@@ -81,7 +81,7 @@ and lists the rename-proof id under `aliases`.
 
 `ai-model-probe` (run by the wrapper when the keys file has an `APIKEY=` line;
 `AI_BILLS_MODEL_PROBE=0` disables it, `AI_BILLS_PROBE_URL` overrides the proxy base derived
-from the management URL) checks hourly that every `claude-*` model in the proxy's
+from the management URL) checks once a day that every `claude-*` model in the proxy's
 `/v1/models` answers a 1-token `/v1/messages` request. The snapshot's `model_probe` holds
 `{checked_at, status: up|down, message, models: [{model, outcome, http_status, retried,
 message}]}`; between checks the previous result is repeated. Outcomes: `ok`, `rate_limited`

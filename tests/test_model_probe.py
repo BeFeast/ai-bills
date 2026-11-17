@@ -123,7 +123,7 @@ class ModelProbeTests(unittest.TestCase):
         self.assertEqual([row['model'] for row in result['models']], ['claude-fable-5'])
         self.assertEqual(result['retired'], [{'model': 'claude-opus-5', 'since': NOW.isoformat(), 'http_status': 404, 'message': 'model: claude-opus-5'}])
         # The next run skips it and keeps the record with its first-seen time.
-        later = NOW + timedelta(hours=1)
+        later = NOW + timedelta(days=1)
         proxy = FakeProxy({'claude-opus-5': [(404, retired_body)]})
         again, _ = run(proxy, previous=result, now=later)
         self.assertEqual((proxy.messages('claude-opus-5'), again['retired'][0]['since'], again['message']), ([], NOW.isoformat(), '1 Claude models callable, 1 retired upstream'))
@@ -131,7 +131,7 @@ class ModelProbeTests(unittest.TestCase):
         proxy = FakeProxy({})
         week, _ = run(proxy, previous=again, now=NOW + timedelta(days=7, minutes=1))
         self.assertEqual((len(proxy.messages('claude-opus-5')), week['retired']), (1, []))
-        gone, _ = run(FakeProxy({}, catalog={'data': [{'id': 'claude-fable-5'}]}), previous=again, now=later + timedelta(hours=1))
+        gone, _ = run(FakeProxy({}, catalog={'data': [{'id': 'claude-fable-5'}]}), previous=again, now=later + timedelta(days=1))
         self.assertEqual(gone['retired'], [])
 
     def test_an_exhausted_pool_is_account_state_and_sends_nothing(self):
@@ -147,7 +147,7 @@ class ModelProbeTests(unittest.TestCase):
         result = probe.probe(BASE, KEY, None, open_url=proxy, sleep=lambda _: None, now=NOW, claude_usage=usage)
         self.assertEqual(proxy.calls, [])
         self.assertEqual((result['status'], result['pool'], result['exhausted_until'], result['models']), ('up', 'exhausted', (reset - timedelta(hours=5)).isoformat(), []))
-        # The next collect checks again (no hourly gate on a skip), and probes once one account has room.
+        # The next collect checks again (no daily gate on a skip), and probes once one account has room.
         usage['id-b'] = entry(60)
         proxy = FakeProxy({})
         resumed = probe.probe(BASE, KEY, result, open_url=proxy, sleep=lambda _: None, now=NOW + timedelta(minutes=5), claude_usage=usage)
@@ -209,14 +209,14 @@ class ModelProbeTests(unittest.TestCase):
         run(proxy, previous=previous)
         self.assertEqual([json.loads(call.data)['model'] for call in proxy.messages()], ['claude-opus-5', 'claude-fable-5'])
 
-    def test_hourly_gate_carries_the_previous_result(self):
-        previous = {'checked_at': (NOW - timedelta(minutes=50)).isoformat(), 'status': 'up', 'message': '2 Claude models callable', 'models': []}
+    def test_daily_gate_carries_the_previous_result(self):
+        previous = {'checked_at': (NOW - timedelta(hours=23)).isoformat(), 'status': 'up', 'message': '2 Claude models callable', 'models': []}
         proxy = FakeProxy({'claude-opus-5': [(400, UNKNOWN)]})
         result, _ = run(proxy, previous)
         self.assertIs(result, previous)
         self.assertEqual(proxy.calls, [])
-        # 55 minutes is an hour on a five-minute schedule; anything older (or from the future) runs again.
-        for age in (timedelta(minutes=55), timedelta(hours=3), timedelta(minutes=-10)):
+        # 23 h 55 min is a day on a five-minute schedule; anything older (or from the future) runs again.
+        for age in (timedelta(hours=23, minutes=55), timedelta(hours=30), timedelta(minutes=-10)):
             with self.subTest(age=age):
                 result, _ = run(FakeProxy({'claude-opus-5': [(400, UNKNOWN)]}), dict(previous, checked_at=(NOW - age).isoformat()))
                 self.assertEqual((result['checked_at'], result['status']), (NOW.isoformat(), 'down'))

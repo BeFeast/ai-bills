@@ -13,7 +13,7 @@ import { codexUsedUp, compactCredits, spendingCredits } from './codex-credits';
  * is a plain up/down with a message, so an external push monitor can relay it and deduplicate transitions:
  * - stale: an account had no usable quota observation from any source for longer than one Claude session window;
  * - consistency: the proxy and the website disagreed on consecutive cross-checks (see quota-consistency);
- * - probe: the collector's hourly synthetic call found a catalogued model that cannot be called. Quota is account
+ * - probe: the collector's daily synthetic call found a catalogued model that cannot be called. Quota is account
  *   state, not a model fault: when every account is out of quota the probe sends nothing (`pool: exhausted`) and the
  *   guard stays up; models the provider retired are listed once under `retired`, not as failing rows;
  * - mapping: a configured link to a collector observation (quota_snapshot_key, a browser's proxy_account_id, a quota
@@ -36,6 +36,9 @@ export type GuardsReport = {
   mappingSkipped: string[];
   stale: { accountKey: string; label: string; lastObservedAt: string | null }[];
   checks: AccountCheck[];
+  /** Accounts whose cross-check stopped running (the account browser was busy or unreadable). The guard goes down for
+   * the push monitor; the dashboard shows it as a note on the account card, not as a page-wide warning. */
+  silentChecks: { accountKey: string; checkedAt: string | null }[];
   probe: { checkedAt: string | null; status: string | null; message: string | null; models: ProbeModel[];
     /** `exhausted`: every Claude account was out of quota, so the models were not (or could not be) verified. */
     pool: 'available' | 'exhausted' | null; exhaustedUntil: string | null;
@@ -43,8 +46,8 @@ export type GuardsReport = {
     retired: { model: string; since: string | null }[] };
 };
 
-/** The probe runs hourly; two missed runs mean it stopped. */
-const PROBE_MAX_AGE_MS = 2 * 3600_000;
+/** The probe runs daily; a run more than two hours overdue means it stopped. */
+const PROBE_MAX_AGE_MS = 26 * 3600_000;
 /** A check older than three intervals means the checker stopped running for the account. */
 const CHECK_MAX_AGE_MS = 3 * CHECK_INTERVAL_MS;
 
@@ -65,15 +68,16 @@ function staleGuard(accounts: ProviderUsage[], now: number): { guard: Guard; sta
   return { guard: { status: stale.length ? 'down' : 'up', message, lastRunAt: new Date(now).toISOString() }, stale };
 }
 
-function consistencyGuard(checks: AccountCheck[], now: number): Guard {
+function consistencyGuard(checks: AccountCheck[], now: number): { guard: Guard; silent: GuardsReport['silentChecks'] } {
   const lastRunAt = checks.map((check) => check.checkedAt).sort().pop() ?? null;
-  if (!checks.length) return { status: 'up', message: 'No account has a second quota source to cross-check', lastRunAt };
+  const silent = checks.filter((check) => now - (time(check.checkedAt) ?? 0) > CHECK_MAX_AGE_MS).map((check) => ({ accountKey: check.accountKey, checkedAt: check.checkedAt ?? null }));
+  if (!checks.length) return { silent, guard: { status: 'up', message: 'No account has a second quota source to cross-check', lastRunAt } };
   const flagged = checks.filter((check) => check.flagged);
-  if (flagged.length) return { status: 'down', message: `Quota sources disagree: ${flagged.map((check) => `${check.accountKey}: ${check.reason}`).join('; ')}`, lastRunAt };
-  const silent = checks.filter((check) => now - (time(check.checkedAt) ?? 0) > CHECK_MAX_AGE_MS);
-  if (silent.length) return { status: 'down', message: `Cross-check stopped running for ${silent.map((check) => check.accountKey).join(', ')} (last ${clock(silent[0].checkedAt)})`, lastRunAt };
-  return { status: 'up', message: checks.map((check) => `${check.accountKey}: ${check.verdict}${check.streak ? ` (${check.streak}×)` : ''}`).join('; '), lastRunAt };
+  if (flagged.length) return { silent, guard: { status: 'down', message: `Quota sources disagree: ${flagged.map((check) => `${check.accountKey}: ${check.reason}`).join('; ')}`, lastRunAt } };
+  if (silent.length) return { silent, guard: { status: 'down', message: `Cross-check stopped running for ${silent.map((check) => check.accountKey).join(', ')} (last ${clock(silent[0].checkedAt)})`, lastRunAt } };
+  return { silent, guard: { status: 'up', message: checks.map((check) => `${check.accountKey}: ${check.verdict}${check.streak ? ` (${check.streak}×)` : ''}`).join('; '), lastRunAt } };
 }
+
 
 function probeGuard(snapshot: unknown, now: number): { guard: Guard; probe: GuardsReport['probe'] } {
   const raw = row(row(snapshot).model_probe);
@@ -210,7 +214,8 @@ export function buildGuardsReport({ accounts, checks, snapshot, now, config }: {
   const { guard: probe, probe: probeReport } = probeGuard(snapshot, now);
   const { problems: mapping, skipped: mappingSkipped } = config ? mappingCheck(config, snapshot) : { problems: [], skipped: [] };
   const { guard: credits, credits: creditAccounts } = creditsGuard(accounts, now);
-  return { generatedAt: new Date(now).toISOString(), guards: { stale, consistency: consistencyGuard(checks, now), probe, mapping: mappingGuard(mapping, mappingSkipped, now), credits }, stale: staleAccounts, checks, probe: probeReport, mapping, mappingSkipped, credits: creditAccounts };
+  const { guard: consistency, silent: silentChecks } = consistencyGuard(checks, now);
+  return { generatedAt: new Date(now).toISOString(), guards: { stale, consistency, probe, mapping: mappingGuard(mapping, mappingSkipped, now), credits }, stale: staleAccounts, checks, silentChecks, probe: probeReport, mapping, mappingSkipped, credits: creditAccounts };
 }
 
 export async function guardsReport(scope: Scope, now = Date.now()): Promise<GuardsReport> {

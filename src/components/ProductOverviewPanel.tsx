@@ -68,7 +68,7 @@ const subscriptionColumns: Column<'sub' | 'plan' | 'cost' | 'renew' | 'access'>[
   { key: 'sub', label: 'Subscription / account' }, { key: 'plan', label: 'Plan' }, { key: 'cost', label: 'Cost' }, { key: 'renew', label: 'Renewal or expiry' }, { key: 'access', label: 'Access' },
 ];
 
-export function ProductOverviewPanel({ data, accounts, registry = [], view, onView, onUpdated, error, now = Date.now() }: { data: ProductOverview | null; accounts: ProviderUsage[]; registry?: RegistryAccount[]; view: View; onView: (view: View) => void; onUpdated?: () => void | Promise<void>; error?: string; now?: number }) {
+export function ProductOverviewPanel({ data, accounts, registry = [], view, onView, onUpdated, error, now = Date.now(), guardNotes }: { data: ProductOverview | null; accounts: ProviderUsage[]; registry?: RegistryAccount[]; view: View; onView: (view: View) => void; onUpdated?: () => void | Promise<void>; error?: string; now?: number; guardNotes?: Record<string, string[]> }) {
   const [draft, setDraft] = useState<SubscriptionDraft | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
@@ -142,7 +142,7 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
 
   const hero = view === 'overview' ? buildLimitsHero({ usage: accounts, registry, last24h: data.usage.last24h, now }) : null;
   return <>
-    {hero ? <LimitsHero hero={hero} now={now} subscriptions={subscriptions} onView={onView} /> : null}
+    {hero ? <LimitsHero hero={hero} now={now} subscriptions={subscriptions} onView={onView} notes={guardNotes} /> : null}
 
     {view === 'details' ? <TileGrid>
       <StatTile label="Active subscriptions" value={<>{data.summary.activeSubscriptionCount}{data.summary.subscriptionCountComplete === false ? '+' : ''}</>} note={data.summary.subscriptionCountComplete ? 'Plans and accounts' : 'Some plan statuses need checking'} onClick={() => onView('subscriptions')} />
