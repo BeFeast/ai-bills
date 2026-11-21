@@ -4,6 +4,8 @@ import { Fragment, type ReactNode } from 'react';
 import {
   activeSession,
   activeWeeklyAll,
+  antigravityGroupKey,
+  antigravityWindows,
   claudeLimitByKind,
   codexPrimaryWindow,
   codexWindowDurationLabel,
@@ -13,17 +15,25 @@ import {
   cursorLegacyPercent,
   cursorTierLabel,
   cursorUsagePercent,
+  deriveAntigravityAvailability,
   deriveCodexAvailability,
   deriveCursorAvailability,
   deriveKimiAvailability,
+  deriveMetaAvailability,
   deriveModelAvailability,
+  deriveXaiAvailability,
   detectCursorBillingModel,
   detectCursorTier,
   isKimiFreePlan,
   kimiCodingUsage,
   kimiUsagePercent,
   kimiWindow,
+  metaActiveCooldown,
+  metaWindows,
   scopeLabel,
+  xaiResetAt,
+  xaiWeeklyPercent,
+  type AntigravityUsagePayload,
   type ClaudeLimitEntry,
   type ClaudeLimitWindow,
   type ClaudeUsagePayload,
@@ -33,8 +43,10 @@ import {
   type CursorUsagePayload,
   type KimiQuotaDetail,
   type KimiUsagePayload,
+  type MetaUsagePayload,
   type ProviderUsage,
   type UsageFallbackSource,
+  type XaiUsagePayload,
   quotaTone,
 } from '@/lib/usage';
 import { fmtDate, fmtNumber, fmtPct, normalizePct, pickPct, refillLabel, resetLabel } from './format';
@@ -51,7 +63,7 @@ import { usageEvidence, type UsageEvidence } from '@/lib/usage-evidence';
 import { accountWindows } from '@/lib/limits-hero';
 export { usageEvidence, type UsageEvidence };
 
-const providerNames: Record<string, string> = { claude: 'Claude', codex: 'Codex', kimi: 'Kimi', cursor: 'Cursor' };
+const providerNames: Record<string, string> = { antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex', kimi: 'Kimi', cursor: 'Cursor', meta: 'Meta Muse', xai: 'xAI' };
 const providerName = (provider: string) => providerNames[provider] ?? provider.charAt(0).toUpperCase() + provider.slice(1);
 const availabilityTone = (tone: string): PillTone => (tone === 'danger' ? 'bad' : tone === 'warn' ? 'warn' : tone === 'ok' ? 'ok' : 'idle');
 
@@ -201,6 +213,12 @@ export function UsageCard(props: CardProps) {
       return <CodexCard {...props} evidence={evidence} />;
     case 'cursor':
       return <CursorCard {...props} evidence={evidence} />;
+    case 'antigravity':
+      return <AntigravityCard {...props} evidence={evidence} />;
+    case 'meta':
+      return <MetaCard {...props} evidence={evidence} />;
+    case 'xai':
+      return <XaiCard {...props} evidence={evidence} />;
     default:
       return <ClaudeCard {...props} evidence={evidence} />;
   }
@@ -439,6 +457,149 @@ function CursorCard({ result, now, tz, evidence }: ProviderCardProps) {
         {usageSection}
         {data?.spending ? <KvCard title="Spending" rows={cursorSpendingRows(data.spending)} /> : null}
         <Accordion title="Subscription details" rows={subscriptionRows} />
+      </>}
+    </AccountGroup>
+  );
+}
+
+// ---------------------------------------------------------------- Antigravity
+
+function AntigravityCard({ result, now, tz, evidence }: ProviderCardProps) {
+  const data = result.data as AntigravityUsagePayload | undefined;
+  const fresh = evidence.state === 'fresh';
+  const name = providerName(result.account.provider);
+  const groups = Array.isArray(data?.groups) ? data!.groups! : [];
+  const windows = antigravityWindows(data);
+  const cooldownRows: KvRows = (data?.cooldowns ?? []).map((cd, i) => [
+    cd.model_key || cd.scope || `Cooldown ${i + 1}`,
+    `${cd.reason || 'quota'} · ${resetLabel(cd.retry_at, now, tz)}`,
+  ]);
+  return (
+    <AccountGroup result={result} title={`${result.account.label} · ${result.account.email || 'Email not recorded'}`} availability={fresh ? deriveAntigravityAvailability(data) : undefined} footer={<Meta result={result} tz={tz} prefix={`Groups: ${groups.length} · `} />}>
+      {!fresh ? <UnknownCard result={result} tz={tz} evidence={evidence} /> : <>
+        {groups.map((group, gi) => {
+          const gKey = antigravityGroupKey(group);
+          const groupTitle = group.display_name || gKey;
+          const gWindows = windows.filter((w) => w.groupKey === gKey);
+          return (
+            <Fragment key={`${gKey}-${gi}`}>
+              {gWindows.length ? gWindows.map((win, wi) => (
+                <LimitCard
+                  key={`${gKey}-${wi}`}
+                  label={`${groupTitle} · ${win.window}`}
+                  provider={name}
+                  pct={win.usedPercent}
+                  reset={win.resetsAt}
+                  tone={limitTone(win.usedPercent, null, win.exhausted)}
+                  badge={win.cooldownUntil ? { tone: 'bad', label: 'Cooldown', note: `Active CLIProxyAPI cooldown until ${fmtDate(win.cooldownUntil, tz)}` } : undefined}
+                  rows={[
+                    ['Reset', resetLabel(win.resetsAt, now, tz)],
+                    ['Used', fmtPct(win.usedPercent)],
+                    ...(group.cooldown_models?.length ? ([['Cooldown models', group.cooldown_models.join(', ')]] as KvRows) : []),
+                  ]}
+                  now={now}
+                  tz={tz}
+                />
+              )) : (
+                <KvCard title={groupTitle} rows={[['Status', group.cooldown_until ? `Cooldown · ${resetLabel(group.cooldown_until, now, tz)}` : 'Available'], ...(group.description ? ([['Models', group.description]] as KvRows) : [])]} />
+              )}
+            </Fragment>
+          );
+        })}
+        {cooldownRows.length ? <Accordion title="Active CLIProxyAPI cooldowns" rows={cooldownRows} /> : null}
+      </>}
+    </AccountGroup>
+  );
+}
+
+// ---------------------------------------------------------------- Meta Muse (API-only)
+
+function MetaCard({ result, now, tz, evidence }: ProviderCardProps) {
+  const data = result.data as MetaUsagePayload | undefined;
+  const fresh = evidence.state === 'fresh';
+  const name = providerName(result.account.provider);
+  const windows = metaWindows(data, now);
+  const cooldown = metaActiveCooldown(data, now);
+  const tier = data?.subs_tier_name || 'Muse Code';
+  const subRows: KvRows = [
+    ['Plan', tier],
+    ...(data?.subs_tier_id ? ([['Tier ID', data.subs_tier_id]] as KvRows) : []),
+    ['Subscription active', data?.is_subs_active === true ? 'Yes' : data?.is_subs_active === false ? 'No' : 'Unknown'],
+    ['Payment method', data?.has_payment_method === true ? 'On file' : data?.has_payment_method === false ? 'None' : 'Unknown'],
+    ['Mode', data?.status_mode || (windows.length ? 'usage' : data?.is_subs_active ? 'active' : 'unknown')],
+  ];
+  return (
+    <AccountGroup result={result} title={`${result.account.label} · ${data?.user_email || result.account.email || 'Email not recorded'}`} availability={fresh ? deriveMetaAvailability(data, now) : undefined} footer={<Meta result={result} tz={tz} prefix={`Plan: ${tier} · API-only · `} />}>
+      {!fresh ? <UnknownCard result={result} tz={tz} evidence={evidence} /> : <>
+        {windows.length ? windows.map((win, i) => (
+          <LimitCard
+            key={`${win.kind}-${i}`}
+            label={win.label}
+            provider={name}
+            pct={win.usedPercent}
+            reset={win.resetsAt}
+            tone={limitTone(win.usedPercent, null, win.exhausted)}
+            badge={win.kind === 'cooldown' ? { tone: 'bad', label: 'Quota cooldown', note: `Active CLIProxyAPI cooldown${cooldown?.model_key ? ` (${cooldown.model_key})` : ''}.` } : undefined}
+            rows={[
+              ['Reset', resetLabel(win.resetsAt, now, tz)],
+              ['Used', fmtPct(win.usedPercent)],
+              ...(win.kind === 'cooldown' ? ([['Source', 'CLIProxyAPI auth-files cooldown']] as KvRows) : []),
+            ]}
+            now={now}
+            tz={tz}
+          />
+        )) : (
+          <KvCard
+            title="Subscription status"
+            rows={[
+              ['Status', data?.is_subs_active === true ? 'Active' : data?.is_subs_active === false ? 'Inactive' : 'Unknown'],
+              ['Plan', tier],
+              ['Usage %', 'Not exposed by Meta API · monitoring CLIProxyAPI cooldowns'],
+            ]}
+          />
+        )}
+        <Accordion title="Subscription details" rows={subRows} />
+      </>}
+    </AccountGroup>
+  );
+}
+
+// ---------------------------------------------------------------- xAI GrokBuild
+
+function XaiCard({ result, now, tz, evidence }: ProviderCardProps) {
+  const data = result.data as XaiUsagePayload | undefined;
+  const fresh = evidence.state === 'fresh';
+  const name = providerName(result.account.provider);
+  const usedPct = xaiWeeklyPercent(data);
+  const resetIso = xaiResetAt(data);
+  const tier = data?.subscription_tier || 'GrokBuild';
+  const fmtCents = (value?: number | null) => (typeof value === 'number' && Number.isFinite(value) ? `$${(value / 100).toFixed(2)}` : 'n/a');
+  const productRows: KvRows = (data?.product_usage ?? []).map((item) => [item.product || 'Product', fmtPct(item.usage_percent)]);
+  const onDemandRows: KvRows = [
+    ['Subscription tier', tier],
+    ['Grok Code access', data?.has_grok_code_access === true ? 'Yes' : data?.has_grok_code_access === false ? 'No' : 'Unknown'],
+    ['On-demand used', fmtCents(data?.on_demand_used)],
+    ['On-demand cap', typeof data?.on_demand_cap === 'number' && data.on_demand_cap > 0 ? fmtCents(data.on_demand_cap) : '$0.00 (disabled)'],
+    ['Prepaid balance', fmtCents(data?.prepaid_balance)],
+  ];
+  return (
+    <AccountGroup result={result} title={`${result.account.label} · ${data?.email || result.account.email || 'Email not recorded'}`} availability={fresh ? deriveXaiAvailability(data) : undefined} footer={<Meta result={result} tz={tz} prefix={`Plan: ${tier} · `} />}>
+      {!fresh ? <UnknownCard result={result} tz={tz} evidence={evidence} /> : <>
+        <LimitCard
+          label="Weekly credit pool"
+          provider={name}
+          pct={usedPct}
+          reset={resetIso}
+          tone={limitTone(usedPct)}
+          rows={[
+            ['Reset', resetLabel(resetIso, now, tz)],
+            ['Used', fmtPct(usedPct)],
+            ...productRows,
+          ]}
+          now={now}
+          tz={tz}
+        />
+        <KvCard title="On-demand & subscription" rows={onDemandRows} />
       </>}
     </AccountGroup>
   );

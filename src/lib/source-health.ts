@@ -13,8 +13,16 @@ type Observation = { observedAt: string; ok: boolean; source?: string };
  * observation time is therefore the source's freshness, whether or not anything in this process
  * has read it since: an instance nobody is looking at is not an instance without observations.
  */
+const SNAPSHOT_BUCKETS: Record<string, string> = {
+  claude: 'claude_usage',
+  codex: 'codex_usage',
+  antigravity: 'antigravity_usage',
+  meta: 'meta_usage',
+  xai: 'xai_usage',
+};
+
 function snapshotObservation(snapshot: unknown, account: AccountConfig, siblings: readonly AccountConfig[] = []): Observation | null {
-  const bucket = account.provider === 'claude' ? 'claude_usage' : account.provider === 'codex' ? 'codex_usage' : null;
+  const bucket = SNAPSHOT_BUCKETS[account.provider] ?? null;
   if (!bucket || !snapshot || typeof snapshot !== 'object') return null;
   const rows = (snapshot as Record<string, unknown>)[bucket];
   if (!rows || typeof rows !== 'object') return null;

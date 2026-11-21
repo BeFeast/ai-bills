@@ -229,6 +229,95 @@ export type CodexUsagePayload = {
   };
 };
 
+export type AntigravityCooldown = {
+  scope?: string | null;
+  model_key?: string | null;
+  retry_at?: string | null;
+  reason?: string | null;
+};
+
+export type AntigravityBucket = {
+  bucket_id?: string | null;
+  window?: string | null;
+  display_name?: string | null;
+  remaining_percent?: number | null;
+  used_percent?: number | null;
+  resets_at?: string | null;
+  exhausted?: boolean | null;
+  cooldown_until?: string | null;
+};
+
+export type AntigravityGroup = {
+  key?: string | null;
+  display_name?: string | null;
+  description?: string | null;
+  buckets?: AntigravityBucket[] | null;
+  cooldown_until?: string | null;
+  cooldown_models?: string[] | null;
+};
+
+export type AntigravityUsagePayload = {
+  groups?: AntigravityGroup[] | null;
+  cooldowns?: AntigravityCooldown[] | null;
+};
+
+export type MetaSubsUsageWindow = {
+  used_percent?: number | null;
+  resets_at?: string | null;
+  window_duration_mins?: number | null;
+};
+
+export type MetaSubsUsage = {
+  tier?: string | null;
+  window?: MetaSubsUsageWindow | null;
+  weekly?: MetaSubsUsageWindow | null;
+};
+
+export type MetaUsagePayload = {
+  subs_tier_name?: string | null;
+  subs_tier_id?: string | null;
+  is_subs_active?: boolean | null;
+  has_payment_method?: boolean | null;
+  user_email?: string | null;
+  subs_usage?: MetaSubsUsage | null;
+  cooldowns?: AntigravityCooldown[] | null;
+  status_mode?: 'usage' | 'cooldown' | 'active' | 'inactive' | 'unknown' | null;
+};
+
+export type XaiProductUsage = {
+  product?: string | null;
+  usage_percent?: number | null;
+};
+
+export type XaiCurrentPeriod = {
+  type?: string | null;
+  start?: string | null;
+  end?: string | null;
+};
+
+export type XaiUsagePayload = {
+  email?: string | null;
+  subscription_tier?: string | null;
+  has_grok_code_access?: boolean | null;
+  credit_usage_percent?: number | null;
+  current_period?: XaiCurrentPeriod | null;
+  product_usage?: XaiProductUsage[] | null;
+  on_demand_cap?: number | null;
+  on_demand_used?: number | null;
+  prepaid_balance?: number | null;
+  is_unified_billing_user?: boolean | null;
+  cooldowns?: AntigravityCooldown[] | null;
+};
+
+export type AnyUsagePayload =
+  | ClaudeUsagePayload
+  | KimiUsagePayload
+  | CodexUsagePayload
+  | CursorUsagePayload
+  | AntigravityUsagePayload
+  | MetaUsagePayload
+  | XaiUsagePayload;
+
 /** Placeholder error until an account's first observation lands; consumers treat it as pending, not failing. */
 export const PENDING_OBSERVATION = 'Waiting for the first quota observation';
 export const isPendingObservation = (result: ProviderUsage) => !result.ok && result.status === undefined && result.error === PENDING_OBSERVATION;
@@ -246,7 +335,7 @@ export type ProviderUsage = {
   ok: boolean;
   status?: number;
   statusText?: string;
-  data?: ClaudeUsagePayload | KimiUsagePayload | CodexUsagePayload | CursorUsagePayload;
+  data?: AnyUsagePayload;
   error?: string;
   fetchedAt: string;
   sourceUrl: string;
@@ -263,6 +352,9 @@ export function usageUrl(account: ProviderConfig): string {
   if (account.provider === 'claude') return `https://claude.ai/api/organizations/${account.claude_org_id}/usage`;
   if (account.provider === 'kimi') return 'https://www.kimi.ai/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages';
   if (account.provider === 'cursor') return 'https://cursor.com/api/usage-summary';
+  if (account.provider === 'antigravity') return 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary';
+  if (account.provider === 'meta') return 'https://api.meta.ai/muse-code/key';
+  if (account.provider === 'xai') return 'https://cli-chat-proxy.grok.com/v1/billing?format=credits';
   return 'https://chatgpt.com/backend-api/wham/usage';
 }
 
@@ -646,7 +738,13 @@ export function combinedOverview(results: ProviderUsage[]) {
         ? deriveKimiAvailability(result.data as KimiUsagePayload).available
         : result.account.provider === 'cursor'
           ? deriveCursorAvailability(result.data as CursorUsagePayload).available
-          : deriveCodexAvailability(result.data as CodexUsagePayload).available,
+          : result.account.provider === 'antigravity'
+            ? deriveAntigravityAvailability(result.data as AntigravityUsagePayload).available
+            : result.account.provider === 'meta'
+              ? deriveMetaAvailability(result.data as MetaUsagePayload).available
+              : result.account.provider === 'xai'
+                ? deriveXaiAvailability(result.data as XaiUsagePayload).available
+                : deriveCodexAvailability(result.data as CodexUsagePayload).available,
   }));
   const sessionValues = claude.map((r) => windowUtilization((r.data as ClaudeUsagePayload)?.five_hour) ?? limitPercent(activeSession(r.data as ClaudeUsagePayload)));
   const weeklyValues = claude.map((r) => windowUtilization((r.data as ClaudeUsagePayload)?.seven_day) ?? limitPercent(activeWeeklyAll(r.data as ClaudeUsagePayload)));
@@ -970,7 +1068,325 @@ export function cursorIncludedSpendDollars(data?: CursorUsagePayload | null): nu
   return null;
 }
 
-export function apiShapeSummary(data?: ClaudeUsagePayload | KimiUsagePayload | CodexUsagePayload | CursorUsagePayload) {
+/** Compact on-demand spend/cap subline for Cursor in the widget; null when on-demand is off and $0. */
+export function cursorOnDemandSummary(data?: CursorUsagePayload | null): string | null {
+  if (!data) return null;
+  const enabled = data.spending?.onDemandEnabled === true || data.onDemand?.enabled === true;
+  const rawUsed = typeof data.spending?.onDemandCents === 'number' && Number.isFinite(data.spending.onDemandCents)
+    ? data.spending.onDemandCents
+    : typeof data.onDemand?.used === 'number' && Number.isFinite(data.onDemand.used)
+      ? data.onDemand.used
+      : 0;
+  const usedCents = Math.max(0, rawUsed);
+  if (!enabled && usedCents <= 0) return null;
+  const rawCap = typeof data.spending?.budgetLimitCents === 'number' && Number.isFinite(data.spending.budgetLimitCents)
+    ? data.spending.budgetLimitCents
+    : typeof data.onDemand?.limit === 'number' && Number.isFinite(data.onDemand.limit)
+      ? data.onDemand.limit
+      : null;
+  const capCents = rawCap !== null && rawCap > 0 ? rawCap : null;
+  const usd = (cents: number) => `$${(cents / 100).toFixed(2)}`;
+  if (capCents !== null) return `On-demand ${usd(usedCents)} / ${usd(capCents)} cap`;
+  if (usedCents > 0) return `On-demand ${usd(usedCents)} · no cap`;
+  return 'On-demand enabled · no cap';
+}
+
+// ---------------------------------------------------------------- Antigravity
+
+export type AntigravityWindow = {
+  groupKey: string;
+  groupName: string;
+  window: string;
+  label: string;
+  usedPercent: number | null;
+  remainingPercent: number | null;
+  resetsAt: string | null;
+  exhausted: boolean;
+  cooldownUntil: string | null;
+};
+
+export function antigravityGroupKey(group: AntigravityGroup): string {
+  const key = (group.key ?? '').trim().toLowerCase();
+  if (key) return key;
+  const hay = `${group.display_name ?? ''} ${(group.buckets ?? []).map((b) => b.bucket_id ?? '').join(' ')}`.toLowerCase();
+  if (hay.includes('argon')) return 'argon';
+  if (hay.includes('claude') || hay.includes('gpt') || hay.includes('3p')) return 'claude_gpt';
+  if (hay.includes('gemini')) return 'gemini';
+  return 'other';
+}
+
+export function antigravityGroupShortName(key: string, displayName?: string | null): string {
+  if (key === 'gemini') return 'Gemini';
+  if (key === 'claude_gpt') return 'Claude/GPT';
+  if (key === 'argon') return 'Argon';
+  return displayName?.trim() || key;
+}
+
+function antigravityWindowShort(window?: string | null, bucketId?: string | null): string {
+  const text = `${window ?? ''} ${bucketId ?? ''}`.toLowerCase();
+  if (text.includes('5h') || text.includes('five')) return '5h';
+  if (text.includes('week') || text.includes('7d')) return 'weekly';
+  return window?.trim() || 'window';
+}
+
+export function antigravityWindows(data?: AntigravityUsagePayload | null): AntigravityWindow[] {
+  const groups = Array.isArray(data?.groups) ? data!.groups! : [];
+  const out: AntigravityWindow[] = [];
+  for (const group of groups) {
+    if (!group || typeof group !== 'object') continue;
+    const key = antigravityGroupKey(group);
+    const groupName = group.display_name?.trim() || antigravityGroupShortName(key);
+    const shortGroup = antigravityGroupShortName(key, groupName);
+    const buckets = Array.isArray(group.buckets) ? group.buckets : [];
+    for (const bucket of buckets) {
+      if (!bucket || typeof bucket !== 'object') continue;
+      const win = antigravityWindowShort(bucket.window, bucket.bucket_id);
+      const rem = percent(bucket.remaining_percent) ?? (percent(bucket.used_percent) !== null ? Math.max(0, Math.min(100, 100 - percent(bucket.used_percent)!)) : null);
+      const used = percent(bucket.used_percent) ?? (rem !== null ? Math.max(0, Math.min(100, 100 - rem)) : null);
+      const cooldownUntil = bucket.cooldown_until || group.cooldown_until || null;
+      const exhausted = bucket.exhausted === true || (rem !== null && rem <= 0) || Boolean(cooldownUntil);
+      const effectiveRem = exhausted && rem === null ? 0 : rem;
+      const effectiveUsed = exhausted && used === null ? 100 : used;
+      out.push({
+        groupKey: key,
+        groupName,
+        window: win,
+        label: `${shortGroup} ${win}`,
+        usedPercent: effectiveUsed,
+        remainingPercent: effectiveRem,
+        resetsAt: bucket.resets_at || cooldownUntil || null,
+        exhausted,
+        cooldownUntil,
+      });
+    }
+    if (!buckets.length && group.cooldown_until) {
+      out.push({
+        groupKey: key,
+        groupName,
+        window: 'cooldown',
+        label: `${shortGroup} cooldown`,
+        usedPercent: 100,
+        remainingPercent: 0,
+        resetsAt: group.cooldown_until,
+        exhausted: true,
+        cooldownUntil: group.cooldown_until,
+      });
+    }
+  }
+  return out;
+}
+
+export function deriveAntigravityAvailability(data?: AntigravityUsagePayload | null): CodingAvailability {
+  const groups = Array.isArray(data?.groups) ? data!.groups! : [];
+  const windows = antigravityWindows(data);
+  if (!groups.length && !windows.length) {
+    return {
+      available: false,
+      tone: 'danger',
+      label: 'Quota unavailable',
+      detail: 'Antigravity did not return any quota groups.',
+    };
+  }
+  const gemini = windows.filter((w) => w.groupKey === 'gemini');
+  const geminiExhausted = gemini.length > 0 && gemini.some((w) => w.exhausted);
+  const allExhausted = windows.length > 0 && windows.every((w) => w.exhausted);
+  const anyExhausted = windows.filter((w) => w.exhausted);
+  if (allExhausted) {
+    return {
+      available: false,
+      tone: 'danger',
+      label: 'All groups exhausted',
+      detail: 'All Antigravity model groups are currently exhausted or on cooldown.',
+    };
+  }
+  if (geminiExhausted) {
+    return {
+      available: true,
+      tone: 'warn',
+      label: 'Gemini exhausted · other groups available',
+      detail: 'Gemini Models quota is exhausted; other Antigravity groups remain available.',
+    };
+  }
+  if (anyExhausted.length) {
+    const names = [...new Set(anyExhausted.map((w) => antigravityGroupShortName(w.groupKey, w.groupName)))].join(', ');
+    return {
+      available: true,
+      tone: 'warn',
+      label: `${names} on cooldown · Gemini available`,
+      detail: `${names} currently exhausted or in cooldown; Gemini Models remain available.`,
+    };
+  }
+  const tightest = windows.reduce<number | null>((min, w) => (w.remainingPercent === null ? min : min === null ? w.remainingPercent : Math.min(min, w.remainingPercent)), null);
+  if (tightest !== null && tightest < 25) {
+    return {
+      available: true,
+      tone: 'warn',
+      label: 'Running low',
+      detail: `Tightest Antigravity quota window has ${tightest.toFixed(1)}% remaining.`,
+    };
+  }
+  return {
+    available: true,
+    tone: 'ok',
+    label: 'All groups available',
+    detail: `${groups.length} Antigravity quota group${groups.length === 1 ? '' : 's'} healthy.`,
+  };
+}
+
+// ---------------------------------------------------------------- Meta Muse
+
+function isQuotaCooldown(cooldown?: AntigravityCooldown | null): boolean {
+  if (!cooldown) return false;
+  const reason = (cooldown.reason ?? '').toLowerCase();
+  return !reason || /quota|rate|limit|exhaust|capacity|429/.test(reason);
+}
+
+export function metaActiveCooldown(data?: MetaUsagePayload | null, now = Date.now()): AntigravityCooldown | null {
+  const list = Array.isArray(data?.cooldowns) ? data!.cooldowns! : [];
+  let chosen: { item: AntigravityCooldown; ts: number } | null = null;
+  for (const item of list) {
+    if (!item?.retry_at || !isQuotaCooldown(item)) continue;
+    const ts = Date.parse(item.retry_at);
+    if (!Number.isFinite(ts) || ts <= now) continue;
+    if (!chosen || ts > chosen.ts) chosen = { item, ts };
+  }
+  return chosen?.item ?? null;
+}
+
+export type MetaWindow = {
+  kind: 'window' | 'weekly' | 'cooldown';
+  label: string;
+  usedPercent: number;
+  remainingPercent: number;
+  resetsAt: string | null;
+  exhausted: boolean;
+};
+
+export function metaWindows(data?: MetaUsagePayload | null, now = Date.now()): MetaWindow[] {
+  const out: MetaWindow[] = [];
+  const usage = data?.subs_usage;
+  if (usage?.window && percent(usage.window.used_percent) !== null) {
+    const used = Math.max(0, Math.min(100, usage.window.used_percent!));
+    const mins = typeof usage.window.window_duration_mins === 'number' && usage.window.window_duration_mins > 0
+      ? usage.window.window_duration_mins
+      : null;
+    const label = mins && mins % 60 === 0 ? `${mins / 60}h window` : mins ? `${mins}m window` : 'Rolling window';
+    out.push({ kind: 'window', label, usedPercent: used, remainingPercent: Math.max(0, 100 - used), resetsAt: usage.window.resets_at ?? null, exhausted: used >= 100 });
+  }
+  if (usage?.weekly && percent(usage.weekly.used_percent) !== null) {
+    const used = Math.max(0, Math.min(100, usage.weekly.used_percent!));
+    out.push({ kind: 'weekly', label: 'Weekly', usedPercent: used, remainingPercent: Math.max(0, 100 - used), resetsAt: usage.weekly.resets_at ?? null, exhausted: used >= 100 });
+  }
+  if (!out.length) {
+    const cd = metaActiveCooldown(data, now);
+    if (cd?.retry_at) {
+      out.push({ kind: 'cooldown', label: 'Quota cooldown', usedPercent: 100, remainingPercent: 0, resetsAt: cd.retry_at, exhausted: true });
+    }
+  }
+  return out;
+}
+
+export function deriveMetaAvailability(data?: MetaUsagePayload | null, now = Date.now()): CodingAvailability {
+  if (!data) {
+    return { available: false, tone: 'danger', label: 'Meta Muse unavailable', detail: 'No Meta Muse subscription data returned.' };
+  }
+  const windows = metaWindows(data, now);
+  const exhausted = windows.find((w) => w.exhausted);
+  if (exhausted) {
+    return {
+      available: false,
+      tone: 'danger',
+      label: exhausted.kind === 'cooldown' ? 'Quota cooldown' : 'Limit reached',
+      detail: exhausted.kind === 'cooldown'
+        ? `CLIProxyAPI reports an active quota cooldown${exhausted.resetsAt ? ` until ${exhausted.resetsAt}` : ''}.`
+        : `${exhausted.label} is exhausted (${exhausted.usedPercent.toFixed(1)}%).`,
+    };
+  }
+  if (data.is_subs_active === false) {
+    return {
+      available: false,
+      tone: 'danger',
+      label: 'Subscription inactive',
+      detail: 'Meta Muse reports is_subs_active = false.',
+    };
+  }
+  const tightest = windows.reduce<MetaWindow | null>((best, w) => (!best || w.remainingPercent < best.remainingPercent ? w : best), null);
+  if (tightest && tightest.remainingPercent < 25) {
+    return {
+      available: true,
+      tone: 'warn',
+      label: `${data.subs_tier_name || 'Muse Code'} · Running low`,
+      detail: `${tightest.label} has ${tightest.remainingPercent.toFixed(1)}% remaining.`,
+    };
+  }
+  const tier = data.subs_tier_name?.trim() || 'Muse Code';
+  return {
+    available: true,
+    tone: 'ok',
+    label: 'Active',
+    detail: windows.length
+      ? `${tier} active; tightest window at ${tightest!.usedPercent.toFixed(1)}% used.`
+      : `${tier} subscription active; Meta API does not expose intermediate usage percentages.`,
+  };
+}
+
+// ---------------------------------------------------------------- xAI GrokBuild
+
+export function xaiWeeklyPercent(data?: XaiUsagePayload | null): number | null {
+  return percent(data?.credit_usage_percent);
+}
+
+export function xaiResetAt(data?: XaiUsagePayload | null): string | null {
+  return typeof data?.current_period?.end === 'string' && data.current_period.end.trim()
+    ? data.current_period.end.trim()
+    : null;
+}
+
+export function xaiOnDemandSummary(data?: XaiUsagePayload | null): string | null {
+  if (!data) return null;
+  const used = percent(data.on_demand_used) ?? 0;
+  const cap = percent(data.on_demand_cap) ?? 0;
+  const prepaid = percent(data.prepaid_balance) ?? 0;
+  if (used <= 0 && cap <= 0 && prepaid <= 0) return null;
+  const parts: string[] = [];
+  if (cap > 0 || used > 0) {
+    parts.push(cap > 0 ? `On-demand $${(used / 100).toFixed(2)} / $${(cap / 100).toFixed(2)} cap` : `On-demand $${(used / 100).toFixed(2)}`);
+  }
+  if (prepaid > 0) parts.push(`Prepaid $${(prepaid / 100).toFixed(2)}`);
+  return parts.join(' · ');
+}
+
+export function deriveXaiAvailability(data?: XaiUsagePayload | null): CodingAvailability {
+  const used = xaiWeeklyPercent(data);
+  if (!data || used === null) {
+    return { available: false, tone: 'danger', label: 'xAI quota unavailable', detail: 'xAI billing endpoint did not return creditUsagePercent.' };
+  }
+  const tier = data.subscription_tier?.trim() || 'GrokBuild';
+  if (used >= 100) {
+    return {
+      available: false,
+      tone: 'danger',
+      label: `${tier} · Limit reached`,
+      detail: `Weekly pool is exhausted (${used.toFixed(1)}%).`,
+    };
+  }
+  if (used >= 90) {
+    return {
+      available: true,
+      tone: 'warn',
+      label: `${tier} · Near limit`,
+      detail: `Weekly pool at ${used.toFixed(1)}% used (${(100 - used).toFixed(1)}% left).`,
+    };
+  }
+  return {
+    available: true,
+    tone: 'ok',
+    label: `${tier} · Available`,
+    detail: `Weekly pool at ${used.toFixed(1)}% used (${(100 - used).toFixed(1)}% left).`,
+  };
+}
+
+export function apiShapeSummary(data?: AnyUsagePayload) {
   if (!data) return [];
   return Object.keys(data).sort();
 }

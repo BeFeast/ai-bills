@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Read Antigravity quotas through CLIProxyAPI management api-call, without refreshing credentials.
+
+Calls Google's retrieveUserQuotaSummary via CLIProxyAPI POST /v0/management/api-call with the
+Antigravity hub User-Agent, trying primary and fallback hosts in order, and merges active quota
+cooldowns from CLIProxyAPI's auth-files inventory (for example gemini-4-argon-high).
+
+On transient upstream or proxy failures, retains the last successful observation from the previous
+snapshot for up to RETAIN_SECONDS, recording under `direct` how the live check ended. Definite
+auth rejections (401/403) are never hidden behind a retained observation."""
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+QUOTA_URLS = (
+    'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
+    'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary',
+    'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
+)
+USER_AGENT = 'antigravity/hub/2.23.0 darwin/arm64'
+RETRY_DELAYS = ((2, 4),)
+TRANSIENT = {429, 500, 502, 503, 504}
+RETAIN_SECONDS = 6 * 3600
+EXPIRED_AUTH = re.compile(r'invalid[ _-]?grant|authentication[ _-]?error|re-?authenticat', re.IGNORECASE)
+EXPIRED_ERROR = 'Proxy OAuth expired — re-login proxy'
+
+
+def credential_id(provider, email):
+    return hashlib.sha256(('oauth-account:%s:%s' % (provider, email.strip().lower())).encode()).hexdigest()[:24]
+
+
+def parse_time(value):
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        try:
+            ts = value / 1000.0 if value > 1e12 else float(value)
+            return datetime.fromtimestamp(ts, timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
+    except ValueError:
+        return None
+
+
+def finite_float(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+        return num if math.isfinite(num) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def load_previous(path, bucket='antigravity_usage'):
+    if not path:
+        return {}
+    try:
+        rows = json.loads(Path(path).read_text()).get(bucket)
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return rows if isinstance(rows, dict) else {}
+
+
+def load_auth_files(path, provider='antigravity'):
+    """Return (by_name, by_email) maps for auth-files rows matching `provider`."""
+    if not path:
+        return {}, {}
+    try:
+        raw = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}, {}
+    rows = raw.get('files') if isinstance(raw, dict) else raw
+    if not isinstance(rows, list):
+        return {}, {}
+    by_name = {}
+    by_email_lists = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        kind = str(row.get('type') or row.get('provider') or '').strip().lower()
+        if kind != provider:
+            continue
+        name = row.get('name')
+        if isinstance(name, str) and name.strip():
+            by_name[name.strip()] = row
+        email = row.get('email')
+        if isinstance(email, str) and email.strip():
+            by_email_lists.setdefault(email.strip().lower(), []).append(row)
+    by_email = {email: items[0] for email, items in by_email_lists.items() if len(items) == 1}
+    return by_name, by_email
+
+
+def active_cooldowns(auth_row, now):
+    """Extract active (future) cooldowns from an auth-files row."""
+    if not isinstance(auth_row, dict):
+        return []
+    out = []
+    for item in auth_row.get('cooldowns') or []:
+        if not isinstance(item, dict):
+            continue
+        retry = parse_time(item.get('retry_at'))
+        if not retry or retry <= now:
+            continue
+        entry = {
+            'scope': str(item.get('scope') or 'model'),
+            'retry_at': retry.isoformat(),
+        }
+        model_key = item.get('model_key')
+        if isinstance(model_key, str) and model_key.strip():
+            entry['model_key'] = model_key.strip()
+        reason = item.get('reason')
+        if isinstance(reason, str) and reason.strip():
+            entry['reason'] = reason.strip()
+        out.append(entry)
+    return out
+
+
+def classify_group(display_name, bucket_ids=()):
+    haystack = ' '.join([str(display_name or ''), *[str(b or '') for b in bucket_ids]]).lower()
+    if 'argon' in haystack:
+        return 'argon'
+    if any(token in haystack for token in ('claude', 'gpt', '3p')):
+        return 'claude_gpt'
+    if 'gemini' in haystack:
+        return 'gemini'
+    slug = re.sub(r'[^a-z0-9]+', '_', haystack).strip('_')
+    return slug or 'other'
+
+
+def classify_model_cooldown(model_key):
+    key = str(model_key or '').lower()
+    if 'argon' in key:
+        return 'argon'
+    if any(token in key for token in ('claude', 'gpt', 'opus', 'sonnet', 'haiku', 'fable', 'oss')):
+        return 'claude_gpt'
+    if 'gemini' in key:
+        return 'gemini'
+    return None
+
+
+def is_quota_cooldown(cooldown):
+    reason = str(cooldown.get('reason') or '').lower()
+    return not reason or any(word in reason for word in ('quota', 'rate', 'limit', 'exhaust', 'capacity', '429'))
+
+
+def normalize_window_name(window, bucket_id, display_name):
+    text = ' '.join(str(v or '') for v in (window, bucket_id, display_name)).lower()
+    if '5h' in text or 'five hour' in text or '5-hour' in text or 'session' in text:
+        return '5h'
+    if 'week' in text or '7d' in text:
+        return 'weekly'
+    return str(window or bucket_id or 'window').strip()
+
+
+def sanitize_quota_summary(raw, cooldowns, now):
+    """Normalize retrieveUserQuotaSummary response and merge active quota cooldowns."""
+    if not isinstance(raw, dict):
+        raise ValueError('Missing Antigravity quota payload')
+    raw_groups = raw.get('groups')
+    if not isinstance(raw_groups, list):
+        raise ValueError('Missing Antigravity groups array')
+
+    groups = []
+    by_key = {}
+    for raw_group in raw_groups:
+        if not isinstance(raw_group, dict):
+            continue
+        display_name = str(raw_group.get('displayName') or '').strip()
+        description = str(raw_group.get('description') or '').strip() or None
+        raw_buckets = raw_group.get('buckets') if isinstance(raw_group.get('buckets'), list) else []
+        bucket_ids = [b.get('bucketId') for b in raw_buckets if isinstance(b, dict)]
+        group_key = classify_group(display_name, bucket_ids)
+        buckets = []
+        for raw_bucket in raw_buckets:
+            if not isinstance(raw_bucket, dict):
+                continue
+            bucket_id = str(raw_bucket.get('bucketId') or '').strip()
+            b_display = str(raw_bucket.get('displayName') or '').strip()
+            window = normalize_window_name(raw_bucket.get('window'), bucket_id, b_display)
+            reset = parse_time(raw_bucket.get('resetTime'))
+            frac = finite_float(raw_bucket.get('remainingFraction'))
+            rem_pct = None
+            used_pct = None
+            if frac is not None:
+                clamped = max(0.0, min(1.0, frac))
+                rem_pct = round(clamped * 100.0, 2)
+                used_pct = round((1.0 - clamped) * 100.0, 2)
+            else:
+                pct_val = finite_float(raw_bucket.get('remainingPercent'))
+                if pct_val is not None:
+                    clamped = max(0.0, min(100.0, pct_val))
+                    rem_pct = round(clamped, 2)
+                    used_pct = round(100.0 - clamped, 2)
+            exhausted = rem_pct is not None and rem_pct <= 0.0
+            buckets.append({
+                'bucket_id': bucket_id or f'{group_key}-{window}',
+                'window': window,
+                'display_name': b_display or ('Five Hour Limit Remaining' if window == '5h' else 'Weekly Limit Remaining'),
+                'remaining_percent': rem_pct,
+                'used_percent': used_pct,
+                'resets_at': reset.isoformat() if reset else None,
+                'exhausted': exhausted,
+                'cooldown_until': None,
+            })
+        group = {
+            'key': group_key,
+            'display_name': display_name or group_key,
+            'description': description,
+            'buckets': buckets,
+            'cooldown_until': None,
+            'cooldown_models': [],
+        }
+        groups.append(group)
+        by_key.setdefault(group_key, group)
+
+    # Merge active quota cooldowns from auth-files into matching groups.
+    for cd in cooldowns:
+        if not is_quota_cooldown(cd):
+            continue
+        scope = cd.get('scope')
+        retry_at = cd.get('retry_at')
+        model_key = cd.get('model_key')
+        if scope == 'credential':
+            target_keys = list(by_key.keys()) or ['gemini']
+        else:
+            mapped = classify_model_cooldown(model_key)
+            target_keys = [mapped] if mapped else []
+        for target_key in target_keys:
+            group = by_key.get(target_key)
+            if group is None:
+                default_names = {
+                    'gemini': 'Gemini Models',
+                    'claude_gpt': 'Claude & GPT Models',
+                    'argon': 'Gemini 4 Argon',
+                }
+                group = {
+                    'key': target_key,
+                    'display_name': default_names.get(target_key, target_key),
+                    'description': None,
+                    'buckets': [],
+                    'cooldown_until': None,
+                    'cooldown_models': [],
+                }
+                groups.append(group)
+                by_key[target_key] = group
+            prev_until = parse_time(group.get('cooldown_until'))
+            next_until = parse_time(retry_at)
+            if next_until and (prev_until is None or next_until > prev_until):
+                group['cooldown_until'] = next_until.isoformat()
+            if model_key and model_key not in group['cooldown_models']:
+                group['cooldown_models'].append(model_key)
+            if group['buckets']:
+                # Apply cooldown to the group's primary/weekly bucket (or missing-fraction bucket)
+                applied = False
+                for bucket in group['buckets']:
+                    if bucket.get('remaining_percent') is None or bucket.get('remaining_percent') == 0 or len(group['buckets']) == 1:
+                        bucket['remaining_percent'] = 0.0
+                        bucket['used_percent'] = 100.0
+                        bucket['exhausted'] = True
+                        bucket['cooldown_until'] = retry_at
+                        if not bucket.get('resets_at'):
+                            bucket['resets_at'] = retry_at
+                        applied = True
+                if not applied:
+                    # Group has multiple buckets (e.g. 5h + weekly): mark the tighter or 5h bucket on cooldown
+                    target_bucket = next((b for b in group['buckets'] if b.get('window') == '5h'), group['buckets'][0])
+                    target_bucket['remaining_percent'] = 0.0
+                    target_bucket['used_percent'] = 100.0
+                    target_bucket['exhausted'] = True
+                    target_bucket['cooldown_until'] = retry_at
+                    if not target_bucket.get('resets_at'):
+                        target_bucket['resets_at'] = retry_at
+            else:
+                group['buckets'].append({
+                    'bucket_id': f'{target_key}-cooldown',
+                    'window': 'weekly' if target_key == 'argon' else 'cooldown',
+                    'display_name': 'Cooldown',
+                    'remaining_percent': 0.0,
+                    'used_percent': 100.0,
+                    'resets_at': retry_at,
+                    'exhausted': True,
+                    'cooldown_until': retry_at,
+                })
+
+    if not groups:
+        raise ValueError('Antigravity returned no quota groups')
+    return {'groups': groups, 'cooldowns': cooldowns}
+
+
+def api_call_headers(mgmt_key, client_key=None):
+    headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
+    if client_key:
+        headers['X-Api-Key'] = client_key
+        headers['X-Management-Key'] = mgmt_key
+    else:
+        headers['Authorization'] = 'Bearer ' + mgmt_key
+    return headers
+
+
+def call_management_api(mgmt_url, mgmt_key, client_key, auth_index, method, url, upstream_headers, data, open_url):
+    endpoint = mgmt_url.rstrip('/') + '/api-call'
+    payload = {'authIndex': auth_index, 'method': method, 'url': url, 'header': upstream_headers}
+    if data is not None:
+        payload['data'] = data
+    req = Request(endpoint, data=json.dumps(payload).encode('utf-8'), headers=api_call_headers(mgmt_key, client_key), method='POST')
+    try:
+        with open_url(req, timeout=15) as response:
+            outer = json.load(response)
+    except HTTPError as error:
+        code = error.code
+        error.close()
+        return False, code, 'CLIProxy management api-call rejected (HTTP %s)' % code
+    except Exception:
+        return False, None, 'CLIProxy management api-call failed'
+
+    if not isinstance(outer, dict):
+        return False, None, 'CLIProxy management api-call returned non-object'
+    status_code = outer.get('status_code')
+    if not isinstance(status_code, int):
+        status_code = outer.get('statusCode') if isinstance(outer.get('statusCode'), int) else None
+    body = outer.get('body')
+    if status_code is None:
+        return False, None, 'CLIProxy management api-call missing status_code'
+    if not (200 <= status_code < 300):
+        return False, status_code, 'Antigravity quota request rejected (HTTP %s)' % status_code
+    if isinstance(body, str):
+        try:
+            body = json.loads(body) if body.strip() else {}
+        except ValueError:
+            return False, status_code, 'Antigravity quota response was not valid JSON'
+    if not isinstance(body, dict):
+        return False, status_code, 'Antigravity quota response was not a JSON object'
+    return True, status_code, body
+
+
+def fetch_quota_summary(mgmt_url, mgmt_key, client_key, auth_index, project_id, open_url, sleep):
+    body_str = json.dumps({'project': project_id}) if project_id else '{}'
+    headers = {
+        'Authorization': 'Bearer $TOKEN$',
+        'Content-Type': 'application/json',
+        'User-Agent': USER_AGENT,
+    }
+    last_status, last_error = None, 'Antigravity quota request failed'
+    for host_url in QUOTA_URLS:
+        for delay in RETRY_DELAYS + (None,):
+            ok, status, result = call_management_api(
+                mgmt_url, mgmt_key, client_key, auth_index, 'POST', host_url, headers, body_str, open_url
+            )
+            if ok:
+                return True, status, result
+            last_status, last_error = status, result
+            if status in (401, 403):
+                return False, status, result
+            if status not in TRANSIENT or delay is None:
+                break
+            sleep(random.uniform(*delay))
+    return False, last_status, last_error
+
+
+def auth_expired(auth_row):
+    message = auth_row.get('status_message') if isinstance(auth_row, dict) else None
+    return bool(message) and bool(EXPIRED_AUTH.search(str(message)))
+
+
+def mark_proxy_auth(entry, auth_row, attempted):
+    if entry.get('ok') and entry.get('source') == 'direct':
+        return
+    held = isinstance(auth_row, dict) and (auth_row.get('status') == 'error' or auth_row.get('unavailable') is True) and auth_expired(auth_row)
+    rejected = not entry.get('ok') and entry.get('status') == 401
+    if not held and not rejected:
+        return
+    message = str(auth_row['status_message'])[:300] if held else 'Provider rejected the proxy credential (HTTP 401)'
+    entry['proxy_auth'] = {'state': 'expired', 'message': message, 'observed_at': attempted.isoformat()}
+    if not entry.get('ok'):
+        entry['error'] = EXPIRED_ERROR
+
+
+def retain_previous(entry, prior, now):
+    if entry.get('status') is not None and entry['status'] not in TRANSIENT:
+        return
+    if not isinstance(prior, dict) or not prior.get('ok') or not isinstance(prior.get('data'), dict):
+        return
+    observed = parse_time(prior.get('fetched_at'))
+    if not observed or not 0 <= (now - observed).total_seconds() <= RETAIN_SECONDS:
+        return
+    direct = {'status': entry.get('status'), 'error': entry.get('error'), 'attempted_at': entry['fetched_at']}
+    entry.pop('error', None)
+    entry.update(ok=True, status=None, fetched_at=observed.isoformat(), data=prior['data'], source='retained', direct=direct)
+
+
+def collect(auth_dir, mgmt_url=None, mgmt_key=None, client_key=None, auth_files_path=None,
+            open_url=urlopen, previous=None, sleep=time.sleep, now=None):
+    if not Path(auth_dir).is_dir():
+        raise FileNotFoundError('Proxy auth inventory is unavailable')
+    previous = previous or {}
+    by_name, by_email = load_auth_files(auth_files_path, provider='antigravity')
+    files = []
+    for path in sorted(Path(auth_dir).glob('*.json')):
+        try:
+            auth = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(auth, dict) and (auth.get('type') == 'antigravity' or auth.get('provider') == 'antigravity'):
+            files.append((path, auth))
+
+    holders = {}
+    for _, auth in files:
+        email = auth.get('email')
+        if isinstance(email, str) and email.strip():
+            key = email.strip().lower()
+            holders[key] = holders.get(key, 0) + 1
+
+    result = {}
+    for path, auth in files:
+        identity = hashlib.sha256(('oauth:' + path.name).encode()).hexdigest()[:24]
+        attempted = now or datetime.now(timezone.utc)
+        email = auth.get('email')
+        norm_email = email.strip().lower() if isinstance(email, str) and email.strip() else None
+        unique = bool(norm_email) and holders.get(norm_email) == 1
+        stable = credential_id('antigravity', email) if unique else None
+        auth_row = by_name.get(path.name) or (by_email.get(norm_email) if unique else None)
+        auth_index = (auth_row or {}).get('auth_index') or (auth_row or {}).get('authIndex') or auth.get('auth_index')
+        project_id = auth.get('project_id') or auth.get('project') or ''
+        cooldowns = active_cooldowns(auth_row, attempted)
+        prior = previous.get(identity) if isinstance(previous.get(identity), dict) else None
+        if prior is None and unique:
+            prior = next((previous[k] for k in (stable, email) if isinstance(previous.get(k), dict)), None)
+
+        entry = {'ok': False, 'fetched_at': attempted.isoformat(), 'status': None}
+        if auth.get('disabled') or (isinstance(auth_row, dict) and auth_row.get('disabled')):
+            entry['error'] = 'Proxy account is disabled; quota was not queried'
+        elif not mgmt_url or not mgmt_key:
+            entry['error'] = 'CLIProxy management configuration is incomplete'
+            retain_previous(entry, prior, attempted)
+        elif not auth_index:
+            entry['error'] = 'Proxy auth_index is unavailable for Antigravity credential'
+            retain_previous(entry, prior, attempted)
+        else:
+            ok, status, payload = fetch_quota_summary(mgmt_url, mgmt_key, client_key, str(auth_index), str(project_id).strip(), open_url, sleep)
+            if ok:
+                try:
+                    sanitized = sanitize_quota_summary(payload, cooldowns, attempted)
+                    entry.update(ok=True, status=status, data=sanitized, source='direct')
+                except ValueError as err:
+                    entry.update(status=status, error=str(err))
+                    retain_previous(entry, prior, attempted)
+            else:
+                entry.update(status=status, error=payload)
+                retain_previous(entry, prior, attempted)
+
+        if not auth.get('disabled'):
+            mark_proxy_auth(entry, auth_row, attempted)
+        result[identity] = entry
+        if email and unique:
+            result[email] = entry
+            result[stable] = entry
+    return result
+
+
+if __name__ == '__main__':
+    print(json.dumps(collect(
+        os.environ['AI_BILLS_CLIPROXY_AUTH_DIR'],
+        mgmt_url=os.environ.get('AI_BILLS_CLIPROXY_MGMT_URL'),
+        mgmt_key=os.environ.get('AI_BILLS_CLIPROXY_MGMT_KEY'),
+        client_key=os.environ.get('AI_BILLS_CLIPROXY_CLIENT_KEY'),
+        auth_files_path=os.environ.get('AI_BILLS_AUTH_FILES_FILE'),
+        previous=load_previous(os.environ.get('AI_BILLS_PREVIOUS_SNAPSHOT'), 'antigravity_usage'),
+    )))

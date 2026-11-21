@@ -1,15 +1,27 @@
-import type { CodexUsagePayload, ProviderUsage } from './usage';
+import type { CodexUsagePayload, MetaUsagePayload, ProviderUsage, XaiUsagePayload } from './usage';
 
 /**
  * The plan a provider reports for an account right now, from its own usage endpoint (Codex: chatgpt.com's
- * `plan_type`, also sent as the `x-codex-plan-type` header). Credential file names and the subscription inventory
- * are written by people and drift (an auth file still named `…-pro.json` after the account moved to Plus); the
- * endpoint is the provider's answer, so it is what the page shows. Claude's usage endpoint reports no plan.
+ * `plan_type`, also sent as the `x-codex-plan-type` header; Meta Muse: `subs_tier_name`; xAI: `subscription_tier`).
+ * Credential file names and the subscription inventory are written by people and drift (an auth file still named
+ * `…-pro.json` after the account moved to Plus); the endpoint is the provider's answer, so it is what the page shows.
+ * Claude's usage endpoint reports no plan.
  */
 export function reportedPlan(result: ProviderUsage | undefined): string | null {
-  if (!result?.ok || result.account.provider !== 'codex') return null;
-  const plan = (result.data as CodexUsagePayload | undefined)?.plan_type;
-  return typeof plan === 'string' && plan.trim() ? plan.trim() : null;
+  if (!result?.ok) return null;
+  if (result.account.provider === 'codex') {
+    const plan = (result.data as CodexUsagePayload | undefined)?.plan_type;
+    return typeof plan === 'string' && plan.trim() ? plan.trim() : null;
+  }
+  if (result.account.provider === 'meta') {
+    const plan = (result.data as MetaUsagePayload | undefined)?.subs_tier_name;
+    return typeof plan === 'string' && plan.trim() ? plan.trim() : null;
+  }
+  if (result.account.provider === 'xai') {
+    const plan = (result.data as XaiUsagePayload | undefined)?.subscription_tier;
+    return typeof plan === 'string' && plan.trim() ? plan.trim() : null;
+  }
+  return null;
 }
 
 const PLAN_NAMES: Record<string, string> = { free: 'Free', go: 'Go', plus: 'Plus', pro: 'Pro', team: 'Team', business: 'Business', enterprise: 'Enterprise', edu: 'Edu' };

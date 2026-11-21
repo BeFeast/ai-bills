@@ -69,7 +69,7 @@ export const quotaObservations = pgTable('quota_observations', {
   id: uuid('id').primaryKey().defaultRandom(),
   tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
   snapshotId: uuid('snapshot_id').references(() => snapshots.id, { onDelete: 'set null' }),
-  provider: text('provider', { enum: ['claude', 'codex'] }).notNull(),
+  provider: text('provider', { enum: ['claude', 'codex', 'antigravity', 'meta', 'xai'] }).notNull(),
   accountKey: text('account_key').notNull(),
   observedAt: timestamp('observed_at', { withTimezone: true }).notNull(),
   ok: boolean('ok').notNull(),

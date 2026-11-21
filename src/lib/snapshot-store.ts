@@ -6,7 +6,7 @@ import { withTenant, type Db } from './db';
 export const SNAPSHOT_RETENTION = 48;
 
 export type QuotaObservationRow = {
-  provider: 'claude' | 'codex'; accountKey: string; observedAt: Date; ok: boolean; status: number | null;
+  provider: 'claude' | 'codex' | 'antigravity' | 'meta' | 'xai'; accountKey: string; observedAt: Date; ok: boolean; status: number | null;
   source: 'direct' | 'proxy_headers' | 'retained'; error: string | null; direct: unknown; windows: unknown;
 };
 
@@ -23,7 +23,7 @@ const parseTime = (value: unknown): Date | null => { const time = typeof value =
 export function quotaObservationsFrom(snapshot: unknown): QuotaObservationRow[] {
   if (!snapshot || typeof snapshot !== 'object') return [];
   const rows: QuotaObservationRow[] = [];
-  for (const provider of ['claude', 'codex'] as const) {
+  for (const provider of ['claude', 'codex', 'antigravity', 'meta', 'xai'] as const) {
     const bucket = (snapshot as Record<string, unknown>)[`${provider}_usage`];
     if (!bucket || typeof bucket !== 'object') continue;
     const entries = Object.entries(bucket as Record<string, Entry>).filter(([, entry]) => entry && typeof entry === 'object');

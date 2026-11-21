@@ -1,7 +1,7 @@
 import { readWidgetPreferences } from './widget-preferences';
 import { loadConfig } from './config';
 import { accountWindows, LOW_REMAINING_PERCENT, type HeroWindow } from './limits-hero';
-import { claudeWindows, type ClaudeUsagePayload, type QuotaTone } from './usage';
+import { antigravityGroupKey, antigravityWindows, claudeWindows, cursorOnDemandSummary, xaiOnDemandSummary, type AntigravityUsagePayload, type ClaudeUsagePayload, type CursorUsagePayload, type MetaUsagePayload, type QuotaTone, type XaiUsagePayload } from './usage';
 import { groups, type OverviewUsageGroup } from './overview';
 import { readSnapshot, type Scope } from './storage';
 import { isPendingObservation, type ProviderUsage } from './usage';
@@ -39,6 +39,10 @@ export type WidgetAccount = {
    * parentheses keep the clients' own "0% left" reading as the window's figure, not the credits'.
    */
   creditDrain: CreditDrain | null;
+  /** Healthy non-percentage status when the provider exposes subscription health without percentages (e.g. Meta Muse `Active`). */
+  statusLabel?: string;
+  /** Compact provider-specific secondary lines (e.g. Antigravity Claude/GPT & Argon sublines, Cursor on-demand spend/cap). */
+  sublines?: string[];
 };
 /**
  * One account's share of a model-scoped allowance. `remainingPercent` is null when the account reports no such
@@ -133,23 +137,114 @@ function widgetModels(results: ProviderUsage[], accounts: WidgetAccount[]): Widg
   });
 }
 
+function formatResetCountdown(resetsAt: string | null | undefined, now: number): string {
+  if (!resetsAt) return '';
+  const ms = Date.parse(resetsAt);
+  if (!Number.isFinite(ms)) return '';
+  const diff = ms - now;
+  if (diff <= 0) return 'reset due';
+  const minutes = Math.floor(diff / 60_000);
+  const hours = Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
+  if (days > 0) return `resets in ${days}d ${hours % 24}h`;
+  if (hours > 0) return `resets in ${hours}h ${minutes % 60}m`;
+  return `resets in ${Math.max(1, minutes)}m`;
+}
+
+function antigravitySublines(data: AntigravityUsagePayload | undefined, now: number): string[] {
+  if (!data) return [];
+  const rawGroups = Array.isArray(data.groups) ? data.groups : [];
+  const allWindows = antigravityWindows(data);
+  const lines: string[] = [];
+
+  const formatGroupLine = (groupKey: 'claude_gpt' | 'argon', title: string) => {
+    const group = rawGroups.find(item => item && antigravityGroupKey(item) === groupKey);
+    const groupWindows = allWindows.filter(item => item.groupKey === groupKey);
+    if (!group && !groupWindows.length) return;
+    const cooldownUntil = group?.cooldown_until ?? groupWindows.find(w => w.cooldownUntil)?.cooldownUntil ?? null;
+    if (cooldownUntil) {
+      const reset = formatResetCountdown(cooldownUntil, now);
+      lines.push(`${title} cooldown${reset ? ` · ${reset}` : ''}`);
+      return;
+    }
+    const numeric = groupWindows.filter(w => w.remainingPercent !== null);
+    if (numeric.length) {
+      const tightest = numeric.reduce((best, item) => (item.remainingPercent! < best.remainingPercent! ? item : best));
+      const exhausted = numeric.some(w => w.exhausted);
+      const reset = (exhausted || (tightest.remainingPercent ?? 100) < LOW_REMAINING_PERCENT)
+        ? formatResetCountdown(tightest.resetsAt, now)
+        : '';
+      if (numeric.length > 1) {
+        const parts = numeric.map(w => `${w.window} ${Math.round(w.remainingPercent!)}%`);
+        lines.push(`${title} ${parts.join(' · ')}${reset ? ` (${reset})` : ''}`);
+      } else {
+        lines.push(`${title} ${Math.round(tightest.remainingPercent!)}% left${reset ? ` · ${reset}` : ''}`);
+      }
+      return;
+    }
+    lines.push(`${title} ok`);
+  };
+
+  formatGroupLine('claude_gpt', 'Claude/GPT');
+  formatGroupLine('argon', 'Argon');
+  return lines;
+}
+
+function accountSublines(result: ProviderUsage, evidence: UsageEvidence, now: number): string[] {
+  if (evidence.state !== 'fresh' && !evidence.lastKnown) return [];
+  if (result.account.provider === 'antigravity') return antigravitySublines(result.data as AntigravityUsagePayload | undefined, now);
+  if (result.account.provider === 'cursor') {
+    const summary = cursorOnDemandSummary(result.data as CursorUsagePayload | undefined);
+    return summary ? [summary] : [];
+  }
+  if (result.account.provider === 'xai') {
+    const summary = xaiOnDemandSummary(result.data as XaiUsagePayload | undefined);
+    return summary ? [summary] : [];
+  }
+  return [];
+}
+
+function accountStatusLabel(result: ProviderUsage, evidence: UsageEvidence, windows: WidgetWindow[]): string | undefined {
+  if (result.account.provider !== 'meta' || (evidence.state !== 'fresh' && !evidence.lastKnown) || windows.length > 0) return undefined;
+  const data = result.data as MetaUsagePayload | undefined;
+  if (data?.is_subs_active === true) return 'Active';
+  if (data?.is_subs_active === false) return 'Inactive';
+  return undefined;
+}
+
 function widgetAccount(result: ProviderUsage, now: number): WidgetAccount {
   const base = { key: result.account.key, provider: result.account.provider, label: result.account.label, email: result.account.email, plan: reportedPlan(result) };
   if (isPendingObservation(result)) return { ...base, state: 'pending', message: 'Waiting for the first quota observation', observedAt: null, limiting: null, headline: null, windows: [], creditDrain: null };
   const evidence = usageEvidence(result, now);
-  const { windows: heroWindows, limiting: heroLimiting } = accountWindows(result);
+  const { windows: heroWindows, limiting: heroLimiting } = accountWindows(result, now);
   const scoped = scopedModels(result);
+  const antigravitySecondary = result.account.provider === 'antigravity'
+    ? new Set(antigravityWindows(result.data as AntigravityUsagePayload | undefined).filter(item => item.groupKey !== 'gemini').map(item => item.label))
+    : new Set<string>();
   const drain = result.creditDrain ?? creditDrain(result, []);
   // The spent window carries the note (the limiting one when the provider reports the limit without a 100 % window).
   const spent = drain ? heroWindows.filter(window => window.remainingPercent === 0) : [];
   const marked = new Set(spent.length ? spent : drain && heroLimiting ? [heroLimiting] : []);
-  const windows = heroWindows.map(window => ({ ...window, scoped: scoped.has(window.label), ...(marked.has(window) ? { label: `${window.label} (${PAYING_FROM_CREDITS})` } : {}) }));
+  const windows = heroWindows.map(window => ({ ...window, scoped: scoped.has(window.label) || antigravitySecondary.has(window.label), ...(marked.has(window) ? { label: `${window.label} (${PAYING_FROM_CREDITS})` } : {}) }));
   const general = windows.filter(window => !window.scoped).sort(byRemaining);
   const model = windows.filter(window => window.scoped).sort(byRemaining);
   // The hero's limiting entry by position: the copies above keep heroWindows' order, and labels are not unique by contract.
   const limitingIndex = heroLimiting ? heroWindows.indexOf(heroLimiting) : -1;
   const limiting = limitingIndex >= 0 ? windows[limitingIndex] : null;
-  return { ...base, state: evidence.state, message: evidence.state === 'fresh' ? null : evidence.message, observedAt: result.fetchedAt || null, limiting, headline: general[0] ?? model[0] ?? null, windows: [...general, ...model], creditDrain: drain };
+  const sublines = accountSublines(result, evidence, now);
+  const statusLabel = accountStatusLabel(result, evidence, windows);
+  return {
+    ...base,
+    state: evidence.state,
+    message: evidence.state === 'fresh' ? null : evidence.message,
+    observedAt: result.fetchedAt || null,
+    limiting,
+    headline: general[0] ?? model[0] ?? null,
+    windows: [...general, ...model],
+    creditDrain: drain,
+    ...(statusLabel ? { statusLabel } : {}),
+    ...(sublines.length ? { sublines } : {}),
+  };
 }
 
 export function buildWidgetPayload({ usage, snapshot, now, timezone, staleAfterSeconds = WIDGET_STALE_AFTER_SECONDS }: {

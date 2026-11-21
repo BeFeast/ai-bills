@@ -1,4 +1,4 @@
-import { codexPrimaryWindow, cursorUsagePercent, kimiCodingUsage, type ClaudeUsagePayload, type CodexUsagePayload, type CursorUsagePayload, type KimiUsagePayload, type ProviderUsage } from './usage';
+import { antigravityWindows, codexPrimaryWindow, cursorUsagePercent, kimiCodingUsage, xaiWeeklyPercent, type AntigravityUsagePayload, type ClaudeUsagePayload, type CodexUsagePayload, type CursorUsagePayload, type KimiUsagePayload, type MetaUsagePayload, type ProviderUsage, type XaiUsagePayload } from './usage';
 
 /** `lastKnown`: a stale observation that is still recent enough to show its numbers, labelled with their age. */
 export type UsageEvidence = { state: 'fresh' | 'stale' | 'error' | 'unknown'; message: string; lastKnown?: true };
@@ -32,5 +32,18 @@ export function usageEvidence(result: ProviderUsage, now: number, maxAgeSeconds 
   if (result.account.provider === 'codex' && !codexPrimaryWindow(result.data as CodexUsagePayload)) return { state: 'unknown', message: 'Codex returned no primary quota window. Availability is unknown.' };
   if (result.account.provider === 'kimi' && kimiCodingUsage(result.data as KimiUsagePayload)?.detail.remaining == null) return { state: 'unknown', message: 'Kimi did not report remaining coding quota. Availability is unknown.' };
   if (result.account.provider === 'cursor' && cursorUsagePercent(result.data as CursorUsagePayload) === null) return { state: 'unknown', message: 'Cursor did not report current usage. Availability is unknown.' };
+  if (result.account.provider === 'antigravity') {
+    const data = result.data as AntigravityUsagePayload;
+    if (!antigravityWindows(data).length && !(data.groups?.length)) return { state: 'unknown', message: 'Antigravity returned no quota groups. Availability is unknown.' };
+  }
+  if (result.account.provider === 'meta') {
+    const data = result.data as MetaUsagePayload;
+    if (data.is_subs_active == null && !data.subs_tier_name && !data.subs_usage && !(data.cooldowns?.length)) {
+      return { state: 'unknown', message: 'Meta Muse returned no subscription or quota state. Availability is unknown.' };
+    }
+  }
+  if (result.account.provider === 'xai' && xaiWeeklyPercent(result.data as XaiUsagePayload) === null) {
+    return { state: 'unknown', message: 'xAI did not report weekly credit usage. Availability is unknown.' };
+  }
   return { state: 'fresh', message: 'Recent provider observation' };
 }

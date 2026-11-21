@@ -11,7 +11,7 @@ import {
   validateCdpEndpoint,
   waitForCdpStartup,
 } from './cdp-startup';
-import { parseCursorUsagePayload, parseKimiPlan, parseKimiUsagePayload, type ClaudeUsagePayload, type CodexUsagePayload, type CursorUsagePayload, type KimiUsagePayload, type ProviderConfig, type ProviderUsage, type ProxyAuthEvidence, usageUrl } from './usage';
+import { parseCursorUsagePayload, parseKimiPlan, parseKimiUsagePayload, type AntigravityUsagePayload, type ClaudeUsagePayload, type CodexUsagePayload, type CursorUsagePayload, type KimiUsagePayload, type MetaUsagePayload, type ProviderConfig, type ProviderUsage, type ProxyAuthEvidence, type XaiUsagePayload, usageUrl } from './usage';
 import { checkDue, compareReadings, proxyClaudeReading, recordCheck, webClaudeReading } from './quota-consistency';
 import { CLAUDE_LAST_KNOWN_MS, FRESH_MS } from './usage-evidence';
 import { quotaEntry } from './snapshot-keys';
@@ -96,6 +96,9 @@ export async function fetchUsageThroughCdp(account: ProviderConfig, options: Cdp
       return await fetchCodexStatus(account, fetchedAt, sourceUrl);
     }
     if (account.provider === 'claude') return await fetchClaude(account, options);
+    if (account.provider === 'antigravity') return fetchAntigravityFromSnapshot(account, options.snapshot, options.accounts);
+    if (account.provider === 'meta') return fetchMetaFromSnapshot(account, options.snapshot, options.accounts);
+    if (account.provider === 'xai') return fetchXaiFromSnapshot(account, options.snapshot, options.accounts);
     lease = await acquireBrowserLease(account.cdp_profile_id, 'quota');
     held = hold(account.key);
     const session = await getSession(account, options.signal);
@@ -839,4 +842,53 @@ export function fetchCodexFromSnapshot(account: ProviderConfig, provided?: unkno
     return { account, ok: entry.ok === true && !!entry.data, ...snapshotObservationFields(entry), data: entry.ok ? entry.data : undefined,
       error: entry.ok && entry.data ? undefined : entry.error || 'Proxy quota collector failed', fetchedAt: entry.fetched_at || '', sourceUrl };
   } catch { return account.quota_snapshot_key ? missing() : null; }
+}
+
+function fetchProviderFromSnapshot<T extends AntigravityUsagePayload | MetaUsagePayload | XaiUsagePayload>(
+  account: ProviderConfig,
+  bucket: 'antigravity_usage' | 'meta_usage' | 'xai_usage',
+  sourceUrl: string,
+  provided?: unknown,
+  siblings: readonly ProviderConfig[] = [],
+): ProviderUsage {
+  const fetchedAt = '';
+  try {
+    const snapshot = snapshotBody(provided) as Record<string, Record<string, SnapshotQuotaEntry<T>> | undefined>;
+    const { entry } = quotaEntry(snapshot[bucket], account, siblings);
+    if (!entry) return { account, ok: false, error: `no ${bucket} entry in snapshot`, fetchedAt, sourceUrl };
+    if (!entry.ok || !entry.data) {
+      return {
+        account,
+        ok: false,
+        status: typeof entry.status === 'number' ? entry.status : undefined,
+        error: entry.error ?? 'collector fetch failed',
+        fetchedAt: entry.fetched_at ?? fetchedAt,
+        sourceUrl,
+        ...snapshotProxyAuth(entry),
+      };
+    }
+    return {
+      account,
+      ok: true,
+      ...snapshotObservationFields(entry),
+      data: entry.data,
+      fetchedAt: entry.fetched_at ?? fetchedAt,
+      sourceUrl,
+      ...snapshotProxyAuth(entry),
+    };
+  } catch (error) {
+    return { account, ok: false, error: error instanceof Error ? error.message : String(error), fetchedAt, sourceUrl };
+  }
+}
+
+export function fetchAntigravityFromSnapshot(account: ProviderConfig, provided?: unknown, siblings: readonly ProviderConfig[] = []): ProviderUsage {
+  return fetchProviderFromSnapshot<AntigravityUsagePayload>(account, 'antigravity_usage', 'proxy-collector:antigravity-quota', provided, siblings);
+}
+
+export function fetchMetaFromSnapshot(account: ProviderConfig, provided?: unknown, siblings: readonly ProviderConfig[] = []): ProviderUsage {
+  return fetchProviderFromSnapshot<MetaUsagePayload>(account, 'meta_usage', 'proxy-collector:meta-quota', provided, siblings);
+}
+
+export function fetchXaiFromSnapshot(account: ProviderConfig, provided?: unknown, siblings: readonly ProviderConfig[] = []): ProviderUsage {
+  return fetchProviderFromSnapshot<XaiUsagePayload>(account, 'xai_usage', 'proxy-collector:xai-quota', provided, siblings);
 }

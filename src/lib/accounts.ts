@@ -7,7 +7,7 @@ import { freshness, opaqueId, type Freshness, type AccountBinding } from './acco
 import { openRouterFunds, type OpenRouterFunds } from './openrouter';
 import { peekUsageObservations } from './usage-observations';
 import { credentialId, quotaEntry } from './snapshot-keys';
-import { claudeLimitingWindow, codexPrimaryWindow, codexWindowResetIso, cursorCycleEnd, cursorUsagePercent, kimiCodingUsage, type ProviderUsage, type ClaudeUsagePayload, type CodexUsagePayload, type CursorUsagePayload, type KimiUsagePayload } from './usage';
+import { antigravityWindows, claudeLimitingWindow, codexPrimaryWindow, codexWindowResetIso, cursorCycleEnd, cursorUsagePercent, kimiCodingUsage, metaWindows, xaiResetAt, xaiWeeklyPercent, type AntigravityUsagePayload, type ProviderUsage, type ClaudeUsagePayload, type CodexUsagePayload, type CursorUsagePayload, type KimiUsagePayload, type MetaUsagePayload, type XaiUsagePayload } from './usage';
 
 /** The proxy's own view of a credential it holds: state and today's request counters, never tokens. */
 export type ProxyCredential = { kind: 'oauth' | 'upstream-key'; status: string; successToday: number; failedToday: number; email?: string; observedAt: string | null };
@@ -223,6 +223,17 @@ export function applyQuotaObservations(accounts: RegistryAccount[], observations
     } else if (observation.account.provider === 'cursor') {
       const data = observation.data as CursorUsagePayload; const used = cursorUsagePercent(data);
       if (used !== null) { remaining = Math.max(0, 100 - used); resetAt = cursorCycleEnd(data); }
+    } else if (observation.account.provider === 'antigravity') {
+      const windows = antigravityWindows(observation.data as AntigravityUsagePayload | undefined).filter((w) => w.remainingPercent !== null);
+      windows.sort((a, b) => (a.remainingPercent ?? 101) - (b.remainingPercent ?? 101));
+      if (windows[0]) { remaining = windows[0].remainingPercent; resetAt = windows[0].resetsAt; }
+    } else if (observation.account.provider === 'meta') {
+      const windows = metaWindows(observation.data as MetaUsagePayload | undefined, now);
+      windows.sort((a, b) => a.remainingPercent - b.remainingPercent);
+      if (windows[0]) { remaining = windows[0].remainingPercent; resetAt = windows[0].resetsAt; }
+    } else if (observation.account.provider === 'xai') {
+      const data = observation.data as XaiUsagePayload | undefined; const used = xaiWeeklyPercent(data);
+      if (used !== null) { remaining = Math.max(0, 100 - used); resetAt = xaiResetAt(data); }
     }
     if (remaining !== null && Number.isFinite(remaining)) row.quota = { status: 'fresh', remaining, resetAt, unit, observedAt: observation.fetchedAt };
   }

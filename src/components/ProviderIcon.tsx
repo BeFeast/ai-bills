@@ -1,9 +1,10 @@
 const icons: Record<string, string> = {
   anthropic: 'claude', claude: 'claude',
   openai: 'openai', chatgpt: 'openai', codex: 'codex',
-  google: 'google', gemini: 'gemini',
+  google: 'google', gemini: 'gemini', antigravity: 'antigravity',
+  meta: 'meta', metamuse: 'meta', muse: 'meta',
   kimi: 'kimi', moonshot: 'kimi', moonshotai: 'kimi',
-  cursor: 'cursor', grok: 'grok', xai: 'grok',
+  cursor: 'cursor', grok: 'grok', grokbuild: 'grok', xai: 'grok',
   opencode: 'opencode', opencodesst: 'opencode',
   ollama: 'ollama', ollamacloud: 'ollama', suno: 'suno',
 };

@@ -97,9 +97,27 @@ fi
 unset PROBE_KEY
 printf '%s' "$MODEL_PROBE" | jq -e 'type == "object"' >/dev/null 2>&1 || MODEL_PROBE='{}'
 
-# Read-only Codex quota collection; the proxy remains the OAuth refresh owner.
+# Read-only Codex, Antigravity, Meta Muse and xAI quota collection; the proxy remains the OAuth refresh owner.
 CODEX_USAGE=$(AI_BILLS_CLIPROXY_AUTH_DIR="$CLIPROXY_AUTH_DIR" uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-codex-quotas") || CODEX_USAGE='{}'
-ACCOUNT_QUOTAS=$(jq -n --argjson claude "$CLAUDE_USAGE" --argjson codex "$CODEX_USAGE" '{claude_usage:$claude,codex_usage:$codex}' | uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-quota-projection") || ACCOUNT_QUOTAS='{}'
+[ -n "$CODEX_USAGE" ] || CODEX_USAGE='{}'
+CLIENT_KEY=$(sed -n '/^APIKEY=/{s/^APIKEY=//p;q;}' "$CLIPROXY_KEYS_FILE") || CLIENT_KEY=''
+ANTIGRAVITY_USAGE=$(AI_BILLS_CLIPROXY_AUTH_DIR="$CLIPROXY_AUTH_DIR" AI_BILLS_CLIPROXY_MGMT_URL="$CLIPROXY_MGMT_URL" \
+  AI_BILLS_CLIPROXY_MGMT_KEY="$MGMT" AI_BILLS_CLIPROXY_CLIENT_KEY="$CLIENT_KEY" AI_BILLS_AUTH_FILES_FILE="$AUTH_FILES" \
+  uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-antigravity-quotas") || ANTIGRAVITY_USAGE='{}'
+[ -n "$ANTIGRAVITY_USAGE" ] || ANTIGRAVITY_USAGE='{}'
+META_USAGE=$(AI_BILLS_CLIPROXY_AUTH_DIR="$CLIPROXY_AUTH_DIR" AI_BILLS_CLIPROXY_MGMT_URL="$CLIPROXY_MGMT_URL" \
+  AI_BILLS_CLIPROXY_MGMT_KEY="$MGMT" AI_BILLS_CLIPROXY_CLIENT_KEY="$CLIENT_KEY" AI_BILLS_AUTH_FILES_FILE="$AUTH_FILES" \
+  uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-meta-quotas") || META_USAGE='{}'
+[ -n "$META_USAGE" ] || META_USAGE='{}'
+XAI_USAGE=$(AI_BILLS_CLIPROXY_AUTH_DIR="$CLIPROXY_AUTH_DIR" AI_BILLS_CLIPROXY_MGMT_URL="$CLIPROXY_MGMT_URL" \
+  AI_BILLS_CLIPROXY_MGMT_KEY="$MGMT" AI_BILLS_CLIPROXY_CLIENT_KEY="$CLIENT_KEY" AI_BILLS_AUTH_FILES_FILE="$AUTH_FILES" \
+  uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-xai-quotas") || XAI_USAGE='{}'
+[ -n "$XAI_USAGE" ] || XAI_USAGE='{}'
+unset CLIENT_KEY
+ACCOUNT_QUOTAS=$(jq -n --argjson claude "$CLAUDE_USAGE" --argjson codex "$CODEX_USAGE" \
+  --argjson antigravity "$ANTIGRAVITY_USAGE" --argjson meta "$META_USAGE" --argjson xai "$XAI_USAGE" \
+  '{claude_usage:$claude,codex_usage:$codex,antigravity_usage:$antigravity,meta_usage:$meta,xai_usage:$xai}' \
+  | uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-quota-projection") || ACCOUNT_QUOTAS='{}'
 
 # --- maestro cost-obs: today tokens × per-backend pricing ---
 COST=$(uv run --project "$COLLECTOR_DIR" --frozen python - <<'PYEOF'
@@ -182,13 +200,18 @@ jq -n \
   --argjson registry "$REGISTRY" \
   --argjson claude_usage "$CLAUDE_USAGE" \
   --argjson codex_usage "$CODEX_USAGE" \
+  --argjson antigravity_usage "$ANTIGRAVITY_USAGE" \
+  --argjson meta_usage "$META_USAGE" \
+  --argjson xai_usage "$XAI_USAGE" \
   --argjson account_quotas "$ACCOUNT_QUOTAS" \
   --argjson alerts "$ALERTS" \
   --argjson model_probe "$MODEL_PROBE" \
   '{generated: (now | todate), source_receipts: [{id: "provider-subscriptions", status: $providers_status, observedAt: (now|todate)}, {id: "payments", status: $payments_status, observedAt: (now|todate)}, {id: "token-ledger", status: $ledger_status, observedAt: (now|todate)}], runpod: $runpod, vast: $vast, openrouter: $openrouter,
     proxy_auths: $auths, proxy_usage: $usage,
     maestro_cost_today: $cost, providers: $providers, subscriptions: $subscriptions, payments: $payments,
-    usage_ledger: $ledger, claude_usage: $claude_usage, codex_usage: $codex_usage, account_quotas:$account_quotas, account_registry: $registry, alerts: $alerts,
+    usage_ledger: $ledger, claude_usage: $claude_usage, codex_usage: $codex_usage,
+    antigravity_usage: $antigravity_usage, meta_usage: $meta_usage, xai_usage: $xai_usage,
+    account_quotas:$account_quotas, account_registry: $registry, alerts: $alerts,
     model_probe: $model_probe}' > "$OUT"
 
 # Hosted instance: PUT the snapshot over HTTPS with a bearer token read from the secret
