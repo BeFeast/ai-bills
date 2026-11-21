@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Read xAI / GrokBuild subscription quotas through CLIProxyAPI management api-call.
+
+Targets only the grok.com subscription endpoints:
+  - GET https://cli-chat-proxy.grok.com/v1/billing?format=credits
+  - GET https://cli-chat-proxy.grok.com/v1/user?include=subscription (best-effort plan metadata)
+
+Separate developer API teams (console.x.ai) are deliberately out of scope.
+Tokens and personal profile fields (avatar, name, internal user IDs) are never published."""
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+XAI_BILLING_URL = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits'
+XAI_USER_URL = 'https://cli-chat-proxy.grok.com/v1/user?include=subscription'
+RETRY_DELAYS = ((2, 4),)
+TRANSIENT = {429, 500, 502, 503, 504}
+RETAIN_SECONDS = 6 * 3600
+EXPIRED_AUTH = re.compile(r'invalid[ _-]?grant|authentication[ _-]?error|re-?authenticat', re.IGNORECASE)
+EXPIRED_ERROR = 'Proxy OAuth expired — re-login proxy'
+
+
+def credential_id(provider, email):
+    return hashlib.sha256(('oauth-account:%s:%s' % (provider, email.strip().lower())).encode()).hexdigest()[:24]
+
+
+def parse_time(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        try:
+            ts = value / 1000.0 if value > 1e12 else float(value)
+            return datetime.fromtimestamp(ts, timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
+    except ValueError:
+        return None
+
+
+def finite_float(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+        return num if math.isfinite(num) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_money_val(value):
+    """Parse xAI billing money fields that may arrive as `{"val": 0}` or a raw number."""
+    if isinstance(value, dict):
+        return finite_float(value.get('val'))
+    return finite_float(value)
+
+
+def load_previous(path, bucket='xai_usage'):
+    if not path:
+        return {}
+    try:
+        rows = json.loads(Path(path).read_text()).get(bucket)
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return rows if isinstance(rows, dict) else {}
+
+
+def load_auth_files(path, provider='xai'):
+    if not path:
+        return {}, {}
+    try:
+        raw = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}, {}
+    rows = raw.get('files') if isinstance(raw, dict) else raw
+    if not isinstance(rows, list):
+        return {}, {}
+    by_name = {}
+    by_email_lists = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        kind = str(row.get('type') or row.get('provider') or '').strip().lower()
+        if kind != provider:
+            continue
+        name = row.get('name')
+        if isinstance(name, str) and name.strip():
+            by_name[name.strip()] = row
+        email = row.get('email')
+        if isinstance(email, str) and email.strip():
+            by_email_lists.setdefault(email.strip().lower(), []).append(row)
+    by_email = {email: items[0] for email, items in by_email_lists.items() if len(items) == 1}
+    return by_name, by_email
+
+
+def active_cooldowns(auth_row, now):
+    if not isinstance(auth_row, dict):
+        return []
+    out = []
+    for item in auth_row.get('cooldowns') or []:
+        if not isinstance(item, dict):
+            continue
+        retry = parse_time(item.get('retry_at'))
+        if not retry or retry <= now:
+            continue
+        entry = {
+            'scope': str(item.get('scope') or 'credential'),
+            'retry_at': retry.isoformat(),
+        }
+        model_key = item.get('model_key')
+        if isinstance(model_key, str) and model_key.strip():
+            entry['model_key'] = model_key.strip()
+        reason = item.get('reason')
+        if isinstance(reason, str) and reason.strip():
+            entry['reason'] = reason.strip()
+        out.append(entry)
+    return out
+
+
+def extract_subscription_tier(user_raw):
+    if not isinstance(user_raw, dict):
+        return None
+    for candidate in (
+        user_raw.get('subscriptionTier'),
+        (user_raw.get('subscription') or {}).get('tier') if isinstance(user_raw.get('subscription'), dict) else None,
+        (user_raw.get('subscription') or {}).get('subscriptionTier') if isinstance(user_raw.get('subscription'), dict) else None,
+        (user_raw.get('subscription') or {}).get('plan') if isinstance(user_raw.get('subscription'), dict) else None,
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def sanitize_xai_payload(billing_raw, user_raw, cooldowns, fallback_email=None):
+    if not isinstance(billing_raw, dict):
+        raise ValueError('xAI billing response is not a JSON object')
+    cfg = billing_raw.get('config')
+    if not isinstance(cfg, dict):
+        raise ValueError('xAI billing response missing config object')
+    credit_used = finite_float(cfg.get('creditUsagePercent'))
+    if credit_used is None:
+        raise ValueError('xAI billing response missing creditUsagePercent')
+    credit_used = round(max(0.0, min(100.0, credit_used)), 2)
+
+    raw_period = cfg.get('currentPeriod') if isinstance(cfg.get('currentPeriod'), dict) else {}
+    start_dt = parse_time(raw_period.get('start') or cfg.get('billingPeriodStart'))
+    end_dt = parse_time(raw_period.get('end') or cfg.get('billingPeriodEnd'))
+    period_type = str(raw_period.get('type') or '').strip() or None
+    current_period = {
+        'type': period_type,
+        'start': start_dt.isoformat() if start_dt else None,
+        'end': end_dt.isoformat() if end_dt else None,
+    }
+
+    products = []
+    for item in cfg.get('productUsage') or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get('product') or '').strip()
+        pct = finite_float(item.get('usagePercent'))
+        if name and pct is not None:
+            products.append({'product': name, 'usage_percent': round(max(0.0, min(100.0, pct)), 2)})
+
+    email = None
+    has_grok_code_access = None
+    subscription_tier = None
+    if isinstance(user_raw, dict):
+        raw_email = user_raw.get('email')
+        if isinstance(raw_email, str) and raw_email.strip():
+            email = raw_email.strip()
+        if isinstance(user_raw.get('hasGrokCodeAccess'), bool):
+            has_grok_code_access = user_raw.get('hasGrokCodeAccess')
+        subscription_tier = extract_subscription_tier(user_raw)
+    if email is None and isinstance(fallback_email, str) and fallback_email.strip():
+        email = fallback_email.strip()
+
+    return {
+        'email': email,
+        'subscription_tier': subscription_tier,
+        'has_grok_code_access': has_grok_code_access,
+        'credit_usage_percent': credit_used,
+        'current_period': current_period,
+        'product_usage': products,
+        'on_demand_cap': parse_money_val(cfg.get('onDemandCap')),
+        'on_demand_used': parse_money_val(cfg.get('onDemandUsed')),
+        'prepaid_balance': parse_money_val(cfg.get('prepaidBalance')),
+        'is_unified_billing_user': cfg.get('isUnifiedBillingUser') if isinstance(cfg.get('isUnifiedBillingUser'), bool) else None,
+        'cooldowns': cooldowns,
+    }
+
+
+def api_call_headers(mgmt_key, client_key=None):
+    headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
+    if client_key:
+        headers['X-Api-Key'] = client_key
+        headers['X-Management-Key'] = mgmt_key
+    else:
+        headers['Authorization'] = 'Bearer ' + mgmt_key
+    return headers
+
+
+def call_management_get(mgmt_url, mgmt_key, client_key, auth_index, url, open_url, sleep):
+    endpoint = mgmt_url.rstrip('/') + '/api-call'
+    payload = {
+        'authIndex': auth_index,
+        'method': 'GET',
+        'url': url,
+        'header': {
+            'Authorization': 'Bearer $TOKEN$',
+            'Accept': 'application/json',
+        },
+    }
+    encoded = json.dumps(payload).encode('utf-8')
+    headers = api_call_headers(mgmt_key, client_key)
+
+    for delay in RETRY_DELAYS + (None,):
+        req = Request(endpoint, data=encoded, headers=headers, method='POST')
+        try:
+            with open_url(req, timeout=15) as response:
+                outer = json.load(response)
+        except HTTPError as error:
+            code = error.code
+            error.close()
+            if code not in TRANSIENT or delay is None:
+                return False, code, 'CLIProxy management api-call rejected (HTTP %s)' % code
+            sleep(random.uniform(*delay))
+            continue
+        except Exception:
+            if delay is None:
+                return False, None, 'CLIProxy management api-call failed'
+            sleep(random.uniform(*delay))
+            continue
+
+        if not isinstance(outer, dict):
+            return False, None, 'CLIProxy management api-call returned non-object'
+        status_code = outer.get('status_code')
+        if not isinstance(status_code, int):
+            status_code = outer.get('statusCode') if isinstance(outer.get('statusCode'), int) else None
+        if status_code is None:
+            return False, None, 'CLIProxy management api-call missing status_code'
+        if not (200 <= status_code < 300):
+            if status_code not in TRANSIENT or delay is None:
+                return False, status_code, 'xAI quota request rejected (HTTP %s)' % status_code
+            sleep(random.uniform(*delay))
+            continue
+        body = outer.get('body')
+        if isinstance(body, str):
+            try:
+                body = json.loads(body) if body.strip() else {}
+            except ValueError:
+                return False, status_code, 'xAI quota response was not valid JSON'
+        if not isinstance(body, dict):
+            return False, status_code, 'xAI quota response was not a JSON object'
+        return True, status_code, body
+
+
+def auth_expired(auth_row):
+    message = auth_row.get('status_message') if isinstance(auth_row, dict) else None
+    return bool(message) and bool(EXPIRED_AUTH.search(str(message)))
+
+
+def mark_proxy_auth(entry, auth_row, attempted):
+    if entry.get('ok') and entry.get('source') == 'direct':
+        return
+    held = isinstance(auth_row, dict) and (auth_row.get('status') == 'error' or auth_row.get('unavailable') is True) and auth_expired(auth_row)
+    rejected = not entry.get('ok') and entry.get('status') == 401
+    if not held and not rejected:
+        return
+    message = str(auth_row['status_message'])[:300] if held else 'Provider rejected the proxy credential (HTTP 401)'
+    entry['proxy_auth'] = {'state': 'expired', 'message': message, 'observed_at': attempted.isoformat()}
+    if not entry.get('ok'):
+        entry['error'] = EXPIRED_ERROR
+
+
+def retain_previous(entry, prior, now):
+    if entry.get('status') is not None and entry['status'] not in TRANSIENT:
+        return
+    if not isinstance(prior, dict) or not prior.get('ok') or not isinstance(prior.get('data'), dict):
+        return
+    observed = parse_time(prior.get('fetched_at'))
+    if not observed or not 0 <= (now - observed).total_seconds() <= RETAIN_SECONDS:
+        return
+    direct = {'status': entry.get('status'), 'error': entry.get('error'), 'attempted_at': entry['fetched_at']}
+    entry.pop('error', None)
+    entry.update(ok=True, status=None, fetched_at=observed.isoformat(), data=prior['data'], source='retained', direct=direct)
+
+
+def collect(auth_dir, mgmt_url=None, mgmt_key=None, client_key=None, auth_files_path=None,
+            open_url=urlopen, previous=None, sleep=time.sleep, now=None):
+    if not Path(auth_dir).is_dir():
+        raise FileNotFoundError('Proxy auth inventory is unavailable')
+    previous = previous or {}
+    by_name, by_email = load_auth_files(auth_files_path, provider='xai')
+    files = []
+    for path in sorted(Path(auth_dir).glob('*.json')):
+        try:
+            auth = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(auth, dict) and (auth.get('type') == 'xai' or auth.get('provider') == 'xai'):
+            files.append((path, auth))
+
+    holders = {}
+    for _, auth in files:
+        email = auth.get('email')
+        if isinstance(email, str) and email.strip():
+            key = email.strip().lower()
+            holders[key] = holders.get(key, 0) + 1
+
+    result = {}
+    for path, auth in files:
+        identity = hashlib.sha256(('oauth:' + path.name).encode()).hexdigest()[:24]
+        attempted = now or datetime.now(timezone.utc)
+        email = auth.get('email')
+        norm_email = email.strip().lower() if isinstance(email, str) and email.strip() else None
+        unique = bool(norm_email) and holders.get(norm_email) == 1
+        stable = credential_id('xai', email) if unique else None
+        auth_row = by_name.get(path.name) or (by_email.get(norm_email) if unique else None)
+        auth_index = (auth_row or {}).get('auth_index') or (auth_row or {}).get('authIndex') or auth.get('auth_index')
+        cooldowns = active_cooldowns(auth_row, attempted)
+        prior = previous.get(identity) if isinstance(previous.get(identity), dict) else None
+        if prior is None and unique:
+            prior = next((previous[k] for k in (stable, email) if isinstance(previous.get(k), dict)), None)
+
+        entry = {'ok': False, 'fetched_at': attempted.isoformat(), 'status': None}
+        if auth.get('disabled') or (isinstance(auth_row, dict) and auth_row.get('disabled')):
+            entry['error'] = 'Proxy account is disabled; quota was not queried'
+        elif not mgmt_url or not mgmt_key:
+            entry['error'] = 'CLIProxy management configuration is incomplete'
+            retain_previous(entry, prior, attempted)
+        elif not auth_index:
+            entry['error'] = 'Proxy auth_index is unavailable for xAI credential'
+            retain_previous(entry, prior, attempted)
+        else:
+            ok, status, billing = call_management_get(mgmt_url, mgmt_key, client_key, str(auth_index), XAI_BILLING_URL, open_url, sleep)
+            if ok:
+                user_ok, _, user_body = call_management_get(mgmt_url, mgmt_key, client_key, str(auth_index), XAI_USER_URL, open_url, sleep)
+                try:
+                    sanitized = sanitize_xai_payload(billing, user_body if user_ok else None, cooldowns, fallback_email=email)
+                    entry.update(ok=True, status=status, data=sanitized, source='direct')
+                except ValueError as err:
+                    entry.update(status=status, error=str(err))
+                    retain_previous(entry, prior, attempted)
+            else:
+                entry.update(status=status, error=billing)
+                retain_previous(entry, prior, attempted)
+
+        if not auth.get('disabled'):
+            mark_proxy_auth(entry, auth_row, attempted)
+        result[identity] = entry
+        resolved_email = email or (entry.get('data', {}).get('email') if entry.get('ok') else None)
+        if resolved_email and (unique or not email):
+            result[resolved_email] = entry
+            result[credential_id('xai', resolved_email)] = entry
+    return result
+
+
+if __name__ == '__main__':
+    print(json.dumps(collect(
+        os.environ['AI_BILLS_CLIPROXY_AUTH_DIR'],
+        mgmt_url=os.environ.get('AI_BILLS_CLIPROXY_MGMT_URL'),
+        mgmt_key=os.environ.get('AI_BILLS_CLIPROXY_MGMT_KEY'),
+        client_key=os.environ.get('AI_BILLS_CLIPROXY_CLIENT_KEY'),
+        auth_files_path=os.environ.get('AI_BILLS_AUTH_FILES_FILE'),
+        previous=load_previous(os.environ.get('AI_BILLS_PREVIOUS_SNAPSHOT'), 'xai_usage'),
+    )))

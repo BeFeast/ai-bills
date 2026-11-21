@@ -130,10 +130,13 @@ Panel {
 
   function providerName(provider) {
     switch (provider) {
+    case "antigravity": return "Antigravity"
     case "claude": return "Claude"
     case "codex": return "Codex"
     case "cursor": return "Cursor"
     case "kimi": return "Kimi"
+    case "meta": return "Meta Muse"
+    case "xai": return "xAI"
     case "": return "Other"
     default: return provider
     }
@@ -224,13 +227,16 @@ Panel {
   }
 
   // Everything but the headline, in the server's order: account-wide windows, then the model-scoped ones.
+  // When the server provides structured `sublines`, scoped windows are rendered as dedicated sublines instead.
   function otherWindowsText(account) {
     if (!account || !account.windows) return ""
+    var hasSublines = Array.isArray(account.sublines) && account.sublines.length > 0
     var parts = []
     for (var i = 0; i < account.windows.length; i++) {
       var w = account.windows[i]
       var head = headlineOf(account)
       if (!w || (head && w.label === head.label)) continue
+      if (hasSublines && w.scoped === true) continue
       // A low window says when it refills; a window carried from an earlier observation says when it was seen.
       var notes = []
       if (w.resetsAt && (w.tone === "bad" || w.tone === "warn")) notes.push(resetIn(w))
@@ -736,7 +742,7 @@ Panel {
       Text {
         id: accountValue
         textFormat: Text.PlainText
-        text: accountRow.limiting ? root.remainingText(accountRow.limiting) : (accountRow.account && accountRow.account.state === "pending" ? "…" : "—")
+        text: accountRow.limiting ? root.remainingText(accountRow.limiting) : (accountRow.account && accountRow.account.statusLabel ? String(accountRow.account.statusLabel) : (accountRow.account && accountRow.account.state === "pending" ? "…" : "—"))
         color: accountRow.alarming ? root.urgent : root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
@@ -758,7 +764,12 @@ Panel {
       visible: text !== ""
       width: parent.width
       text: {
-        if (!accountRow.limiting) return root.stateText(accountRow.account)
+        if (!accountRow.limiting) {
+          var st = root.stateText(accountRow.account)
+          if (st !== "") return st
+          if (accountRow.account && accountRow.account.plan) return String(accountRow.account.plan)
+          return ""
+        }
         var parts = [String(accountRow.limiting.label)]
         var reset = root.resetIn(accountRow.limiting)
         if (reset !== "") parts.push(reset)
@@ -783,6 +794,21 @@ Panel {
       font.pixelSize: Style.font.caption
       // Wraps rather than elides: the reset time and "as of" sit at the end of this line.
       wrapMode: Text.WordWrap
+    }
+
+    Repeater {
+      model: accountRow.account && Array.isArray(accountRow.account.sublines) ? accountRow.account.sublines : []
+      Text {
+        required property var modelData
+        textFormat: Text.PlainText
+        visible: text !== ""
+        width: accountRow.width
+        text: String(modelData)
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+      }
     }
   }
 

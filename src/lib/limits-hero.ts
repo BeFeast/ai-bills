@@ -1,7 +1,7 @@
 import type { RegistryAccount } from './accounts';
 import type { OverviewRecentUsage, OverviewUpstreamActivity } from './overview';
-import { claudeWindows, isPendingObservation, codexPrimaryWindow, codexWindowDurationLabel, codexWindowResetIso, cursorCycleEnd, cursorUsagePercent, kimiCodingUsage, kimiUsagePercent, quotaTone,
-  type ClaudeUsagePayload, type CodexRateWindow, type CodexUsagePayload, type CursorUsagePayload, type KimiQuotaDetail, type KimiUsagePayload, type ProviderUsage, type ProxyAuthEvidence, type QuotaTone, type UsageFallbackSource } from './usage';
+import { antigravityWindows, claudeWindows, isPendingObservation, codexPrimaryWindow, codexWindowDurationLabel, codexWindowResetIso, cursorCycleEnd, cursorUsagePercent, kimiCodingUsage, kimiUsagePercent, metaWindows, quotaTone, xaiResetAt, xaiWeeklyPercent,
+  type AntigravityUsagePayload, type ClaudeUsagePayload, type CodexRateWindow, type CodexUsagePayload, type CursorUsagePayload, type KimiQuotaDetail, type KimiUsagePayload, type MetaUsagePayload, type ProviderUsage, type ProxyAuthEvidence, type QuotaTone, type UsageFallbackSource, type XaiUsagePayload } from './usage';
 import { usageEvidence, type UsageEvidence } from './usage-evidence';
 import { creditDrain, type CreditDrain } from './codex-credits';
 
@@ -53,7 +53,7 @@ function codexLabel(rateWindow: CodexRateWindow | null, fallback: string) {
 }
 
 /** All windows of an account plus which one limits it: Claude's `is_active` flag, otherwise the least remaining. */
-export function accountWindows(result: ProviderUsage): { windows: HeroWindow[]; limiting: HeroWindow | null } {
+export function accountWindows(result: ProviderUsage, now = Date.now()): { windows: HeroWindow[]; limiting: HeroWindow | null } {
   const windows: HeroWindow[] = []; const active: HeroWindow[] = [];
   const provider = result.account.provider;
   if (provider === 'claude') {
@@ -83,6 +83,20 @@ export function accountWindows(result: ProviderUsage): { windows: HeroWindow[]; 
       const entry = requestWindow(`${limit.duration ?? '?'}-${kimiUnit[limit.timeUnit ?? ''] ?? 'unit'} window`, limit.detail);
       if (entry) windows.push(entry);
     }
+  } else if (provider === 'antigravity') {
+    for (const item of antigravityWindows(result.data as AntigravityUsagePayload | undefined)) {
+      const entry = window(item.label, item.usedPercent, item.resetsAt, item.exhausted);
+      if (entry) windows.push(entry);
+    }
+  } else if (provider === 'meta') {
+    for (const item of metaWindows(result.data as MetaUsagePayload | undefined, now)) {
+      const entry = window(item.label, item.usedPercent, item.resetsAt, item.exhausted);
+      if (entry) windows.push(entry);
+    }
+  } else if (provider === 'xai') {
+    const data = result.data as XaiUsagePayload | undefined;
+    const entry = window('Weekly', xaiWeeklyPercent(data), xaiResetAt(data));
+    if (entry) windows.push(entry);
   }
   const least = (list: HeroWindow[]) => list.reduce<HeroWindow | null>((best, item) => {
     if (item.remainingPercent === null) return best;
@@ -133,7 +147,7 @@ export function buildLimitsHero({ usage, registry, last24h, now }: { usage: Prov
         lastKnown: evidence.state === 'stale' ? accountWindows(result).limiting : null });
       continue;
     }
-    const { windows, limiting } = accountWindows(result);
+    const { windows, limiting } = accountWindows(result, now);
     if (!limiting) continue;
     const low = limiting.remainingPercent !== null && limiting.remainingPercent < LOW_REMAINING_PERCENT;
     if (!used && !low && !limiting.exhausted && !result.proxyAuth) continue;

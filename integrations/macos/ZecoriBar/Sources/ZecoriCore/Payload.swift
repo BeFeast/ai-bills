@@ -97,27 +97,33 @@ public struct Account: Decodable, Equatable, Identifiable {
     public var provider: String
     public var label: String
     public var email: String?
+    public var plan: String?
     public var state: String
     public var message: String?
     public var observedAt: String?
     public var limiting: LimitWindow?
     public var headline: LimitWindow?
     public var windows: [LimitWindow]
+    public var statusLabel: String?
+    public var sublines: [String]
     public var id: String { key }
 
-    enum CodingKeys: String, CodingKey { case key, provider, label, email, state, message, observedAt, limiting, headline, windows }
+    enum CodingKeys: String, CodingKey { case key, provider, label, email, plan, state, message, observedAt, limiting, headline, windows, statusLabel, sublines }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         key = try c.decode(String.self, forKey: .key)
         provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
         label = try c.decodeIfPresent(String.self, forKey: .label) ?? key
         email = try c.decodeIfPresent(String.self, forKey: .email)
+        plan = try c.decodeIfPresent(String.self, forKey: .plan)
         state = try c.decodeIfPresent(String.self, forKey: .state) ?? "unknown"
         message = try c.decodeIfPresent(String.self, forKey: .message)
         observedAt = try c.decodeIfPresent(String.self, forKey: .observedAt)
         limiting = try c.decodeIfPresent(LimitWindow.self, forKey: .limiting)
         headline = try c.decodeIfPresent(LimitWindow.self, forKey: .headline)
         windows = try c.decodeIfPresent([LimitWindow].self, forKey: .windows) ?? []
+        statusLabel = try c.decodeIfPresent(String.self, forKey: .statusLabel)
+        sublines = try c.decodeIfPresent([String].self, forKey: .sublines) ?? []
     }
 }
 

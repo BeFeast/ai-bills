@@ -97,6 +97,20 @@ defineProvider({
       trouble.push({ label: String(a.label).slice(0, 120), value: a.state === "pending" ? "waiting" : String(a.state),
         secondaryValue: a.message ? String(a.message).slice(0, 120) : null });
     }
+    const notes = [];
+    for (const a of data.accounts) {
+      if (a.statusLabel) {
+        notes.push({ label: String(a.label).slice(0, 120), value: String(a.statusLabel).slice(0, 120),
+          secondaryValue: a.plan ? String(a.plan).slice(0, 120) : null });
+      }
+      if (Array.isArray(a.sublines)) {
+        for (const line of a.sublines) {
+          notes.push({ label: String(a.label).slice(0, 120), value: String(line).slice(0, 120), secondaryValue: null });
+        }
+      }
+    }
+    if (notes.length) details.push({ title: "Status & notes", rows: notes.slice(0, 24) });
+
     if (trouble.length) details.push({ title: "Attention", rows: trouble.slice(0, 24) });
 
     const clients = data.today && Array.isArray(data.today.byClient) ? data.today.byClient : [];

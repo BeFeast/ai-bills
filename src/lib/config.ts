@@ -21,7 +21,7 @@ export type SecretRef = string | { env: string } | { infisical: string };
 
 export type AccountConfig = {
   key: string;
-  provider: 'claude' | 'codex' | 'kimi' | 'cursor';
+  provider: 'claude' | 'codex' | 'kimi' | 'cursor' | 'antigravity' | 'meta' | 'xai';
   label: string;
   email: string;
   claude_org_id?: string;

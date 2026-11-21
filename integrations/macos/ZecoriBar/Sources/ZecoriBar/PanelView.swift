@@ -113,6 +113,11 @@ struct AccountRow: View {
             if !others.isEmpty {
                 Text(others).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            ForEach(Array(account.sublines.enumerated()), id: \.offset) { _, subline in
+                if !subline.isEmpty {
+                    Text(subline).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 }

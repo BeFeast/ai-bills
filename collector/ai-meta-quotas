@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Read Meta Muse subscription state and quota via CLIProxyAPI api-call (strictly API-only, no CDP).
+
+Reads local `dca_token` from the Meta auth file in AI_BILLS_CLIPROXY_AUTH_DIR and calls
+POST https://api.meta.ai/muse-code/key (x-api-version: 1.0.0, body {}) through CLIProxyAPI
+POST /v0/management/api-call.
+
+Security invariant: `api_key`, `dca_token`, `access_token`, `user_avatar_url`, `payment_method`,
+`user_full_name`, and any other non-allowlisted fields are strictly stripped and NEVER written
+to stdout or the snapshot.
+
+When Meta includes `subs_usage` (`window` / `weekly`), numeric percentages are published.
+While Meta omits `subs_usage`, active quota cooldowns from CLIProxyAPI `auth-files` project
+as 0% left until `retry_at`; without cooldown and with `is_subs_active: true`, the account is
+published as healthy `Active` with no invented percentage."""
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+META_KEY_URL = 'https://api.meta.ai/muse-code/key'
+META_API_VERSION = '1.0.0'
+RETRY_DELAYS = ((2, 4),)
+TRANSIENT = {429, 500, 502, 503, 504}
+RETAIN_SECONDS = 6 * 3600
+EXPIRED_AUTH = re.compile(r'invalid[ _-]?grant|authentication[ _-]?error|re-?authenticat', re.IGNORECASE)
+EXPIRED_ERROR = 'Proxy OAuth expired — re-login proxy'
+
+
+def credential_id(provider, email):
+    return hashlib.sha256(('oauth-account:%s:%s' % (provider, email.strip().lower())).encode()).hexdigest()[:24]
+
+
+def parse_time(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        try:
+            ts = value / 1000.0 if value > 1e12 else float(value)
+            return datetime.fromtimestamp(ts, timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
+    except ValueError:
+        return None
+
+
+def finite_float(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+        return num if math.isfinite(num) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def load_previous(path, bucket='meta_usage'):
+    if not path:
+        return {}
+    try:
+        rows = json.loads(Path(path).read_text()).get(bucket)
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return rows if isinstance(rows, dict) else {}
+
+
+def load_auth_files(path, provider='meta'):
+    if not path:
+        return {}, {}
+    try:
+        raw = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}, {}
+    rows = raw.get('files') if isinstance(raw, dict) else raw
+    if not isinstance(rows, list):
+        return {}, {}
+    by_name = {}
+    by_email_lists = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        kind = str(row.get('type') or row.get('provider') or '').strip().lower()
+        if kind != provider:
+            continue
+        name = row.get('name')
+        if isinstance(name, str) and name.strip():
+            by_name[name.strip()] = row
+        email = row.get('email')
+        if isinstance(email, str) and email.strip():
+            by_email_lists.setdefault(email.strip().lower(), []).append(row)
+    by_email = {email: items[0] for email, items in by_email_lists.items() if len(items) == 1}
+    return by_name, by_email
+
+
+def active_cooldowns(auth_row, now):
+    if not isinstance(auth_row, dict):
+        return []
+    out = []
+    for item in auth_row.get('cooldowns') or []:
+        if not isinstance(item, dict):
+            continue
+        retry = parse_time(item.get('retry_at'))
+        if not retry or retry <= now:
+            continue
+        entry = {
+            'scope': str(item.get('scope') or 'credential'),
+            'retry_at': retry.isoformat(),
+        }
+        model_key = item.get('model_key')
+        if isinstance(model_key, str) and model_key.strip():
+            entry['model_key'] = model_key.strip()
+        reason = item.get('reason')
+        if isinstance(reason, str) and reason.strip():
+            entry['reason'] = reason.strip()
+        out.append(entry)
+    return out
+
+
+def is_quota_cooldown(cooldown):
+    reason = str(cooldown.get('reason') or '').lower()
+    return not reason or any(word in reason for word in ('quota', 'rate', 'limit', 'exhaust', 'capacity', '429'))
+
+
+def sanitize_subs_usage_window(raw_window, include_duration=False):
+    if not isinstance(raw_window, dict):
+        return None
+    used = finite_float(raw_window.get('used_percent'))
+    reset = parse_time(raw_window.get('resets_at'))
+    duration = finite_float(raw_window.get('window_duration_mins')) if include_duration else None
+    if used is None and reset is None and duration is None:
+        return None
+    out = {}
+    if used is not None:
+        out['used_percent'] = round(max(0.0, min(100.0, used)), 2)
+    if reset is not None:
+        out['resets_at'] = reset.isoformat()
+    if duration is not None and duration > 0:
+        out['window_duration_mins'] = int(round(duration))
+    return out
+
+
+def sanitize_subs_usage(raw_usage):
+    if not isinstance(raw_usage, dict):
+        return None
+    window = sanitize_subs_usage_window(raw_usage.get('window'), include_duration=True)
+    weekly = sanitize_subs_usage_window(raw_usage.get('weekly'), include_duration=False)
+    tier = raw_usage.get('tier').strip() if isinstance(raw_usage.get('tier'), str) and raw_usage.get('tier').strip() else None
+    if window is None and weekly is None and tier is None:
+        return None
+    out = {}
+    if tier is not None:
+        out['tier'] = tier
+    if window is not None:
+        out['window'] = window
+    if weekly is not None:
+        out['weekly'] = weekly
+    return out
+
+
+def sanitize_response(raw, cooldowns):
+    """Strict allowlist sanitizer: drops api_key, tokens, avatar URLs, payment_method, names."""
+    if not isinstance(raw, dict):
+        raise ValueError('Meta Muse response is not a JSON object')
+
+    subs_tier_name = raw.get('subs_tier_name').strip() if isinstance(raw.get('subs_tier_name'), str) and raw.get('subs_tier_name').strip() else None
+    subs_tier_id = str(raw.get('subs_tier_id')).strip() if raw.get('subs_tier_id') is not None and str(raw.get('subs_tier_id')).strip() else None
+    is_subs_active = raw.get('is_subs_active') if isinstance(raw.get('is_subs_active'), bool) else None
+    has_payment_method = raw.get('has_payment_method') if isinstance(raw.get('has_payment_method'), bool) else None
+    user_email = raw.get('user_email').strip() if isinstance(raw.get('user_email'), str) and raw.get('user_email').strip() else None
+    subs_usage = sanitize_subs_usage(raw.get('subs_usage'))
+
+    if subs_tier_name is None and subs_usage and subs_usage.get('tier'):
+        subs_tier_name = subs_usage['tier']
+
+    if is_subs_active is None and subs_tier_name is None and subs_usage is None:
+        raise ValueError('Meta Muse response missing subscription fields')
+
+    has_numeric_usage = bool(
+        subs_usage and (
+            (isinstance(subs_usage.get('window'), dict) and 'used_percent' in subs_usage['window'])
+            or (isinstance(subs_usage.get('weekly'), dict) and 'used_percent' in subs_usage['weekly'])
+        )
+    )
+    quota_cooldowns = [cd for cd in cooldowns if is_quota_cooldown(cd)]
+    if has_numeric_usage:
+        status_mode = 'usage'
+    elif quota_cooldowns:
+        status_mode = 'cooldown'
+    elif is_subs_active is True:
+        status_mode = 'active'
+    elif is_subs_active is False:
+        status_mode = 'inactive'
+    else:
+        status_mode = 'unknown'
+
+    return {
+        'subs_tier_name': subs_tier_name,
+        'subs_tier_id': subs_tier_id,
+        'is_subs_active': is_subs_active,
+        'has_payment_method': has_payment_method,
+        'user_email': user_email,
+        'subs_usage': subs_usage,
+        'cooldowns': cooldowns,
+        'status_mode': status_mode,
+    }
+
+
+def api_call_headers(mgmt_key, client_key=None):
+    headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
+    if client_key:
+        headers['X-Api-Key'] = client_key
+        headers['X-Management-Key'] = mgmt_key
+    else:
+        headers['Authorization'] = 'Bearer ' + mgmt_key
+    return headers
+
+
+def call_meta_key(mgmt_url, mgmt_key, client_key, auth_index, dca_token, open_url, sleep):
+    endpoint = mgmt_url.rstrip('/') + '/api-call'
+    payload = {
+        'authIndex': auth_index,
+        'method': 'POST',
+        'url': META_KEY_URL,
+        'header': {
+            'Accept': 'application/json',
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + dca_token,
+            'x-api-version': META_API_VERSION,
+        },
+        'data': '{}',
+    }
+    encoded = json.dumps(payload).encode('utf-8')
+    headers = api_call_headers(mgmt_key, client_key)
+
+    for delay in RETRY_DELAYS + (None,):
+        req = Request(endpoint, data=encoded, headers=headers, method='POST')
+        try:
+            with open_url(req, timeout=15) as response:
+                outer = json.load(response)
+        except HTTPError as error:
+            code = error.code
+            error.close()
+            if code not in TRANSIENT or delay is None:
+                return False, code, 'CLIProxy management api-call rejected (HTTP %s)' % code
+            sleep(random.uniform(*delay))
+            continue
+        except Exception:
+            if delay is None:
+                return False, None, 'CLIProxy management api-call failed'
+            sleep(random.uniform(*delay))
+            continue
+
+        if not isinstance(outer, dict):
+            return False, None, 'CLIProxy management api-call returned non-object'
+        status_code = outer.get('status_code')
+        if not isinstance(status_code, int):
+            status_code = outer.get('statusCode') if isinstance(outer.get('statusCode'), int) else None
+        if status_code is None:
+            return False, None, 'CLIProxy management api-call missing status_code'
+        if not (200 <= status_code < 300):
+            if status_code not in TRANSIENT or delay is None:
+                return False, status_code, 'Meta Muse quota request rejected (HTTP %s)' % status_code
+            sleep(random.uniform(*delay))
+            continue
+        body = outer.get('body')
+        if isinstance(body, str):
+            try:
+                body = json.loads(body) if body.strip() else {}
+            except ValueError:
+                return False, status_code, 'Meta Muse response was not valid JSON'
+        if not isinstance(body, dict):
+            return False, status_code, 'Meta Muse response was not a JSON object'
+        return True, status_code, body
+
+
+def auth_expired(auth_row):
+    message = auth_row.get('status_message') if isinstance(auth_row, dict) else None
+    return bool(message) and bool(EXPIRED_AUTH.search(str(message)))
+
+
+def mark_proxy_auth(entry, auth_row, attempted):
+    if entry.get('ok') and entry.get('source') == 'direct':
+        return
+    held = isinstance(auth_row, dict) and (auth_row.get('status') == 'error' or auth_row.get('unavailable') is True) and auth_expired(auth_row)
+    rejected = not entry.get('ok') and entry.get('status') == 401
+    if not held and not rejected:
+        return
+    message = str(auth_row['status_message'])[:300] if held else 'Provider rejected the proxy credential (HTTP 401)'
+    entry['proxy_auth'] = {'state': 'expired', 'message': message, 'observed_at': attempted.isoformat()}
+    if not entry.get('ok'):
+        entry['error'] = EXPIRED_ERROR
+
+
+def retain_previous(entry, prior, cooldowns, now):
+    if entry.get('status') is not None and entry['status'] not in TRANSIENT:
+        return
+    if not isinstance(prior, dict) or not prior.get('ok') or not isinstance(prior.get('data'), dict):
+        return
+    observed = parse_time(prior.get('fetched_at'))
+    if not observed or not 0 <= (now - observed).total_seconds() <= RETAIN_SECONDS:
+        return
+    direct = {'status': entry.get('status'), 'error': entry.get('error'), 'attempted_at': entry['fetched_at']}
+    # Re-sanitize retained data with fresh cooldowns so newly arrived proxy cooldowns are never hidden.
+    data = sanitize_response(prior['data'], cooldowns)
+    entry.pop('error', None)
+    entry.update(ok=True, status=None, fetched_at=observed.isoformat(), data=data, source='retained', direct=direct)
+
+
+def collect(auth_dir, mgmt_url=None, mgmt_key=None, client_key=None, auth_files_path=None,
+            open_url=urlopen, previous=None, sleep=time.sleep, now=None):
+    if not Path(auth_dir).is_dir():
+        raise FileNotFoundError('Proxy auth inventory is unavailable')
+    previous = previous or {}
+    by_name, by_email = load_auth_files(auth_files_path, provider='meta')
+    files = []
+    for path in sorted(Path(auth_dir).glob('*.json')):
+        try:
+            auth = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(auth, dict) and (auth.get('type') == 'meta' or auth.get('provider') == 'meta'):
+            files.append((path, auth))
+
+    holders = {}
+    for _, auth in files:
+        email = auth.get('email')
+        if isinstance(email, str) and email.strip():
+            key = email.strip().lower()
+            holders[key] = holders.get(key, 0) + 1
+
+    result = {}
+    for path, auth in files:
+        identity = hashlib.sha256(('oauth:' + path.name).encode()).hexdigest()[:24]
+        attempted = now or datetime.now(timezone.utc)
+        email = auth.get('email')
+        norm_email = email.strip().lower() if isinstance(email, str) and email.strip() else None
+        unique = bool(norm_email) and holders.get(norm_email) == 1
+        stable = credential_id('meta', email) if unique else None
+        auth_row = by_name.get(path.name) or (by_email.get(norm_email) if unique else None)
+        auth_index = (auth_row or {}).get('auth_index') or (auth_row or {}).get('authIndex') or auth.get('auth_index')
+        dca_token = auth.get('dca_token').strip() if isinstance(auth.get('dca_token'), str) else ''
+        cooldowns = active_cooldowns(auth_row, attempted)
+        prior = previous.get(identity) if isinstance(previous.get(identity), dict) else None
+        if prior is None and unique:
+            prior = next((previous[k] for k in (stable, email) if isinstance(previous.get(k), dict)), None)
+
+        entry = {'ok': False, 'fetched_at': attempted.isoformat(), 'status': None}
+        if auth.get('disabled') or (isinstance(auth_row, dict) and auth_row.get('disabled')):
+            entry['error'] = 'Proxy account is disabled; quota was not queried'
+        elif not dca_token:
+            entry['error'] = 'Meta Muse credential is missing dca_token'
+        elif not mgmt_url or not mgmt_key:
+            entry['error'] = 'CLIProxy management configuration is incomplete'
+            retain_previous(entry, prior, cooldowns, attempted)
+        elif not auth_index:
+            entry['error'] = 'Proxy auth_index is unavailable for Meta Muse credential'
+            retain_previous(entry, prior, cooldowns, attempted)
+        else:
+            ok, status, payload = call_meta_key(mgmt_url, mgmt_key, client_key, str(auth_index), dca_token, open_url, sleep)
+            if ok:
+                try:
+                    sanitized = sanitize_response(payload, cooldowns)
+                    entry.update(ok=True, status=status, data=sanitized, source='direct')
+                except ValueError as err:
+                    entry.update(status=status, error=str(err))
+                    retain_previous(entry, prior, cooldowns, attempted)
+            else:
+                entry.update(status=status, error=payload)
+                retain_previous(entry, prior, cooldowns, attempted)
+
+        if not auth.get('disabled'):
+            mark_proxy_auth(entry, auth_row, attempted)
+        result[identity] = entry
+        resolved_email = email or (entry.get('data', {}).get('user_email') if entry.get('ok') else None)
+        if resolved_email and (unique or not email):
+            result[resolved_email] = entry
+            result[credential_id('meta', resolved_email)] = entry
+    return result
+
+
+if __name__ == '__main__':
+    print(json.dumps(collect(
+        os.environ['AI_BILLS_CLIPROXY_AUTH_DIR'],
+        mgmt_url=os.environ.get('AI_BILLS_CLIPROXY_MGMT_URL'),
+        mgmt_key=os.environ.get('AI_BILLS_CLIPROXY_MGMT_KEY'),
+        client_key=os.environ.get('AI_BILLS_CLIPROXY_CLIENT_KEY'),
+        auth_files_path=os.environ.get('AI_BILLS_AUTH_FILES_FILE'),
+        previous=load_previous(os.environ.get('AI_BILLS_PREVIOUS_SNAPSHOT'), 'meta_usage'),
+    )))

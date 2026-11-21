@@ -8,6 +8,7 @@ export class AccountBrowserInputError extends Error {}
 const providerHosts: Record<AccountConfig['provider'], string[]> = {
   claude: ['claude.ai'], codex: ['chatgpt.com', 'auth.openai.com'],
   kimi: ['www.kimi.ai', 'kimi.ai', 'www.kimi.com', 'kimi.com'], cursor: ['cursor.com', 'www.cursor.com', 'authenticator.cursor.sh'],
+  antigravity: ['accounts.google.com', 'one.google.com'], meta: ['dev.meta.ai', 'www.meta.ai'], xai: ['grok.com', 'accounts.x.ai'],
 };
 const email = (value: unknown): value is string => typeof value === 'string' && value.length < 255 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 const normalizeEmail = (value: string) => value.trim().toLowerCase();

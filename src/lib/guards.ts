@@ -111,7 +111,7 @@ function probeGuard(snapshot: unknown, now: number): { guard: Guard; probe: Guar
 const keysOf = (value: unknown) => new Set(Object.keys(row(value)));
 
 /** Collector-observed providers: their links point at collector keys. Kimi/Cursor bindings are declared, not observed. */
-const COLLECTED = new Set(['claude', 'codex']);
+const COLLECTED = new Set(['claude', 'codex', 'antigravity', 'meta', 'xai']);
 const COLLECTOR_ID = /^[a-f0-9]{24}$/;
 
 /**
@@ -124,7 +124,13 @@ export function mappingCheck(config: Pick<AppConfig, 'accounts' | 'account_brows
   const problems: GuardsReport['mapping'] = [];
   const skipped: string[] = [];
   const carried = (value: unknown) => keysOf(value).size > 0;
-  const usage = { claude: body.claude_usage, codex: body.codex_usage } as Record<string, unknown>;
+  const usage = {
+    claude: body.claude_usage,
+    codex: body.codex_usage,
+    antigravity: body.antigravity_usage,
+    meta: body.meta_usage,
+    xai: body.xai_usage,
+  } as Record<string, unknown>;
   const registry = row(body.account_registry);
   const inventory = Array.isArray(registry.accounts) ? registry.accounts.map(row) : [];
   // The OAuth inventory feeds the credential ids; the configured-key source is unrelated to these links.
@@ -136,7 +142,7 @@ export function mappingCheck(config: Pick<AppConfig, 'accounts' | 'account_brows
   const registered = inventoryComplete ? new Set(inventory.flatMap((entry) => [text(entry.id), ...(Array.isArray(entry.aliases) ? entry.aliases.map(text).filter((alias) => alias && aliasCount.get(alias) === 1) : [])]).filter((id): id is string => Boolean(id))) : null;
   const accounts = tenantAccounts(config as AppConfig, snapshot);
   const provider = new Map(accounts.map((account) => [account.key, account.provider as string]));
-  for (const name of ['claude', 'codex']) {
+  for (const name of ['claude', 'codex', 'antigravity', 'meta', 'xai']) {
     if (accounts.some((account) => account.provider === name && account.quota_snapshot_key) && !carried(usage[name])) skipped.push(`${name} quota keys not checked: the snapshot carries no ${name} observations`);
   }
   if (!registered && (config.accounting?.account_bindings ?? []).some((binding) => COLLECTED.has(provider.get(binding.quota_account_key ?? '') ?? ''))) skipped.push('bindings not checked: the proxy inventory is missing or incomplete');
@@ -153,10 +159,10 @@ export function mappingCheck(config: Pick<AppConfig, 'accounts' | 'account_brows
   // proxy_account_id is the routing policy's account id. It is judged only where it has the shape of a collector id
   // (the deployed configs use one) and is not the id of a binding, which the binding check below covers.
   const bindingIds = new Set((config.accounting?.account_bindings ?? []).map((binding) => binding.id));
-  const observed = new Set([...keysOf(usage.claude), ...keysOf(usage.codex), ...(registered ?? [])]);
+  const observed = new Set([...keysOf(usage.claude), ...keysOf(usage.codex), ...keysOf(usage.antigravity), ...keysOf(usage.meta), ...keysOf(usage.xai), ...(registered ?? [])]);
   const judged = (config.account_browsers ?? []).filter((binding) => binding.proxy_account_id && COLLECTOR_ID.test(binding.proxy_account_id)
     && !bindingIds.has(binding.proxy_account_id) && COLLECTED.has(provider.get(binding.account_key) ?? ''));
-  if ((carried(usage.claude) || carried(usage.codex)) && registered) {
+  if (Object.values(usage).some(carried) && registered) {
     for (const binding of judged) {
       if (!observed.has(binding.proxy_account_id!)) problems.push({ subject: binding.account_key, problem: 'the account browser\'s proxy_account_id is not in the snapshot' });
     }

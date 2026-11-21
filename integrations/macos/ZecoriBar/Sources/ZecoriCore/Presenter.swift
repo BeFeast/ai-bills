@@ -126,11 +126,14 @@ public struct Presenter {
     }
 
     /// Everything but the headline, in the server's order: account-wide windows, then the model-scoped ones.
+    /// When the server provides structured `sublines`, scoped windows are rendered as dedicated sublines instead.
     public func otherWindowsText(_ account: Account) -> String {
         let head = Self.headlineOf(account)
+        let hasSublines = !account.sublines.isEmpty
         var parts: [String] = []
         for window in account.windows {
             if let head, window.label == head.label { continue }
+            if hasSublines, window.scoped == true { continue }
             var notes: [String] = []
             if window.resetsAt != nil, window.tone == "bad" || window.tone == "warn" { notes.append(resetIn(window)) }
             if window.observedAt != nil { notes.append("as of \(clock(window.observedAt))") }
@@ -186,7 +189,11 @@ public struct Presenter {
 
     /// The line under an account's meter: headline window, reset, carried time, state.
     public func headlineLine(_ account: Account) -> String {
-        guard let head = Self.headlineOf(account) else { return Self.stateText(account) }
+        guard let head = Self.headlineOf(account) else {
+            let st = Self.stateText(account)
+            if !st.isEmpty { return st }
+            return account.plan ?? ""
+        }
         var parts = [head.label]
         let reset = resetIn(head)
         if !reset.isEmpty { parts.append(reset) }
@@ -198,6 +205,7 @@ public struct Presenter {
 
     public static func valueText(_ account: Account) -> String {
         if let head = headlineOf(account) { return remainingText(head) }
+        if let status = account.statusLabel, !status.isEmpty { return status }
         return account.state == "pending" ? "…" : "—"
     }
 
@@ -263,10 +271,13 @@ public struct ProviderSummary {
 
     public var label: String {
         switch provider {
+        case "antigravity": return "Antigravity"
         case "claude": return "Claude"
         case "codex": return "Codex"
         case "cursor": return "Cursor"
         case "kimi": return "Kimi"
+        case "meta": return "Meta Muse"
+        case "xai": return "xAI"
         case "": return "Other"
         default: return provider
         }

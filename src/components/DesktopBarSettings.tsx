@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { Button, Notice } from './ui';
 
-const names: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', kimi: 'Kimi' };
+const names: Record<string, string> = { antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex', cursor: 'Cursor', kimi: 'Kimi', meta: 'Meta Muse', xai: 'xAI' };
 export function DesktopBarSettings({ providers }: { providers: string[] }) {
   const [selection, setSelection] = useState<string[] | null>(null);
   const [editable, setEditable] = useState(false);

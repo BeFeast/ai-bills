@@ -18,7 +18,7 @@ def timestamp(value):
 def project(snapshot, now=None):
     now = now or datetime.now(timezone.utc)
     result = {}
-    for provider in ('claude', 'codex'):
+    for provider in ('claude', 'codex', 'antigravity', 'meta', 'xai'):
         entries = snapshot.get(provider + '_usage') or {}
         if not isinstance(entries, dict):
             continue
@@ -32,8 +32,8 @@ def project(snapshot, now=None):
             if not entry.get('ok') or not observed or not 0 <= (now - observed).total_seconds() <= 600:
                 continue
             data = entry.get('data') or {}
+            windows = []
             if provider == 'claude':
-                windows = []
                 for kind in ('five_hour', 'seven_day'):
                     window = data.get(kind)
                     if not isinstance(window, dict):
@@ -44,9 +44,37 @@ def project(snapshot, now=None):
                     if kind == 'five_hour' and type(used) in (int, float) and used == 0 and reset is None:
                         continue
                     windows.append((used, reset))
-            else:
+            elif provider == 'codex':
                 limits = data.get('rate_limit') or {}
                 windows = [(w.get('used_percent'), w.get('reset_at')) for k in ('primary_window', 'secondary_window') if isinstance(w := limits.get(k), dict)]
+            elif provider == 'antigravity':
+                for group in data.get('groups') or []:
+                    if not isinstance(group, dict):
+                        continue
+                    for bucket in group.get('buckets') or []:
+                        if not isinstance(bucket, dict):
+                            continue
+                        used = bucket.get('used_percent')
+                        if used is None and type(bucket.get('remaining_percent')) in (int, float):
+                            used = 100 - bucket['remaining_percent']
+                        reset = bucket.get('resets_at') or bucket.get('cooldown_until')
+                        if used is not None and reset is not None:
+                            windows.append((used, reset))
+            elif provider == 'meta':
+                subs_usage = data.get('subs_usage') if isinstance(data.get('subs_usage'), dict) else None
+                if subs_usage:
+                    for kind in ('window', 'weekly'):
+                        window = subs_usage.get(kind)
+                        if isinstance(window, dict) and window.get('used_percent') is not None:
+                            windows.append((window.get('used_percent'), window.get('resets_at')))
+                if not windows:
+                    for cd in data.get('cooldowns') or []:
+                        if isinstance(cd, dict) and cd.get('retry_at'):
+                            windows.append((100.0, cd.get('retry_at')))
+            elif provider == 'xai':
+                period = data.get('current_period') if isinstance(data.get('current_period'), dict) else {}
+                if data.get('credit_usage_percent') is not None and period.get('end'):
+                    windows.append((data.get('credit_usage_percent'), period.get('end')))
             usable = []
             invalid = False
             for used, reset in windows:
