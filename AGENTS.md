@@ -38,7 +38,7 @@ Never run a collector against production as a test; tests use fixtures only.
 ## Merge gate
 
 - Required check: `ci / checks`. `macos-bar` runs on a laptop runner and is never required.
-- A push to `main` builds and rolls production (`deploy.yml`, except pushes that touch only `integrations/**`, `tests/**`, `ci.yml` or `macos-bar.yml`). A merge is therefore a production deploy; the area records who may trigger it.
+- A push to `main` builds and rolls production (`deploy.yml`), except pushes that touch only `integrations/**`, `tests/**`, `ci.yml`, `macos-bar.yml`, Markdown files, `docs/**` or `LICENSE`. A merge is therefore a production deploy. Agents merge on this gate: the operator gave a standing OK for merge-triggered deploys on 2026-11-21 (recorded in the vault area).
 - One async review by another model family for changes that risk data loss (ledger, migrations), install or deploy behaviour, credentials or security.
 
 ## Hard rules
