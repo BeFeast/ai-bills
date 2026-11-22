@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GET, POST } from '../src/app/api/devctl/[...path]/route';
+import { normalizeT3State } from '../src/lib/t3-state';
 
 const { requireTenant, readSnapshot, fetchMock } = vi.hoisted(() => ({
   requireTenant: vi.fn(), readSnapshot: vi.fn(), fetchMock: vi.fn(),
@@ -97,5 +98,20 @@ describe('devctl proxy', () => {
     expect(await response.json()).toEqual({ threads: [] });
     expect((await POST(post(), context('t3', 'switch'))).status).toBe(502);
     expect(readSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves busy status on normalized T3 threads', () => {
+    const state = normalizeT3State({
+      t3_orchestration: {
+        threads: [
+          { thread: 't-busy', busy: true, status: 'running', model: { instanceId: 'codex', model: 'gpt-6.1-sol' } },
+          { thread: 't-idle', busy: false, status: 'completed', model: { instanceId: 'codex', model: 'gpt-6.1-sol' } },
+        ],
+      },
+    });
+    expect(state?.threads.map(t => ({ id: t.threadId, busy: t.busy }))).toEqual([
+      { id: 't-busy', busy: true },
+      { id: 't-idle', busy: false },
+    ]);
   });
 });

@@ -36,9 +36,12 @@ function SessionCard({ thread, state, disabled, mutate }: {
   return <article className={`bf-card ${styles.card}`}>
     <div className={styles.row}>
       <strong>{thread.title || thread.threadId}</strong>
-      <Pill tone={thread.status === 'ok' ? 'ok' : thread.status === 'held' || thread.status === 'usage_limit' ? 'bad' : 'warn'}>
-        {thread.status || 'unknown'}
-      </Pill>
+      <div className={styles.row}>
+        {thread.busy ? <Pill tone="warn">running</Pill> : null}
+        <Pill tone={thread.status === 'ok' ? 'ok' : thread.status === 'held' || thread.status === 'usage_limit' ? 'bad' : 'warn'}>
+          {thread.status || 'unknown'}
+        </Pill>
+      </div>
     </div>
     <span className="t-small">{thread.project || 'No project'}</span>
     <dl className={styles.selections}>
@@ -53,14 +56,17 @@ function SessionCard({ thread, state, disabled, mutate }: {
       {choice?.reset ? <span className="t-small">Quota resets {choice.reset}</span> : null}
     </> : <span className="t-small">No candidates reported.</span>}
     <div className={styles.row}>
-      <Button disabled={disabled || !choice} onClick={() => {
+      <Button disabled={disabled || !choice || (thread.busy === true && !force)} onClick={() => {
         if (!choice) return;
         const { instanceId, model, options } = choice.candidate;
         void mutate('t3/switch', { threadId: thread.threadId, instanceId, model, options, force });
         setForce(false);
       }}>Switch</Button>
-      <label><input type="checkbox" checked={force} disabled={disabled} onChange={event => setForce(event.target.checked)} /> Force</label>
-      <Button variant="secondary" disabled={disabled || !thread.orig_sel} onClick={() => void mutate('t3/restore', { threadId: thread.threadId })}>Restore</Button>
+      <label><input type="checkbox" checked={force} disabled={disabled} onChange={event => setForce(event.target.checked)} /> {thread.busy ? 'Force (stop run)' : 'Force'}</label>
+      <Button variant="secondary" disabled={disabled || !thread.orig_sel || (thread.busy === true && !force)} onClick={() => {
+        void mutate('t3/restore', { threadId: thread.threadId, force });
+        setForce(false);
+      }}>Restore</Button>
     </div>
   </article>;
 }
@@ -105,13 +111,18 @@ export function SessionsSection() {
         });
         if (!response.ok) {
           const data = await response.json().catch(() => null);
-          throw new Error(data?.error || 'Session change failed.');
+          setError(data?.error || 'Session change failed.');
+          return;
         }
       }
-      await refresh();
+      try {
+        await refresh();
+      } catch (failure) {
+        setSnapshot(true);
+        setError(failure instanceof Error ? failure.message : 'Session state unavailable.');
+      }
     } catch (failure) {
-      setSnapshot(true);
-      setError(failure instanceof Error ? failure.message : 'Session state unavailable.');
+      setError(failure instanceof Error ? failure.message : 'Session change failed.');
     } finally {
       setPending(false);
     }

@@ -24,6 +24,7 @@ export type T3Thread = {
   project?: string;
   role?: string;
   status: string;
+  busy?: boolean;
   activeFailover?: boolean;
   failedLimit?: boolean;
   orig_sel?: T3Selection | null;
@@ -54,6 +55,7 @@ type RawThread = Partial<T3Thread> & {
   thread?: string;
   original?: T3Selection | null;
   model?: T3Selection | null;
+  busy?: boolean;
   failover?: boolean;
   held?: unknown;
   failed_limit?: boolean;
@@ -114,6 +116,7 @@ export function normalizeT3State(value: unknown): T3State | undefined {
           : thread.status === 'failed' ? 'failed' : 'ok';
     return [{
       threadId, title: thread.title, project: thread.project, role: thread.role, status,
+      busy: thread.busy === true,
       orig_sel: thread.orig_sel ?? thread.original, current: thread.current ?? thread.model,
       candidates: withQuota(thread.candidates),
       activeFailover: thread.failover === true || ['failover', 'active_failover'].includes(thread.status ?? ''),
