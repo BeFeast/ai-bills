@@ -47,6 +47,28 @@ SNAPSHOT = {
 }
 
 
+class ResetEdgeTests(unittest.TestCase):
+    def test_reset_signal_only_on_entry_or_change_to_actionable_verdict(self):
+        def report(verdict):
+            return alerts.reset_conditions({'resetAdvice': [
+                {'accountKey': 'example', 'label': 'Example', 'advice': {'verdict': verdict}},
+            ]})
+
+        with tempfile.TemporaryDirectory() as directory:
+            def edges(verdict):
+                return [event['value'] for event in alerts.apply_edges(report(verdict), directory, NOW)]
+
+            self.assertEqual(edges('HOLD'), [])
+            self.assertEqual(edges('USE_NOW'), ['USE_NOW'])
+            self.assertEqual(edges('USE_NOW'), [])
+            self.assertEqual(alerts.apply_edges([], directory, NOW), [])
+            self.assertEqual(edges('USE_NOW'), [])
+            self.assertEqual(edges('EXPIRING'), ['EXPIRING'])
+            self.assertEqual(edges('USE_NOW'), ['USE_NOW'])
+            self.assertEqual(edges('HOLD'), [])
+            self.assertEqual(edges('USE_NOW'), ['USE_NOW'])
+
+
 class EvaluateTests(unittest.TestCase):
     def conditions(self, snapshot=SNAPSHOT, now=NOW):
         return {c['key']: c for c in alerts.evaluate(snapshot, RULES, now)}
@@ -143,10 +165,10 @@ class EdgeTests(unittest.TestCase):
     def test_main_dry_run_never_touches_state_or_notifies(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(alerts, 'notify') as notify, patch.object(alerts, 'utc_now', return_value=NOW):
             snapshot = Path(directory) / 'snapshot.json'; snapshot.write_text(json.dumps(SNAPSHOT))
-            with patch.dict('os.environ', {'AI_BILLS_SNAPSHOT': str(snapshot), 'AI_BILLS_ALERTS_STATE': directory, 'AI_BILLS_ALERTS_CONFIG': str(Path(directory) / 'missing.yml')}), patch('sys.argv', ['ai-bills-alerts', '--dry-run']):
+            with patch.dict('os.environ', {'AI_BILLS_GUARDS_URL': '', 'AI_BILLS_SNAPSHOT': str(snapshot), 'AI_BILLS_ALERTS_STATE': directory, 'AI_BILLS_ALERTS_CONFIG': str(Path(directory) / 'missing.yml')}), patch('sys.argv', ['ai-bills-alerts', '--dry-run']):
                 self.assertEqual(alerts.main(), 0)
             self.assertEqual(list(Path(directory).glob('*.state')), []); notify.assert_not_called()
-            with patch.dict('os.environ', {'AI_BILLS_SNAPSHOT': str(snapshot), 'AI_BILLS_ALERTS_STATE': directory, 'AI_BILLS_ALERTS_CONFIG': str(Path(directory) / 'missing.yml')}), patch('sys.argv', ['ai-bills-alerts', '--summary']):
+            with patch.dict('os.environ', {'AI_BILLS_GUARDS_URL': '', 'AI_BILLS_SNAPSHOT': str(snapshot), 'AI_BILLS_ALERTS_STATE': directory, 'AI_BILLS_ALERTS_CONFIG': str(Path(directory) / 'missing.yml')}), patch('sys.argv', ['ai-bills-alerts', '--summary']):
                 self.assertEqual(alerts.main(), 0)
             titles = [call.args[2] for call in notify.call_args_list]
             self.assertIn('Zecori daily', titles)

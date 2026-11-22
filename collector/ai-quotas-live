@@ -157,6 +157,8 @@ def account_row(identity, label, value):
 def provider_quota(provider, snapshot, now):
     accounts, groups = [], {}
     on_demand = {}
+    reset_credits = {}
+    has_reset_details = False
     if provider in ('opencode', 'ollama'):
         for index, auth in enumerate(rows(snapshot.get('proxy_auths'))):
             kind = str(auth.get('provider') or auth.get('type') or '').lower()
@@ -186,6 +188,13 @@ def provider_quota(provider, snapshot, now):
                     value = aggregate(account_groups)
                 else:
                     value = account_quota(provider, data, now, observed)
+                    if provider == 'codex' and entry.get('source') in (None, 'direct'):
+                        details = obj(data.get('rate_limit_reset_credits_detail'))
+                        if isinstance(details.get('credits'), list):
+                            has_reset_details = True
+                            for credit in rows(details['credits']):
+                                if isinstance(credit.get('id'), str):
+                                    reset_credits[credit['id']] = credit
                     if provider == 'cursor':
                         payg = obj(data.get('onDemand'))
                         if payg:
@@ -201,6 +210,8 @@ def provider_quota(provider, snapshot, now):
         result['groups'] = {key: aggregate(entries) for key, entries in groups.items()}
     if provider == 'cursor':
         result['on_demand'] = on_demand
+    if has_reset_details:
+        result['reset_credits'] = list(reset_credits.values())
     return result
 
 

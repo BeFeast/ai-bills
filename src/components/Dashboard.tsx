@@ -210,7 +210,7 @@ export function Dashboard({ hosted = false }: { hosted?: boolean } = {}) {
       {view === 'accounts' ? <>
         {proxyExpired.length ? <Notice tone="bad" role="alert">Proxy OAuth expired for {proxyExpired.map((result) => result.account.label).join(', ')} — re-login the proxy credential. The account browser sign-in is separate and does not fix it.</Notice> : null}
         {attention && !proxyExpired.length ? <Notice tone="warn" role="status">Some quota connections need attention. Use the controls below to reconnect.</Notice> : null}
-        {usage?.accounts.map((result) => <UsageCard key={result.account.key} result={result} now={now} tz={tz} onAuthorized={() => refresh(true)} />)}
+        {usage?.accounts.map((result) => <UsageCard key={result.account.key} result={result} accounts={usage.accounts} now={now} tz={tz} onAuthorized={() => refresh(true)} />)}
         {usage && !usage.accounts.length ? <p className="t-small">No provider accounts are configured for automatic quota collection.</p> : null}
         {!usage ? <p className="t-small">Loading account quotas…</p> : null}
         <ProductOverviewPanel data={overview} accounts={usage?.accounts ?? []} registry={registry?.accounts ?? []} view={view} onView={setView} error={overviewError} onUpdated={refreshOverview} />

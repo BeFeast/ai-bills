@@ -12,8 +12,9 @@ import json
 import os
 import random
 import time
-from pathlib import Path
 from datetime import datetime, timezone
+from http.client import HTTPException
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -138,6 +139,28 @@ def validate(data):
         raise ValueError('Missing quota payload')
 
 
+def reset_credit_details(headers, open_url):
+    request = Request('https://chatgpt.com/backend-api/wham/rate-limit-reset-credits', headers=headers)
+    try:
+        with open_url(request, timeout=5) as response:
+            payload = json.load(response)
+    except HTTPError as error:
+        error.close()
+        return None
+    except (OSError, ValueError, HTTPException):
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get('credits'), list):
+        return None
+    count = payload.get('available_count')
+    if type(count) is not int or count < 0:
+        return None
+    keys = ('id', 'reset_type', 'status', 'title', 'granted_at', 'expires_at', 'redeemed_at')
+    credits = [{key: credit.get(key) if isinstance(credit.get(key), str) else None for key in keys}
+               for credit in payload['credits'] if isinstance(credit, dict) and isinstance(credit.get('id'), str)
+               and (credit.get('is_supported_by_plan') is not False or credit.get('status') != 'available')]
+    return {'available_count': count, 'credits': credits}
+
+
 def collect(auth_dir, open_url=urlopen, previous=None, proxy_quota=None, sleep=time.sleep, now=None):
     if not Path(auth_dir).is_dir():
         raise FileNotFoundError("Proxy auth inventory is unavailable")
@@ -162,11 +185,15 @@ def collect(auth_dir, open_url=urlopen, previous=None, proxy_quota=None, sleep=t
         elif not token or not account_id:
             entry['error'] = 'Proxy quota credentials are incomplete'
         else:
-            request = Request('https://chatgpt.com/backend-api/wham/usage', headers={
+            headers = {
                 'Authorization': 'Bearer ' + token, 'ChatGPT-Account-ID': account_id,
-                'Accept': 'application/json', 'User-Agent': 'ai-bills-quota-collector'})
+                'Accept': 'application/json', 'User-Agent': 'ai-bills-quota-collector'}
+            request = Request('https://chatgpt.com/backend-api/wham/usage', headers=headers)
             ok, status, payload = request_quota(request, open_url, sleep, validate, 'Proxy quota request failed; credentials were not refreshed')
             if ok:
+                details = reset_credit_details(headers, open_url)
+                if details is not None:
+                    payload['rate_limit_reset_credits_detail'] = details
                 entry.update(ok=True, status=status, data=payload, source='direct')
             else:
                 entry.update(status=status, error=payload)

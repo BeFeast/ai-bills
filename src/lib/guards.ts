@@ -1,3 +1,5 @@
+import { accountResetAdvice } from './account-reset-advice';
+import type { ResetAdvice } from './reset-advisor';
 import { loadConfig, tenantAccounts, type AppConfig } from './config';
 import { quotaEntry } from './snapshot-keys';
 import { consistencyChecks, CHECK_INTERVAL_MS, type AccountCheck } from './quota-consistency';
@@ -28,6 +30,7 @@ export type Guard = { status: GuardStatus; message: string; lastRunAt: string | 
 export type ProbeModel = { model: string; outcome: string; http_status: number | null; retried?: boolean; message?: string };
 export type GuardsReport = {
   generatedAt: string;
+  resetAdvice: { accountKey: string; label: string; advice: ResetAdvice }[];
   guards: { stale: Guard; consistency: Guard; probe: Guard; mapping: Guard; credits: Guard };
   /** Codex accounts paying from credits right now, with the burn rate when earlier balances were stored. */
   credits: { accountKey: string; balance: number | null; perHour: number | null; manualResets: number }[];
@@ -221,7 +224,11 @@ export function buildGuardsReport({ accounts, checks, snapshot, now, config }: {
   const { problems: mapping, skipped: mappingSkipped } = config ? mappingCheck(config, snapshot) : { problems: [], skipped: [] };
   const { guard: credits, credits: creditAccounts } = creditsGuard(accounts, now);
   const { guard: consistency, silent: silentChecks } = consistencyGuard(checks, now);
-  return { generatedAt: new Date(now).toISOString(), guards: { stale, consistency, probe, mapping: mappingGuard(mapping, mappingSkipped, now), credits }, stale: staleAccounts, checks, silentChecks, probe: probeReport, mapping, mappingSkipped, credits: creditAccounts };
+  const resetAdvice = accounts.flatMap(result => {
+    const reset = accountResetAdvice(result, accounts, now);
+    return reset?.observed ? [{ accountKey: result.account.key, label: result.account.label, advice: reset.advice }] : [];
+  });
+  return { generatedAt: new Date(now).toISOString(), resetAdvice, guards: { stale, consistency, probe, mapping: mappingGuard(mapping, mappingSkipped, now), credits }, stale: staleAccounts, checks, silentChecks, probe: probeReport, mapping, mappingSkipped, credits: creditAccounts };
 }
 
 export async function guardsReport(scope: Scope, now = Date.now()): Promise<GuardsReport> {

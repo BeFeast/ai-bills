@@ -14,5 +14,12 @@ export function publicUsageAccount(account: AccountConfig, managementUrl?: strin
       }
     } catch { /* Missing or invalid configuration leaves an explicit owner message. */ }
   }
-  return { key, provider, label, email, ...(provider === 'codex' ? { authOwner, authManagementUrl } : {}) };
+  let manageUrl: string | undefined;
+  if (account.manage_url) {
+    try {
+      const url = new URL(account.manage_url);
+      if (url.protocol === 'https:' && !url.username && !url.password && !url.search) manageUrl = url.href;
+    } catch { /* The provider settings can serve as a fallback. */ }
+  }
+  return { key, provider, label, email, ...(manageUrl ? { manageUrl } : {}), ...(provider === 'codex' ? { authOwner, authManagementUrl } : {}) };
 }

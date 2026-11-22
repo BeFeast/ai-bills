@@ -19,7 +19,7 @@ import argparse, hashlib, json, os, re, sys, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone, date
 from pathlib import Path
 
-CONFIG = os.environ.get("AI_BILLS_ALERTS_CONFIG", os.path.expanduser("~/.config/ai-bills/alerts.yml"))
+CONFIG = os.path.expanduser("~/.config/ai-bills/alerts.yml")
 DEFAULT_RULES = {
     "quota": {"warn_percent_left": 25, "bad_percent_left": 10},
     "rate_limited": {"min_requests": 1},
@@ -209,6 +209,43 @@ def evaluate(snapshot, rules, now):
         out.append(condition("balance:openrouter", "P4", "warn" if balance < floor else "ok", f"OpenRouter balance ${balance:.2f}", f"Prepaid credits {'below' if balance < floor else 'above'} ${floor:g}", round(balance, 2)))
     return out
 
+def reset_conditions(report):
+    """Use the app's advice, including its measured paid credit drain."""
+    conditions = []
+    for row in report.get("resetAdvice", []):
+        if not isinstance(row, dict) or not isinstance(row.get("advice"), dict):
+            continue
+        key = row.get("accountKey")
+        advice = row["advice"]
+        verdict = advice.get("verdict")
+        if not isinstance(key, str) or verdict not in ("HOLD", "USE_NOW", "EXPIRING"):
+            continue
+        state, severity = {"HOLD": ("ok", "P3"), "USE_NOW": ("warn", "P4"), "EXPIRING": ("warn", "P5")}[verdict]
+        identity = hashlib.sha256(key.encode()).hexdigest()
+        title = f"{row.get('label') or key} · {verdict.replace('_', ' ')}"
+        message = advice.get("reason") or "Review usage limit resets in Zecori"
+        if advice.get("expiresAt"):
+            message += f" · Expires {advice['expiresAt']}"
+        conditions.append(condition(f"reset-advisor:{identity}", severity, state, title, message, verdict))
+    return conditions
+
+
+def fetch_reset_conditions(url, token, open_url=urllib.request.urlopen):
+    if not url:
+        return []
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    try:
+        with open_url(urllib.request.Request(url, headers=headers), timeout=10) as response:
+            report = json.load(response)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(report, dict) or not isinstance(report.get("resetAdvice"), list):
+        return []
+    return reset_conditions(report)
+
+
 def apply_edges(conditions, state_dir, now):
     """Compare each condition with its stored state; return the events to notify."""
     root = Path(state_dir); root.mkdir(parents=True, exist_ok=True)
@@ -227,7 +264,8 @@ def apply_edges(conditions, state_dir, now):
         before = level(previous.get("state"), previous.get("severity")); after = level(cond["state"], cond["severity"])
         if after != before:
             kind = "recovered" if after[0] == 0 else "raised" if before[0] == 0 else "escalated" if after > before else "eased"
-            events.append({"at": now.isoformat(timespec="seconds"), "kind": kind, "key": cond["key"], "severity": cond["severity"], "state": cond["state"], "title": cond["title"], "message": cond["message"], "value": cond["value"]})
+            if after[0] != 0 or not cond["key"].startswith("reset-advisor:"):
+                events.append({"at": now.isoformat(timespec="seconds"), "kind": kind, "key": cond["key"], "severity": cond["severity"], "state": cond["state"], "title": cond["title"], "message": cond["message"], "value": cond["value"]})
             # `since` is when the condition became non-ok; escalations and easing keep it.
             cond["since"] = None if after[0] == 0 else now.isoformat(timespec="seconds") if before[0] == 0 else (previous.get("since") or now.isoformat(timespec="seconds"))
             path.write_text(json.dumps({"state": cond["state"], "severity": cond["severity"], "since": cond["since"]}))
@@ -285,7 +323,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--summary", action="store_true"); ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
-    cfg = load_config()
+    cfg = load_config(os.environ.get("AI_BILLS_ALERTS_CONFIG", CONFIG))
     now = utc_now()
     try:
         with open(cfg["snapshot"]) as fh:
@@ -293,14 +331,16 @@ def main():
     except (OSError, ValueError):
         snapshot = {}
     conditions = evaluate(snapshot, cfg["rules"], now)
+    conditions.extend(fetch_reset_conditions(os.environ.get("AI_BILLS_GUARDS_URL"),
+                                             os.environ.get("AI_BILLS_GUARDS_TOKEN")))
     if args.dry_run:
         for c in conditions:
             print(f"{c['state']:<5} {c['severity']} {c['key']:<48} {c['title']}")
         return 0
     events = apply_edges(conditions, cfg["state_dir"], now)
     for event in events:
-        calmer = event["kind"] in ("recovered", "eased")
-        title = event["title"] + {"recovered": " — recovered", "eased": " — eased"}.get(event["kind"], "")
+        calmer = event["kind"] in ("recovered", "eased") and not event["key"].startswith("reset-advisor:")
+        title = event["title"] + ({"recovered": " — recovered", "eased": " — eased"}[event["kind"]] if calmer else "")
         notify(cfg["topics"], "default" if calmer else PRIORITY[event["severity"]], title, event["message"], "white_check_mark" if calmer else "moneybag")
     if args.summary:
         notify(cfg["topics"], "default", "Zecori daily", summary_text(conditions), "ledger")

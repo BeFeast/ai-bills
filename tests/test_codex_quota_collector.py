@@ -22,16 +22,52 @@ class CodexQuotaTests(unittest.TestCase):
             calls = []
             def request(req, timeout):
                 calls.append(req)
-                self.assertEqual(req.full_url, 'https://chatgpt.com/backend-api/wham/usage')
+                self.assertEqual(req.get_method(), 'GET')
                 self.assertEqual(req.headers['Authorization'], 'Bearer synthetic-secret')
                 self.assertEqual(req.headers['Chatgpt-account-id'], 'synthetic-account')
-                return io.BytesIO(json.dumps({'rate_limit': {'primary_window': {'used_percent': 25}}}).encode())
+                if req.full_url.endswith('/usage'):
+                    return io.BytesIO(json.dumps({'rate_limit': {'primary_window': {'used_percent': 25}},
+                                                  'rate_limit_reset_credits': {'available_count': 1}}).encode())
+                self.assertTrue(req.full_url.endswith('/wham/rate-limit-reset-credits'))
+                self.assertEqual(timeout, 5)
+                return io.BytesIO(json.dumps({'available_count': 1, 'credits': [
+                    {'id': 'credit', 'reset_type': 'codex_rate_limits', 'status': 'available', 'title': 'Full reset',
+                     'expires_at': '2026-12-22T12:00:00Z', 'description': 'discard'},
+                ]}).encode())
             data = module.collect(directory, request)
             self.assertTrue(data['fixture@example.invalid']['ok'])
-            self.assertEqual(len(calls), 1)
+            payload = data['fixture@example.invalid']['data']
+            self.assertEqual(payload['rate_limit_reset_credits'], {'available_count': 1})
+            self.assertEqual(payload['rate_limit_reset_credits_detail'], {'available_count': 1, 'credits': [
+                {'id': 'credit', 'reset_type': 'codex_rate_limits', 'status': 'available', 'title': 'Full reset',
+                 'expires_at': '2026-12-22T12:00:00Z', 'granted_at': None, 'redeemed_at': None},
+            ]})
+            self.assertEqual(len(calls), 2)
             self.assertEqual(path.read_text(), raw)
             self.assertNotIn('synthetic-secret', json.dumps(data))
             self.assertNotIn('never-use', json.dumps(data))
+
+    def test_empty_and_failed_reset_details_keep_usage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'codex.json').write_text(json.dumps({
+                'type': 'codex', 'access_token': 'fixture', 'account_id': 'fixture',
+            }))
+            for status in (200, 404, 500):
+                with self.subTest(status=status):
+                    def request(req, timeout):
+                        if req.full_url.endswith('/usage'):
+                            return io.BytesIO(b'{"rate_limit": {}, "rate_limit_reset_credits": {"available_count": 0}}')
+                        if status == 200:
+                            return io.BytesIO(b'{"credits": [], "available_count": 0}')
+                        raise HTTPError(req.full_url, status, 'fixture', {}, None)
+
+                    row, = module.collect(directory, request).values()
+                    self.assertTrue(row['ok'])
+                    self.assertEqual(row['data']['rate_limit_reset_credits'], {'available_count': 0})
+                    if status == 200:
+                        self.assertEqual(row['data']['rate_limit_reset_credits_detail'], {'available_count': 0, 'credits': []})
+                    else:
+                        self.assertNotIn('rate_limit_reset_credits_detail', row['data'])
 
     def test_auth_failure_is_recorded_without_refresh_and_duplicate_emails_not_merged(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -55,10 +91,6 @@ class CodexQuotaTests(unittest.TestCase):
             (Path(directory) / 'malformed.json').write_text('[]')
             self.assertEqual(module.collect(directory), {})
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class CodexStableKeyTests(unittest.TestCase):
     def test_an_unambiguous_account_is_also_published_under_its_rename_proof_key(self):
         # module-level loader above
@@ -67,3 +99,7 @@ class CodexStableKeyTests(unittest.TestCase):
             (Path(directory) / 'codex-c0ffee42-a@example.invalid-pro.json').write_text(json.dumps({'type': 'codex', 'email': 'a@example.invalid', 'access_token': 't', 'account_id': 'acct'}))
             result = module.collect(directory, lambda req, timeout: io.BytesIO(b'{"rate_limit":{"allowed":true}}'), sleep=lambda _: None)
         self.assertIs(result[stable], result['a@example.invalid'])
+
+
+if __name__ == '__main__':
+    unittest.main()

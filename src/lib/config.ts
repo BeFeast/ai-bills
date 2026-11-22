@@ -31,6 +31,7 @@ export type AccountConfig = {
    * when the proxy's observation fails and as the second source of the consistency checker. Needs `claude_org_id`. */
   claude_web_quota?: boolean;
   codex_home?: string;
+  manage_url?: string;
   quota_snapshot_key?: string;
 };
 

@@ -145,3 +145,17 @@ export function summarizeT3State(value: unknown): T3Summary | undefined {
     ...(state.autoFailoverMode ? { autoFailoverMode: state.autoFailoverMode } : {}),
   };
 }
+
+
+export function activeSessionProviders(snapshot: unknown): Set<string> {
+  const state = normalizeT3State(snapshot);
+  const providers = new Set<string>();
+  if (!state || state.error) return providers;
+  for (const thread of state.threads) {
+    if ((!thread.busy && thread.status !== 'usage_limit') || !thread.current) continue;
+    const candidate = [...(thread.candidates ?? []), ...(state.candidates ?? [])]
+      .find(item => item.instanceId === thread.current?.instanceId && item.model === thread.current.model);
+    providers.add(providerName(candidate?.provider ?? thread.current.instanceId));
+  }
+  return providers;
+}

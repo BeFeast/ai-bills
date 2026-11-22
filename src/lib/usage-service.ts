@@ -1,3 +1,4 @@
+import { activeSessionProviders } from './t3-state';
 import { fetchUsageThroughCdp } from './cdp';
 import { rememberUsageObservations } from './usage-observations';
 import { loadConfig, tenantAccounts } from './config';
@@ -54,6 +55,7 @@ export async function refreshUsage(scope?: Scope): Promise<UsageCache> {
     const snapshot = await readSnapshot(config, scope);
     const cache = slot.cache;
     const accounts = tenantAccounts(config, snapshot.body);
+    const active = activeSessionProviders(snapshot.body);
     const previous = new Map(cache?.results.map(result => [result.account.key, result]) ?? []);
     const results: ProviderUsage[] = accounts.map(account => previous.get(account.key) ?? ({
       account: publicUsageAccount(account, config.server.codex_proxy_management_url),
@@ -66,7 +68,8 @@ export async function refreshUsage(scope?: Scope): Promise<UsageCache> {
         account: publicUsageAccount(account, config.server.codex_proxy_management_url) });
       // Only a used-up Codex account needs the history; read it once per refresh.
       const drain = creditDrainCandidate(result) ? creditDrain(result, await (credits ??= creditSamples(scope))) : null;
-      results[index] = drain ? { ...result, creditDrain: drain } : result;
+      results[index] = { ...result,
+        activeSessions: active.has(account.provider), ...(drain ? { creditDrain: drain } : {}) };
       rememberUsageObservations([...results]);
     };
     const indexed = accounts.map((account, index) => ({ account, index }));

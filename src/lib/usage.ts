@@ -1,3 +1,4 @@
+import type { ResetCredit } from './reset-advisor';
 import type { AccountConfig } from './config';
 import { codexPaysFromCredits, creditDrainSentence, spendingCredits, type CreditDrain } from './codex-credits';
 
@@ -36,6 +37,7 @@ export type ClaudeSpend = {
 };
 
 export type ClaudeUsagePayload = {
+  reset_credits?: ResetCredit[];
   five_hour?: ClaudeLimitWindow | null;
   seven_day?: ClaudeLimitWindow | null;
   limits?: ClaudeLimitEntry[] | null;
@@ -175,6 +177,7 @@ export type ProviderConfig = AccountConfig;
 export type PublicUsageAccount = Pick<AccountConfig, 'key' | 'provider' | 'label' | 'email'> & {
   authOwner?: 'local' | 'cliproxy';
   authManagementUrl?: string;
+  manageUrl?: string;
 };
 
 export type CodexRateWindow = {
@@ -223,6 +226,8 @@ export type CodexUsagePayload = {
   spend_control: CodexSpendControl;
   rate_limit_reached_type: string | null;
   promo: unknown;
+  reset_credits?: ResetCredit[];
+  rate_limit_reset_credits_detail?: { available_count: number; credits: ResetCredit[] };
   rate_limit_reset_credits: {
     available_count: number;
     applicable_available_count: number;
@@ -346,6 +351,7 @@ export type ProviderUsage = {
   proxyAuth?: ProxyAuthEvidence;
   /** Codex only: the used-up account still answers and charges its credits; the burn rate comes from earlier stored observations. */
   creditDrain?: CreditDrain;
+  activeSessions?: boolean;
 };
 
 export function usageUrl(account: ProviderConfig): string {

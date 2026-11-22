@@ -1,5 +1,7 @@
 'use client';
 
+import { accountResetAdvice } from '@/lib/account-reset-advice';
+import { ResetAdvice } from './ResetAdvice';
 import { useState, type FormEvent, type ReactNode } from 'react';
 import type { OverviewUsageGroup, ProductOverview, ProductSubscription } from '@/lib/overview';
 import type { ProviderUsage } from '@/lib/usage';
@@ -143,6 +145,10 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
   const hero = view === 'overview' ? buildLimitsHero({ usage: accounts, registry, last24h: data.usage.last24h, now }) : null;
   return <>
     {hero ? <LimitsHero hero={hero} now={now} subscriptions={subscriptions} onView={onView} notes={guardNotes} /> : null}
+    {view === 'overview' ? accounts.map(account => {
+      const reset = accountResetAdvice(account, accounts, now);
+      return reset ? <ResetAdvice key={account.account.key} reset={reset} label={account.account.label} /> : null;
+    }) : null}
 
     {view === 'details' ? <TileGrid>
       <StatTile label="Active subscriptions" value={<>{data.summary.activeSubscriptionCount}{data.summary.subscriptionCountComplete === false ? '+' : ''}</>} note={data.summary.subscriptionCountComplete ? 'Plans and accounts' : 'Some plan statuses need checking'} onClick={() => onView('subscriptions')} />

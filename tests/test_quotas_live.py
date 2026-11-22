@@ -72,6 +72,18 @@ class QuotasLiveTests(unittest.TestCase):
         self.assertEqual(providers['ollama']['status'], 'ok')
         self.assertIsNone(providers['ollama']['remaining_fraction'])
 
+    def test_codex_reset_credits_deduplicate_aliases_and_skip_stale_details(self):
+        credit = {'id': 'credit', 'status': 'available', 'expires_at': RESET}
+        data = {'rate_limit_reset_credits_detail': {'available_count': 1, 'credits': [credit]}}
+        stale = {'rate_limit_reset_credits_detail': {'available_count': 1, 'credits': [{'id': 'stale'}]}}
+        snapshot = {'codex_usage': {
+            'account': observation(data), 'alias': observation(data),
+            'stale': observation(stale, NOW - timedelta(minutes=11)),
+        }}
+        result = MODULE['provider_quota']('codex', snapshot, NOW)
+        self.assertEqual(result['reset_credits'], [credit])
+        self.assertNotIn('reset_credits', MODULE['provider_quota']('codex', {}, NOW))
+
     def test_stale_or_absent_evidence_is_unknown(self):
         snapshot = {'claude_usage': {'a': observation({'five_hour': {'utilization': 100, 'resets_at': RESET}},
                                                     NOW - timedelta(minutes=11))}}

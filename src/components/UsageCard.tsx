@@ -1,5 +1,7 @@
 'use client';
 
+import { accountResetAdvice } from '@/lib/account-reset-advice';
+import { ResetAdvice } from './ResetAdvice';
 import { Fragment, type ReactNode } from 'react';
 import {
   activeSession,
@@ -204,7 +206,16 @@ function UnknownCard({ result, tz, evidence }: { result: ProviderUsage; tz: stri
   );
 }
 
-export function UsageCard(props: CardProps) {
+export function UsageCard(props: CardProps & { accounts?: ProviderUsage[] }) {
+  const reset = accountResetAdvice(props.result, props.accounts ?? [props.result], props.now);
+  if (!reset?.advice.availableCount && !reset?.history.length) return <ProviderCard {...props} />;
+  return <div>
+    <ProviderCard {...props} />
+    {reset ? <ResetAdvice reset={reset} tz={props.tz} /> : null}
+  </div>;
+}
+
+function ProviderCard(props: CardProps) {
   const evidence = usageEvidence(props.result, props.now);
   switch (props.result.account.provider) {
     case 'kimi':

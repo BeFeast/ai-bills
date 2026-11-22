@@ -186,6 +186,13 @@ ntfy topics from the private config (`config/alerts.example.yml`); with none con
 the process still records state and history. Run it after each collect and once a day
 with `--summary`; `--dry-run` prints the evaluation without side effects.
 
+Set `AI_BILLS_GUARDS_URL` and, when required, `AI_BILLS_GUARDS_TOKEN` in the
+alerts process environment to include Reset Advisor notifications. The app's
+guard report includes fresh account advice and can use measured paid credit
+drain. Alerts fire per account when its verdict changes to `USE_NOW` or
+`EXPIRING`. A `HOLD` verdict clears the edge silently. An unavailable guard
+report leaves the previous edge state on disk.
+
 ## Guards
 
 `ai-bills-guards` relays the app's `/api/guards` verdicts (`stale`, `consistency`, `probe`, `mapping`,
