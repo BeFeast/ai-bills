@@ -70,6 +70,7 @@ describe('GET /api/widget', () => {
     expect(body.accounts[0]).toMatchObject({ state: 'fresh', limiting: { remainingPercent: 60 } });
     expect(body.today).toMatchObject({ date: today });
     expect(Array.isArray(body.models)).toBe(true);
+    expect(body).not.toHaveProperty('t3Summary');
     expect(body.today.byClient.map((row: { name: string }) => row.name)).toEqual(['slava', 'claude-idunn']);
 
     bearer('zk_collector');
@@ -82,6 +83,28 @@ describe('GET /api/widget', () => {
     session('user_owner', 'owner@example.test');
     expect((await GET()).status).toBe(200);
   }, 30_000);
+
+  it('publishes aggregate T3 counts without exposing the session records', async () => {
+    const tenant = await ensureTenant(db, 'widget-sessions');
+    await storeSnapshot(db, tenant.id, JSON.stringify({
+      t3_orchestration: {
+        t3_orchestration: { threads: [
+          { thread: 'thread-a', failover: true, held: { reason: 'busy' }, failed_limit: true },
+          { thread: 'thread-b', status: 'usage_limit' },
+          { thread: 'thread-c', status: 'idle' },
+        ] },
+        failover_mode: 'paused',
+      },
+    }), new Date().toISOString());
+    const issued = await issueDeviceToken(db, tenant.id, 'test-device');
+    bearer(issued.token);
+    const { GET } = await import('../src/app/api/widget/route');
+    const response = await GET();
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.t3Summary).toEqual({ totalThreads: 3, activeFailovers: 1, heldCount: 1, failedLimitCount: 2, autoFailoverMode: 'pause_auto' });
+    expect(body).not.toHaveProperty('t3_orchestration');
+  });
 
   it('keeps a device token out of every other route and out of ingest', async () => {
     const tenant = await ensureTenant(db, 'oleg');

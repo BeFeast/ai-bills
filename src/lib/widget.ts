@@ -1,3 +1,4 @@
+import { summarizeT3State, type T3Summary } from './t3-state';
 import { readWidgetPreferences } from './widget-preferences';
 import { loadConfig } from './config';
 import { accountWindows, LOW_REMAINING_PERCENT, type HeroWindow } from './limits-hero';
@@ -71,6 +72,7 @@ export type WidgetModel = {
   accounts: WidgetModelAccount[];
 };
 export type WidgetPayload = {
+  t3Summary?: T3Summary;
   now: string;
   snapshot: { generatedAt: string | null; receivedAt: string | null; ageSeconds: number | null; stale: boolean; reason: 'no-snapshot' | 'snapshot-age' | null };
   usage: { refreshedAt: string | null; refreshing: boolean; timezone: string };
@@ -261,12 +263,14 @@ export function buildWidgetPayload({ usage, snapshot, now, timezone, staleAfterS
   });
   const today = row(row(body.usage_ledger).today);
   const date = text(today.date);
+  const t3Summary = summarizeT3State(body.t3_orchestration);
   return {
     now: new Date(now).toISOString(),
     snapshot: { generatedAt: text(body.generated) || null, receivedAt: snapshot.version, ageSeconds, stale: reason !== null, reason },
     usage: { refreshedAt: usage.generatedAt, refreshing: usage.refreshing === true, timezone },
     accounts,
     models: widgetModels(usage.accounts, accounts),
+    ...(t3Summary ? { t3Summary } : {}),
     // A snapshot that outlived midnight carries yesterday's "today"; never relabel it as the current day.
     today: date && date === localDate(timezone, new Date(now)) && text(today.period) === 'day' ? { date, byClient: groups(today.by_client) } : null,
   };

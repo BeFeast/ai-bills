@@ -249,3 +249,23 @@ The keys file needs both `MGMT=` and `APIKEY=`. Every request sends `Authorizati
 `managed-admission` enabled holds non-GET management requests from unclassified callers
 (`403 managed_admission_hold/authentication_failed`). Never put the client key in the Bearer
 header: the proxy counts it as a failed management login and bans the address after five.
+
+### Local devctl feed and T3 state
+
+Set `AI_BILLS_QUOTAS_LIVE_PATH` to a file in a directory shared with the local
+devctl process under the same user. The collector replaces the file atomically
+and keeps it private to that user. The version 1 feed contains `providers`
+with per-provider freshness, account observations, and Antigravity groups.
+Missing or expired evidence has status `unknown`. Cursor on-demand spending
+is separate from included usage.
+
+`ai-bill-collect.sh --provider <name>` refreshes only that provider's entry.
+The targeted run does not send a snapshot or collect billing data. Cursor
+reads an optional `AI_BILLS_CURSOR_USAGE_FILE` containing account-keyed
+`{ok, fetched_at, data}` observations in the normalized Cursor usage shape.
+A `cursor_usage` section from the previous local snapshot also works.
+
+Set `AI_BILLS_T3_STATE_FILE` or `AI_BILLS_T3_STATE_CMD` to attach a trusted,
+metadata-only devctl state projection to the snapshot. When both are set, an
+existing file takes precedence. The command runs with the collector's
+permissions and times out after eight seconds.

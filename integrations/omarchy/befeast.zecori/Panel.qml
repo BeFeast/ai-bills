@@ -295,6 +295,10 @@ Panel {
   function heroMeta() {
     if (!payload) return errorText !== "" ? "not reachable" : "loading"
     var parts = []
+    var t3 = payload.t3Summary
+    if (t3 && (t3.heldCount || t3.failedLimitCount || t3.activeFailovers)) {
+      parts.push("T3: " + t3.activeFailovers + " failovers · " + t3.heldCount + " held · " + t3.failedLimitCount + " at limit")
+    }
     if (payload.snapshot && payload.snapshot.generatedAt) parts.push("snapshot " + clock(payload.snapshot.generatedAt))
     if (stale) parts.push(payload.snapshot.reason === "no-snapshot" ? "no snapshot yet" : "stale")
     if (fetchedAtMs > 0) parts.push("read " + agoText(fetchedAtMs))

@@ -88,6 +88,11 @@ defineProvider({
 
     const details = [];
     const trouble = [];
+    const t3 = data.t3Summary;
+    if (t3 && (t3.heldCount || t3.failedLimitCount || t3.activeFailovers)) {
+      trouble.push({ label: "T3 sessions", value: t3.activeFailovers + " failovers",
+        secondaryValue: t3.heldCount + " held · " + t3.failedLimitCount + " at limit" });
+    }
     if (data.snapshot && data.snapshot.stale) {
       trouble.push({ label: "Snapshot", value: data.snapshot.reason === "no-snapshot" ? "none yet" : "stale",
         secondaryValue: finite(data.snapshot.ageSeconds) ? duration(data.snapshot.ageSeconds * 1000) + " old" : null });

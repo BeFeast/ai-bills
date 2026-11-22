@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Publish the local devctl quota feed from collector observations."""
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+PROVIDERS = ('claude', 'codex', 'antigravity', 'cursor', 'meta', 'xai', 'opencode', 'ollama')
+MAX_AGE = 600
+
+
+def obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def rows(value):
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def parse_time(value):
+    if isinstance(value, datetime):
+        return value
+    try:
+        if type(value) in (int, float) or isinstance(value, str) and value.isdecimal():
+            seconds = float(value)
+            return datetime.fromtimestamp(seconds / 1000 if seconds > 1e12 else seconds, timezone.utc)
+        result = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return result.astimezone(timezone.utc) if result.tzinfo else None
+    except (ValueError, AttributeError, OverflowError, OSError):
+        return None
+
+
+def iso(value):
+    return value.isoformat() if value else None
+
+
+def number(value):
+    return value if type(value) in (int, float) and math.isfinite(value) else None
+
+
+def quota(status='unknown', fraction=None, reset=None, observed=None):
+    return {'remaining_fraction': fraction, 'status': status, 'reset_at': iso(reset),
+            'observed_at': iso(observed), 'max_age_seconds': MAX_AGE}
+
+
+def aggregate(entries):
+    usable = [row for row in entries if row['status'] == 'ok']
+    blocked = [row for row in entries if row['status'] in ('cooldown', 'exhausted')]
+    if usable:
+        winner = max(usable, key=lambda row: row['remaining_fraction'] if row['remaining_fraction'] is not None else -1)
+    elif blocked and len(blocked) == len(entries):
+        winner = min(blocked, key=lambda row: parse_time(row['reset_at']) or datetime.max.replace(tzinfo=timezone.utc))
+    else:
+        return quota(observed=max((parse_time(row['observed_at']) for row in entries if row['observed_at']), default=None))
+    return {key: winner[key] for key in quota()}
+
+
+def limiting(windows, now, observed):
+    valid = []
+    for percent, reset_at in windows:
+        used = number(percent)
+        reset = parse_time(reset_at)
+        if used is not None and 0 <= used <= 100 and (not reset_at or reset and reset > now):
+            valid.append(((100 - used) / 100, reset))
+    if not valid:
+        return quota(observed=observed)
+    remaining = min(fraction for fraction, _ in valid)
+    resets = [reset for fraction, reset in valid if fraction == remaining and reset]
+    # An account with several exhausted windows recovers once all have reset.
+    return quota('ok' if remaining > 0 else 'exhausted', remaining, max(resets, default=None), observed)
+
+
+def cooldown(until, now, observed):
+    reset = parse_time(until)
+    return quota('cooldown', 0, reset, observed) if reset and reset > now else None
+
+
+def credential_cooldown(auth, now, observed):
+    retries = []
+    for item in rows(auth.get('cooldowns')):
+        if item.get('model_key') or item.get('scope') == 'model':
+            continue
+        reason = str(item.get('reason') or '')
+        if not reason or re.search(r'quota|rate|limit|exhaust|capacity|429', reason, re.I):
+            retries.append(parse_time(item.get('retry_at')))
+    return cooldown(max((retry for retry in retries if retry), default=None), now, observed)
+
+
+def cursor_windows(data):
+    period = obj(data.get('currentPeriod'))
+    plan = obj(period.get('planUsage'))
+    used = number(plan.get('totalPercentUsed'))
+    limit = number(plan.get('limit'))
+    if used is None and limit and limit > 0:
+        spent = number(plan.get('used'))
+        left = number(plan.get('remaining'))
+        if spent is not None or left is not None:
+            used = min(100, max(0, (spent if spent is not None else limit - left) * 100 / limit))
+    if used is not None and data.get('billingModel') != 'request_count':
+        return [(used, period.get('billingCycleEnd'))]
+    legacy = obj(data.get('legacyUsage'))
+    model = obj(legacy.get('gpt-4'))
+    used, limit = number(model.get('numRequests')), number(model.get('maxRequestUsage'))
+    start = parse_time(legacy.get('startOfMonth'))
+    reset = None if start is None else start.replace(year=start.year + (start.month == 12), month=start.month % 12 + 1, day=1)
+    return [(min(100, used * 100 / limit), iso(reset))] if used is not None and limit and limit > 0 else []
+
+
+def account_quota(provider, data, now, observed):
+    if provider == 'claude':
+        windows = [(w.get('utilization'), w.get('resets_at')) for key in ('five_hour', 'seven_day') if (w := obj(data.get(key)))]
+    elif provider == 'codex':
+        limits = obj(data.get('rate_limit'))
+        windows = [(w.get('used_percent'), w.get('reset_at')) for key in ('primary_window', 'secondary_window') if (w := obj(limits.get(key)))]
+    elif provider == 'meta':
+        current = credential_cooldown(data, now, observed)
+        if current:
+            return current
+        subs = obj(data.get('subs_usage'))
+        windows = [(w.get('used_percent'), w.get('resets_at')) for key in ('window', 'weekly') if (w := obj(subs.get(key)))]
+        if not windows and data.get('status_mode') == 'active':
+            return quota('ok', None, None, observed)
+    elif provider == 'xai':
+        windows = [(data.get('credit_usage_percent'), obj(data.get('current_period')).get('end'))]
+    else:
+        windows = cursor_windows(data)
+    return limiting(windows, now, observed)
+
+
+def antigravity_group(group, now, observed):
+    current = cooldown(group.get('cooldown_until'), now, observed)
+    if current:
+        return current
+    windows = []
+    for bucket in rows(group.get('buckets')):
+        current = cooldown(bucket.get('cooldown_until'), now, observed)
+        if current:
+            return current
+        fraction = number(bucket.get('remaining_fraction'))
+        remaining = fraction * 100 if fraction is not None else number(bucket.get('remaining_percent'))
+        used = 100 - remaining if remaining is not None else bucket.get('used_percent')
+        windows.append((used, bucket.get('resets_at')))
+    return limiting(windows, now, observed)
+
+
+def account_row(identity, label, value):
+    return {'id': identity, 'label': label, **value}
+
+
+def provider_quota(provider, snapshot, now):
+    accounts, groups = [], {}
+    on_demand = {}
+    if provider in ('opencode', 'ollama'):
+        for index, auth in enumerate(rows(snapshot.get('proxy_auths'))):
+            kind = str(auth.get('provider') or auth.get('type') or '').lower()
+            if kind not in (provider, f'{provider}-cloud', f'{provider}-zen') or auth.get('disabled'):
+                continue
+            identity = hashlib.sha256(str(auth.get('name') or auth.get('email') or index).encode()).hexdigest()[:24]
+            value = credential_cooldown(auth, now, now)
+            if value is None:
+                unavailable = auth.get('unavailable') or auth.get('status') not in (None, 'active')
+                value = quota('unknown' if unavailable else 'ok', observed=now)
+            accounts.append(account_row(identity, f'{provider} account {len(accounts) + 1}', value))
+    else:
+        for identity, entry in obj(snapshot.get(provider + '_usage')).items():
+            entry = obj(entry)
+            observed = parse_time(entry.get('fetched_at'))
+            data = obj(entry.get('data'))
+            value = quota(observed=observed)
+            if entry.get('ok') and observed and 0 <= (now - observed).total_seconds() <= MAX_AGE:
+                if provider == 'antigravity':
+                    account_groups = []
+                    for group in rows(data.get('groups')):
+                        key = group.get('key')
+                        if isinstance(key, str) and key:
+                            projected = antigravity_group(group, now, observed)
+                            groups.setdefault(key, []).append(projected)
+                            account_groups.append(projected)
+                    value = aggregate(account_groups)
+                else:
+                    value = account_quota(provider, data, now, observed)
+                    if provider == 'cursor':
+                        payg = obj(data.get('onDemand'))
+                        if payg:
+                            on_demand[identity] = {key: payg[key] for key in ('used', 'limit', 'remaining')
+                                                   if number(payg.get(key)) is not None}
+                            if isinstance(payg.get('enabled'), bool):
+                                on_demand[identity]['enabled'] = payg['enabled']
+            label = entry.get('label')
+            accounts.append(account_row(identity, label if isinstance(label, str) else f'{provider} account {len(accounts) + 1}', value))
+
+    result = {**aggregate(accounts), 'accounts': accounts}
+    if provider == 'antigravity':
+        result['groups'] = {key: aggregate(entries) for key, entries in groups.items()}
+    if provider == 'cursor':
+        result['on_demand'] = on_demand
+    return result
+
+
+def read_object(path):
+    try:
+        return obj(json.loads(Path(path).read_text())) if path else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def publish(path, snapshot, provider=None, now=None):
+    now = now or datetime.now(timezone.utc)
+    path = Path(path)
+    with path.with_name(path.name + '.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = read_object(path)
+        previous_providers = obj(previous.get('providers')) if previous.get('schema_version') == 1 else {}
+        providers = {name: previous_providers.get(name, quota()) for name in PROVIDERS} if provider else {}
+        for name in (provider,) if provider else PROVIDERS:
+            providers[name] = provider_quota(name, snapshot, now)
+        payload = {'schema_version': 1, 'generated_at': now.isoformat(), 'providers': providers}
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as output:
+                temporary = Path(output.name)
+                json.dump(payload, output, allow_nan=False)
+                output.write('\n')
+            os.replace(temporary, path)
+        finally:
+            if temporary:
+                temporary.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('path')
+    parser.add_argument('--provider', choices=PROVIDERS)
+    args = parser.parse_args()
+    snapshot = json.load(sys.stdin)
+    cursor = read_object(os.environ.get('AI_BILLS_CURSOR_USAGE_FILE'))
+    if cursor:
+        snapshot['cursor_usage'] = cursor.get('cursor_usage', cursor)
+    elif 'cursor_usage' not in snapshot or not snapshot['cursor_usage']:
+        snapshot['cursor_usage'] = read_object(os.environ.get('AI_BILLS_PREVIOUS_SNAPSHOT')).get('cursor_usage', {})
+    publish(args.path, snapshot, args.provider)
+
+
+if __name__ == '__main__':
+    main()

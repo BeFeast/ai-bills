@@ -177,3 +177,12 @@ operation; preserve existing profiles and their sign-in state. Configure quota
 collector `cdp_profile_id`/`cdp_http` consistently in the private account rows when
 those collectors use the same browser. This change does not alter collector
 scheduling or the lifecycle owner's concurrency policy.
+
+### Sessions & Failover
+
+Set `DEVCTL_CONTROL_URL` on the dashboard server to the base URL of devctl's
+control service and `DEVCTL_CONTROL_TOKEN` to its bearer token. With Clerk
+authentication enabled, admins of the default tenant can use Sessions &
+Failover. The server proxies only the four devctl control operations and adds
+the bearer credential upstream. The dashboard uses the collector snapshot
+for read-only state when the configured live service is unavailable.

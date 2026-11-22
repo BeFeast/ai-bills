@@ -1,0 +1,42 @@
+.section, .card {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.card {
+  padding: 16px;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.row > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.card select, .section select {
+  width: 100%;
+  text-overflow: ellipsis;
+}
+
+.selections {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+  margin: 0;
+}
+
+.selections dt {
+  color: var(--muted);
+}
+
+.selections dd {
+  margin: 0;
+}

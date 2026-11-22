@@ -208,6 +208,7 @@ def sanitize_quota_summary(raw, cooldowns, now):
                 'bucket_id': bucket_id or f'{group_key}-{window}',
                 'window': window,
                 'display_name': b_display or ('Five Hour Limit Remaining' if window == '5h' else 'Weekly Limit Remaining'),
+                'remaining_fraction': max(0.0, min(1.0, frac)) if frac is not None else None,
                 'remaining_percent': rem_pct,
                 'used_percent': used_pct,
                 'resets_at': reset.isoformat() if reset else None,
