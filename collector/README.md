@@ -170,6 +170,37 @@ records; these travel with the snapshot and survive later collection. Explicit
 `[[subscriptions]]` in app config override source records for that provider.
 Unknown renewal dates stay null; quota reset times are never renewal dates.
 
+### Railway subscription
+
+[The Railway row](../config/subscriptions.railway.json) uses the existing subscription JSON
+format. Add its single record to the private array selected by `AI_BILLS_SUBSCRIPTIONS_FILE`,
+or point that variable at the supplied file if Railway is the only record. The account's
+monthly price and renewal date are unknown. The row links to Railway sign in and workspace
+billing. Update the existing row when the account's billing page confirms those values.
+
+## Vast.ai prepaid GPU credit
+
+The scheduled `ai-bill-collect.sh` passes `VAST_API_KEY` from the existing Infisical external
+project (`prod`, `/ai/gpu-providers`) to `ai-vast-balance` over stdin. The collector uses
+read-only GETs for the current user's `credit` and the paginated v1 instance list. The
+normal snapshot includes both observations for the app's guards and billing dashboard. The legacy `vast.credit`
+field remains available.
+
+The collector keeps up to 24 hours of credit samples in
+`${XDG_STATE_HOME:-$HOME/.local/state}/ai-bills/vast-credit.json` under the collector user.
+`AI_BILLS_VAST_HISTORY_FILE` can select another writable state path. The burn estimate
+uses observed credit drops divided by elapsed time, including flat intervals and skipping
+intervals where the balance rises. It needs at least one hour of usable observations. Days
+left is the current credit divided by positive estimated daily burn. A top up that occurs
+between observations can mask usage. The rate and runway are estimates from balance
+observations.
+
+The dashboard shows each running instance's ID, label, GPU, current rate and uptime.
+Uptime uses `uptime_mins` when available and falls back to time since `start_date`. Accrued
+cost is estimated as uptime times current hourly rate. Rate changes, pauses and other
+charges can make it differ from invoiced spend. A successful empty instance list means
+no running instances.
+
 ## Alerts
 
 `ai-bills-alerts` turns the snapshot into edge-triggered notifications without a
@@ -178,13 +209,13 @@ provider. Rules (thresholds match the dashboard): remaining allowance on the lim
 window per Claude/Codex account (warn below 25 % left, bad below 10 % or exhausted),
 HTTP 429 counts in the rolling 24h window, failed or stale sources including the
 snapshot itself, subscriptions renewing or ending within a few days, and the OpenRouter
-prepaid balance. A condition is notified once when it enters a non-ok state or
-escalates and once when it recovers. Per-condition state lives in the state directory,
+prepaid balance. A condition is notified once when it enters a non-ok state or escalates
+and once when it recovers. Per-condition state lives in the state directory,
 history in `alerts-YYYY-MM.jsonl`, and `alerts.json` is included in the next snapshot
 under `alerts` so the dashboard shows current conditions and recent events. Delivery is
 ntfy topics from the private config (`config/alerts.example.yml`); with none configured
-the process still records state and history. Run it after each collect and once a day
-with `--summary`; `--dry-run` prints the evaluation without side effects.
+the process still records state and history. Deployments that use this standalone ntfy
+runner can run it after each collect and once a day with `--summary`; `--dry-run` prints the evaluation without side effects.
 
 Set `AI_BILLS_GUARDS_URL` and, when required, `AI_BILLS_GUARDS_TOKEN` in the
 alerts process environment to include Reset Advisor notifications. The app's
@@ -196,16 +227,32 @@ report leaves the previous edge state on disk.
 ## Guards
 
 `ai-bills-guards` relays the app's `/api/guards` verdicts (`stale`, `consistency`, `probe`, `mapping`,
-`credits`) to Uptime Kuma push monitors, so a failing guard pages without anyone opening the dashboard.
+`credits`, `vast_balance`, `vast_instances`) to Uptime Kuma push monitors, so a failing guard pages without anyone opening the dashboard.
 Configure `AI_BILLS_GUARDS_URL`, optionally `AI_BILLS_GUARDS_TOKEN` (bearer), and the push
 URLs `AI_BILLS_KUMA_PUSH_STALE`, `AI_BILLS_KUMA_PUSH_CONSISTENCY`, `AI_BILLS_KUMA_PUSH_PROBE`, `AI_BILLS_KUMA_PUSH_MAPPING`,
-`AI_BILLS_KUMA_PUSH_CREDITS` (an unset one is skipped; set a new one only after the app that reports
+`AI_BILLS_KUMA_PUSH_CREDITS`, `AI_BILLS_KUMA_PUSH_VAST_BALANCE` and
+`AI_BILLS_KUMA_PUSH_VAST_INSTANCES` (an unset one is skipped; set a new one only after the app that reports
 the guard is deployed, or its monitor reads "guard missing"); `AI_BILLS_GUARDS_ENV_FILE` names a private `KEY=VALUE` file read
 without shell evaluation, explicit environment winning. Each push sets `status=up|down` and
 `msg` (200 chars), replacing those parameters if the copied push URL already has them. An
 unreadable endpoint pushes `down` to every monitor; a missing guard pushes `down`. Push
-failures are logged without URLs or tokens and the exit status stays 0. Schedule it like the
-alerts, after each collect.
+failures are logged without URLs or tokens and the exit status stays 0. Run the relay
+after snapshot delivery.
+
+Vast.ai uses two Uptime Kuma monitors of type **Push**. Set their URLs in the private relay
+environment after the app exposes the new guards and the collector delivers its first Vast.ai
+observation.
+
+| Kuma monitor name | Relay environment variable |
+|---|---|
+| Zecori Vast.ai prepaid credit | `AI_BILLS_KUMA_PUSH_VAST_BALANCE` |
+| Zecori Vast.ai instance uptime | `AI_BILLS_KUMA_PUSH_VAST_INSTANCES` |
+
+Set `min_balance_usd` (default 5) and `max_instance_hours` (default 3) in the app's
+`[guards.vast]` config to override the thresholds. Low credit and overdue uptime each push
+`down` to their own monitor. Invalid, failed or stale observations also push `down` for
+the affected guard. A fresh balance at or above the threshold and a fresh list with no
+overdue instances return the respective guards to `up`. `ai-bills-alerts` has no role in these two monitors.
 
 ## Portable partner collector
 

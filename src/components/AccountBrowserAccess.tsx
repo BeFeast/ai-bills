@@ -117,7 +117,8 @@ export function AccountBrowserAccess({ subscription, account, children, showEntr
     {children}
   </div>;
   const links = subscription?.manageUrl || subscription?.loginUrl || (showEntranceLink && hasBrowserAccess) ? <div className="access__links">
-    {subscription?.manageUrl || subscription?.loginUrl ? <a className="access__link" href={subscription.manageUrl || subscription.loginUrl!} target="_blank" rel="noreferrer" title={`Opens the provider website in your current browser. Check which account is signed in: ${label}.`}>Provider website ↗</a> : null}
+    {subscription?.manageUrl ? <a className="access__link" href={subscription.manageUrl} target="_blank" rel="noreferrer" title={`Opens provider settings in your current browser. Check which account is signed in: ${label}.`}>Provider settings ↗</a> : null}
+    {subscription?.loginUrl && subscription.loginUrl !== subscription.manageUrl ? <a className="access__link" href={subscription.loginUrl} target="_blank" rel="noreferrer">Provider sign in ↗</a> : null}
     {showEntranceLink && hasBrowserAccess ? <a className="access__link" href={`/account-browser?${new URLSearchParams(selector).toString()}`} title="Bookmark this entrance to start the browser when needed">Bookmark browser access</a> : null}
   </div> : null;
   // An expired lease cannot be extended or closed any more: offer to open the browser again instead.

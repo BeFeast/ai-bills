@@ -1,0 +1,16 @@
+[
+  {
+    "id": "railway",
+    "provider": "Railway",
+    "label": "Railway",
+    "status": "active",
+    "amount": null,
+    "currency": "USD",
+    "period": "month",
+    "renews_at": null,
+    "login_url": "https://railway.com/login",
+    "manage_url": "https://railway.com/workspace/billing",
+    "cost_evidence": "unknown",
+    "source_note": "Account price and renewal date unverified"
+  }
+]

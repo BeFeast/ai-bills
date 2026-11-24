@@ -2,7 +2,7 @@
 """Report the app's guard verdicts to Uptime Kuma push monitors.
 
 The app computes each guard (stale quota, cross-source consistency, model probe, configured
-quota links, Codex credits spent while another account has room) from what it already
+quota links, Codex credits and Vast.ai credit/uptime) from what it already
 holds; this process only relays them, so the monitor goes red without anyone opening the
 dashboard. A guards endpoint that cannot be read is itself a failure:
 every configured monitor is pushed `down`, never left silent until Kuma's own timeout.
@@ -18,7 +18,8 @@ from urllib.request import Request, urlopen
 
 GUARDS = (('stale', 'AI_BILLS_KUMA_PUSH_STALE'), ('consistency', 'AI_BILLS_KUMA_PUSH_CONSISTENCY'),
           ('probe', 'AI_BILLS_KUMA_PUSH_PROBE'), ('mapping', 'AI_BILLS_KUMA_PUSH_MAPPING'),
-          ('credits', 'AI_BILLS_KUMA_PUSH_CREDITS'))
+          ('credits', 'AI_BILLS_KUMA_PUSH_CREDITS'),
+          ('vast_balance', 'AI_BILLS_KUMA_PUSH_VAST_BALANCE'), ('vast_instances', 'AI_BILLS_KUMA_PUSH_VAST_INSTANCES'))
 MESSAGE_LIMIT = 200
 
 

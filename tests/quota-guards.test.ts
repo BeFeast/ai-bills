@@ -151,3 +151,52 @@ describe('quota guards', () => {
     expect(buildGuardsReport({ accounts: [], checks: [], now, snapshot: {} }).guards.probe.status).toBe('down');
   });
 });
+
+describe('Vast.ai guards', () => {
+  const credits = { ok: true, observedAt: at(2), balanceUsd: 4.5 };
+  const instances = { ok: true, observedAt: at(3), running: [
+    { id: 321, uptimeSeconds: 4 * 3600 },
+    { id: 322, uptimeSeconds: 3 * 3600 },
+    { id: 323, uptimeSeconds: 5 * 3600 },
+  ] };
+  const report = (vast: unknown, config?: Parameters<typeof buildGuardsReport>[0]['config']) =>
+    buildGuardsReport({ accounts: [], checks: [], now, snapshot: { vast }, config });
+
+  it('reports low balance separately from overdue instances and recovers on fresh data', () => {
+    const down = report({ credits, instances });
+    expect(down.guards.vast_balance).toEqual({
+      status: 'down', lastRunAt: at(2), message: 'Vast.ai prepaid credit $4.50 (minimum $5.00)',
+    });
+    expect(down.guards.vast_instances).toEqual({
+      status: 'down', lastRunAt: at(3), message: 'Vast.ai: 2 over 3 h: #323 (5.00 h), #321 (4.00 h)',
+    });
+    expect(pageGuardsDown(down).map(([name]) => name)).toEqual(expect.arrayContaining(['vast_balance', 'vast_instances']));
+
+    const up = report({ credits: { ...credits, balanceUsd: 5 }, instances: { ...instances, running: [] } });
+    expect(up.guards.vast_balance?.status).toBe('up');
+    expect(up.guards.vast_instances?.status).toBe('up');
+  });
+
+  it('uses configured thresholds and permits values exactly at each limit', () => {
+    const config = { accounts: [], guards: { vast: { min_balance_usd: 4.5, max_instance_hours: 5 } } };
+    const { guards } = report({ credits, instances }, config);
+    expect(guards.vast_balance?.status).toBe('up');
+    expect(guards.vast_instances).toMatchObject({ status: 'up', message: 'Vast.ai: 3 running, none over 5 h' });
+  });
+
+  it('reports missing or stale evidence without treating it as a healthy observation', () => {
+    const stale = report({ credits: { ...credits, observedAt: at(21) }, instances: { ok: false, observedAt: at(1) } });
+    expect(stale.guards.vast_balance).toMatchObject({ status: 'down', message: expect.stringContaining('stale') });
+    expect(stale.guards.vast_instances).toMatchObject({ status: 'down', message: expect.stringContaining('unavailable') });
+    const partial = report({ credits: { ...credits, balanceUsd: 10 }, instances: { ...instances, running: [{ id: 321, uptimeSeconds: null }] } });
+    expect(partial.guards.vast_balance?.status).toBe('up');
+    expect(partial.guards.vast_instances).toMatchObject({ status: 'down', message: 'Vast.ai uptime unavailable for 1 running instance(s)' });
+
+    const legacy = report({ credit: 9 });
+    expect(legacy.guards.vast_balance).toBeUndefined();
+    expect(legacy.guards.vast_instances).toBeUndefined();
+    const expected = report(undefined, { accounts: [], guards: { vast: {} } });
+    expect(expected.guards.vast_balance?.status).toBe('down');
+    expect(expected.guards.vast_instances?.status).toBe('down');
+  });
+});

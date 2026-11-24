@@ -26,8 +26,8 @@ export async function GET() {
       snapshot.diagnostics.push({ level: 'warn', source: source.id, message: source.message });
     }
 
-    // Live provider balances override the (possibly stale) snapshot balances.
-    const live = await fetchLiveBalances();
+    // The enriched Vast observation keeps the balance, projection, and alerts on the same source.
+    const live = await fetchLiveBalances({ includeVast: !snapshot.vast });
     if (live.runpod && live.runpod.balanceUsd !== null) {
       upsertBalance(snapshot, 'RunPod', { balanceUsd: live.runpod.balanceUsd, spendPerHr: live.runpod.spendPerHr });
     }

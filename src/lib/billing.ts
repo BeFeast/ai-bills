@@ -14,6 +14,22 @@ export type BillingBalance = {
   sparkline?: Sparkline;
 };
 
+export type BillingVast = {
+  creditObservedAt: string | null;
+  burnUsdPerDay: Money;
+  daysLeft: number | null;
+  instancesObservedAt: string | null;
+  running: {
+    id: number;
+    label: string | null;
+    gpu: string | null;
+    gpuCount: number | null;
+    rateUsdPerHour: Money;
+    uptimeSeconds: number | null;
+    estimatedCostUsd: Money;
+  }[] | null;
+};
+
 export type BillingSubscription = {
   provider: string;
   plan: string;
@@ -107,6 +123,7 @@ export type BillingSnapshot = {
   summary: BillingSummary;
   lights: BillingLight[];
   balances: BillingBalance[];
+  vast?: BillingVast;
   subscriptions: BillingSubscription[];
   oauthHealth: BillingOAuthHealth[];
   upstreamUsage: BillingUpstreamUsage[];
@@ -175,6 +192,9 @@ export function normalizeMaestroSnapshot(rawInput: unknown, source = 'maestro'):
 
   const runpodRaw = asRecord(raw.runpod);
   const vastRaw = asRecord(raw.vast);
+  const vastCredits = asRecord(vastRaw?.credits);
+  const vastInstances = asRecord(vastRaw?.instances);
+  const vast = vastCredits || vastInstances ? normalizeVast(vastCredits, vastInstances) : undefined;
   const balances: BillingBalance[] = [];
   if (runpodRaw) {
     balances.push({
@@ -186,7 +206,9 @@ export function normalizeMaestroSnapshot(rawInput: unknown, source = 'maestro'):
   if (vastRaw) {
     balances.push({
       provider: 'Vast.ai',
-      balanceUsd: money(firstValue(vastRaw.credit, vastRaw.balanceUsd, vastRaw.balance)),
+      balanceUsd: vastCredits
+        ? vastCredits.ok === true ? money(vastCredits.balanceUsd) : null
+        : money(firstValue(vastRaw.credit, vastRaw.balanceUsd, vastRaw.balance)),
     });
   }
 
@@ -227,6 +249,7 @@ export function normalizeMaestroSnapshot(rawInput: unknown, source = 'maestro'):
 
   const lights = normalizeLights(firstArray(raw.lights, raw.statusLights, raw.status));
   const diagnostics = normalizeDiagnostics(firstArray(raw.diagnostics, raw.validation, raw.warnings));
+  if (vastCredits && vastCredits.ok !== true) diagnostics.push({ level: 'warn', message: 'Vast.ai credit observation unavailable', source: 'vast-credits' });
   appendQualityDiagnostics(diagnostics, { meteredSpendTodayUsd, upstreamUsage });
   return {
     ok: true,
@@ -242,6 +265,7 @@ export function normalizeMaestroSnapshot(rawInput: unknown, source = 'maestro'):
     ledger: parseLedger(raw.usage_ledger),
     lights,
     balances,
+    ...(vast ? { vast } : {}),
     subscriptions,
     oauthHealth,
     upstreamUsage,
@@ -328,6 +352,29 @@ function looksLikeMaestroSnapshot(raw: unknown): boolean {
     || Array.isArray(r.proxy_auths)
     || Array.isArray(r.maestro_cost_today)
     || (typeof r.generated === 'string' && Array.isArray(r.providers));
+}
+
+function normalizeVast(credits: Record<string, unknown> | null, instances: Record<string, unknown> | null): BillingVast {
+  const available = instances?.ok === true && Array.isArray(instances.running);
+  return {
+    creditObservedAt: credits?.ok === true ? optionalText(credits.observedAt) : null,
+    burnUsdPerDay: credits?.ok === true ? money(credits.burnUsdPerDay) : null,
+    daysLeft: credits?.ok === true ? money(credits.daysLeft) : null,
+    instancesObservedAt: available ? optionalText(instances.observedAt) : null,
+    running: available ? firstArray(instances.running).flatMap((value) => {
+      const entry = asRecord(value);
+      const id = entry?.id;
+      return entry && typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? [{
+        id,
+        label: optionalText(entry.label),
+        gpu: optionalText(entry.gpu),
+        gpuCount: money(entry.gpuCount),
+        rateUsdPerHour: money(entry.rateUsdPerHour),
+        uptimeSeconds: money(entry.uptimeSeconds),
+        estimatedCostUsd: money(entry.estimatedCostUsd),
+      }] : [];
+    }) : null,
+  };
 }
 
 function normalizeSubscriptions(rows: unknown[]): BillingSubscription[] {

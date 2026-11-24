@@ -35,6 +35,8 @@ export type AccountConfig = {
   quota_snapshot_key?: string;
 };
 
+export type VastGuardConfig = { min_balance_usd?: number; max_instance_hours?: number };
+
 export type AppConfig = {
   server: {
     port: number;
@@ -54,6 +56,7 @@ export type AppConfig = {
   /** Legacy block: tolerated in existing config files, no longer read (tenancy phase 5 — the database is the store). */
   billing: Record<string, unknown>;
   accounts: AccountConfig[];
+  guards?: { vast?: VastGuardConfig };
   accounting?: AccountingConfig;
   subscriptions?: SubscriptionConfig[];
   account_browsers?: AccountBrowserConfig[];
@@ -127,11 +130,12 @@ export function loadConfig(path = configPath()): AppConfig {
   const billing = { ...DEFAULTS.billing, ...(raw.billing as object | undefined) };
   const secrets = (raw.secrets ?? {}) as Record<string, SecretRef>;
   const accounts = Array.isArray(raw.accounts) ? (raw.accounts as AccountConfig[]) : [];
+  const guards = raw.guards as AppConfig['guards'];
   const accounting = raw.accounting as AccountingConfig | undefined;
   const subscriptions = Array.isArray(raw.subscriptions) ? raw.subscriptions as SubscriptionConfig[] : [];
   const account_browsers = Array.isArray(raw.account_browsers) ? raw.account_browsers as AccountBrowserConfig[] : [];
   const proxy_management = raw.proxy_management && typeof raw.proxy_management === 'object' ? raw.proxy_management as AppConfig['proxy_management'] : undefined;
-  cached = { server, infisical, billing, secrets, accounts, accounting, subscriptions, account_browsers, ...(proxy_management ? { proxy_management } : {}) };
+  cached = { server, infisical, billing, secrets, accounts, ...(guards ? { guards } : {}), accounting, subscriptions, account_browsers, ...(proxy_management ? { proxy_management } : {}) };
   return cached;
 }
 

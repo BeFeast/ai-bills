@@ -1,6 +1,6 @@
 import { accountResetAdvice } from './account-reset-advice';
 import type { ResetAdvice } from './reset-advisor';
-import { loadConfig, tenantAccounts, type AppConfig } from './config';
+import { loadConfig, tenantAccounts, type AppConfig, type VastGuardConfig } from './config';
 import { quotaEntry } from './snapshot-keys';
 import { consistencyChecks, CHECK_INTERVAL_MS, type AccountCheck } from './quota-consistency';
 import { readSnapshot, type Scope } from './storage';
@@ -11,7 +11,7 @@ import { accountWindows } from './limits-hero';
 import { codexUsedUp, compactCredits, spendingCredits } from './codex-credits';
 
 /**
- * Five guards against a quota display that silently stops telling the truth, or money spent that need not be. Each one
+ * Guards against a quota display that silently stops telling the truth, or money spent that need not be. Each one
  * is a plain up/down with a message, so an external push monitor can relay it and deduplicate transitions:
  * - stale: an account had no usable quota observation from any source for longer than one Claude session window;
  * - consistency: the proxy and the website disagreed on consecutive cross-checks (see quota-consistency);
@@ -24,14 +24,18 @@ import { codexUsedUp, compactCredits, spendingCredits } from './codex-credits';
  * - credits: a Codex account pays from its credit balance (window used up, balance falling) while another Codex account
  *   still has room. Codex answers instead of refusing, so the proxy never fails over on its own. Spending when every
  *   account is out is the expected fallback: the card says so and the guard stays up.
+ * - vast_balance and vast_instances: the prepaid credit is low or a GPU instance has been running too long.
  */
 export type GuardStatus = 'up' | 'down';
 export type Guard = { status: GuardStatus; message: string; lastRunAt: string | null };
 export type ProbeModel = { model: string; outcome: string; http_status: number | null; retried?: boolean; message?: string };
+type VastGuards = Partial<Record<'vast_balance' | 'vast_instances', Guard>>;
+type GuardsConfig = Pick<AppConfig, 'accounts' | 'account_browsers' | 'accounting' | 'guards'>;
+
 export type GuardsReport = {
   generatedAt: string;
   resetAdvice: { accountKey: string; label: string; advice: ResetAdvice }[];
-  guards: { stale: Guard; consistency: Guard; probe: Guard; mapping: Guard; credits: Guard };
+  guards: { stale: Guard; consistency: Guard; probe: Guard; mapping: Guard; credits: Guard } & VastGuards;
   /** Codex accounts paying from credits right now, with the burn rate when earlier balances were stored. */
   credits: { accountKey: string; balance: number | null; perHour: number | null; manualResets: number }[];
   mapping: { subject: string; problem: string }[];
@@ -53,6 +57,8 @@ export type GuardsReport = {
 const PROBE_MAX_AGE_MS = 26 * 3600_000;
 /** A check older than three intervals means the checker stopped running for the account. */
 const CHECK_MAX_AGE_MS = 3 * CHECK_INTERVAL_MS;
+/** The billing collector runs every five minutes. */
+const VAST_MAX_AGE_MS = 20 * 60_000;
 
 const row = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const text = (value: unknown): string | null => typeof value === 'string' && value ? value : null;
@@ -218,7 +224,58 @@ function creditsGuard(accounts: ProviderUsage[], now: number): { guard: Guard; c
   return { credits, guard: { status: 'up', lastRunAt, message: `${spending.map(spend).join('; ')}; no other Codex account has room${note}` } };
 }
 
-export function buildGuardsReport({ accounts, checks, snapshot, now, config }: { accounts: ProviderUsage[]; checks: AccountCheck[]; snapshot: unknown; now: number; config?: Pick<AppConfig, 'accounts' | 'account_browsers' | 'accounting'> }): GuardsReport {
+function vastGuards(snapshot: unknown, now: number, config?: VastGuardConfig): VastGuards {
+  const vast = row(row(snapshot).vast);
+  // Partner and legacy snapshots do not carry Vast guard evidence.
+  if (!config && !('credits' in vast) && !('instances' in vast)) return {};
+
+  const finite = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const threshold = (value: unknown, fallback: number) => Math.max(0, finite(value) ?? fallback);
+  const minBalance = threshold(config?.min_balance_usd, 5);
+  const maxHours = threshold(config?.max_instance_hours, 3);
+  const evaluate = (observation: unknown, subject: string, check: (entry: Record<string, unknown>) => Pick<Guard, 'status' | 'message'>): Guard => {
+    const entry = row(observation);
+    const lastRunAt = text(entry.observedAt);
+    const observedAt = time(lastRunAt);
+    if (entry.ok !== true || observedAt === null || observedAt > now + 60_000) {
+      return { status: 'down', message: `Vast.ai ${subject} observation unavailable`, lastRunAt };
+    }
+    if (now - observedAt > VAST_MAX_AGE_MS) {
+      return { status: 'down', message: `Vast.ai ${subject} observation stale (last ${clock(lastRunAt)})`, lastRunAt };
+    }
+    return { ...check(entry), lastRunAt };
+  };
+  return {
+    vast_balance: evaluate(vast.credits, 'credit', (entry) => {
+      const balance = finite(entry.balanceUsd);
+      if (balance === null) return { status: 'down', message: 'Vast.ai prepaid credit unavailable' };
+      return {
+        status: balance < minBalance ? 'down' : 'up',
+        message: `Vast.ai prepaid credit $${balance.toFixed(2)} (minimum $${minBalance.toFixed(2)})`,
+      };
+    }),
+    vast_instances: evaluate(vast.instances, 'instance list', (entry) => {
+      if (!Array.isArray(entry.running)) return { status: 'down', message: 'Vast.ai running instance list unavailable' };
+      const measured = entry.running.flatMap((value) => {
+        const instance = row(value);
+        const id = instance.id;
+        const seconds = finite(instance.uptimeSeconds);
+        return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 && seconds !== null && seconds >= 0
+          ? [{ id, hours: seconds / 3600 }] : [];
+      });
+      const overdue = measured.filter(({ hours }) => hours > maxHours).sort((a, b) => b.hours - a.hours);
+      if (overdue.length) return {
+        status: 'down',
+        message: `Vast.ai: ${overdue.length} over ${maxHours} h: ${overdue.map(({ id, hours }) => `#${id} (${hours.toFixed(2)} h)`).join(', ')}`,
+      };
+      const unknown = entry.running.length - measured.length;
+      if (unknown) return { status: 'down', message: `Vast.ai uptime unavailable for ${unknown} running instance(s)` };
+      return { status: 'up', message: `Vast.ai: ${measured.length} running, none over ${maxHours} h` };
+    }),
+  };
+}
+
+export function buildGuardsReport({ accounts, checks, snapshot, now, config }: { accounts: ProviderUsage[]; checks: AccountCheck[]; snapshot: unknown; now: number; config?: GuardsConfig }): GuardsReport {
   const { guard: stale, stale: staleAccounts } = staleGuard(accounts, now);
   const { guard: probe, probe: probeReport } = probeGuard(snapshot, now);
   const { problems: mapping, skipped: mappingSkipped } = config ? mappingCheck(config, snapshot) : { problems: [], skipped: [] };
@@ -228,7 +285,7 @@ export function buildGuardsReport({ accounts, checks, snapshot, now, config }: {
     const reset = accountResetAdvice(result, accounts, now);
     return reset?.observed ? [{ accountKey: result.account.key, label: result.account.label, advice: reset.advice }] : [];
   });
-  return { generatedAt: new Date(now).toISOString(), resetAdvice, guards: { stale, consistency, probe, mapping: mappingGuard(mapping, mappingSkipped, now), credits }, stale: staleAccounts, checks, silentChecks, probe: probeReport, mapping, mappingSkipped, credits: creditAccounts };
+  return { generatedAt: new Date(now).toISOString(), resetAdvice, guards: { stale, consistency, probe, mapping: mappingGuard(mapping, mappingSkipped, now), credits, ...vastGuards(snapshot, now, config?.guards?.vast) }, stale: staleAccounts, checks, silentChecks, probe: probeReport, mapping, mappingSkipped, credits: creditAccounts };
 }
 
 export async function guardsReport(scope: Scope, now = Date.now()): Promise<GuardsReport> {

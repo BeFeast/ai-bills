@@ -203,7 +203,7 @@ export function Dashboard({ hosted = false }: { hosted?: boolean } = {}) {
       {overview?.links?.proxyManagementUrl && view === 'accounts' ? <div className="toolbar"><ButtonLink size="sm" href={overview.links.proxyManagementUrl} target="_blank" rel="noreferrer">CLIProxyAPI ↗</ButtonLink></div> : null}
 
       {view === 'overview' && alerts?.active.length ? <Notice tone={alerts.active.some(c => c.state === 'bad') ? 'bad' : 'warn'} role="status">{alerts.active.length} alert{alerts.active.length === 1 ? '' : 's'} active: {alerts.active.slice(0, 3).map(c => c.title).join(' · ')}{alerts.active.length > 3 ? ' · …' : ''} <button type="button" className="text-link" onClick={() => setView('alerts')}>Open alerts →</button></Notice> : null}
-      {view === 'overview' && guardsDown.length ? <Notice tone="bad" role="status">Quota guard down: {guardsDown.map(([, guard]) => guard.message).join(' · ')} <button type="button" className="text-link" onClick={() => setView('alerts')}>Open alerts →</button></Notice> : null}
+      {view === 'overview' && guardsDown.length ? <Notice tone="bad" role="status">Guard down: {guardsDown.map(([, guard]) => guard.message).join(' · ')} <button type="button" className="text-link" onClick={() => setView('alerts')}>Open alerts →</button></Notice> : null}
       {view === 'alerts' ? <><QuotaGuards report={guards} tz={tz} /><AlertsSection report={alerts} now={now} tz={tz} /></> : null}
       {view !== 'accounts' && view !== 'alerts' && view !== 'desktop' && view !== 'sessions' ? <ProductOverviewPanel data={overview} accounts={usage?.accounts ?? []} registry={registry?.accounts ?? []} view={view} onView={setView} error={overviewError} onUpdated={refreshOverview} guardNotes={guardNotes} /> : null}
 

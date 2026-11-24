@@ -21,6 +21,9 @@ in the dashboard. Models, routing and detailed accounting have their own section
 The existing append-only usage ledger, direct Claude/Codex collection, proxy usage
 ingestion, provider balances and account quota views remain available. See the
 [product overview data contract](docs/product-overview.md) for evidence and coverage rules.
+The [collector guide](collector/README.md#vastai-prepaid-gpu-credit) covers Vast.ai credit,
+runway, running GPUs and alerts. The [Railway subscription record](config/subscriptions.railway.json)
+uses the existing subscription inventory.
 
 Canonical repository: [BeFeast/ai-bills](https://git.oklabs.uk/BeFeast/ai-bills).
 Management Home: `Dev/Areas/ai-bills`. License: [MIT](LICENSE). Every pull request runs

@@ -121,9 +121,10 @@ RUNPOD=$(curl -sf -m 15 https://api.runpod.io/graphql \
   -H 'Content-Type: application/json' \
   -d '{"query":"query { myself { clientBalance currentSpendPerHr } }"}' \
   | jq '.data.myself // {}') || RUNPOD='{}'
-VAST=$(curl -sf -m 15 "https://console.vast.ai/api/v0/users/current/" \
-  -H "Authorization: Bearer $(secret /ai/gpu-providers VAST_API_KEY)" \
-  | jq '{credit}') || VAST='{}'
+VAST=$(
+  { secret /ai/gpu-providers VAST_API_KEY || true; } |
+    uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-vast-balance"
+) || VAST='{"credits":{"ok":false},"instances":{"ok":false}}'
 
 # Optional OpenRouter source: only sanitized account/key observations leave this process.
 OPENROUTER='{}'

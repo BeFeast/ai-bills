@@ -72,6 +72,27 @@ class GuardsPushTests(unittest.TestCase):
         self.assertEqual(pushes['credits-token'], {'status': ['down'], 'msg': ['codex-personal pays from credits (-8.8k credits/h) while codex-work has 98 % left']})
         self.assertEqual(logs, [])
 
+    def test_vast_guards_relay_down_and_recovery_to_separate_monitors(self):
+        env = {
+            'AI_BILLS_GUARDS_URL': GUARDS_URL,
+            'AI_BILLS_KUMA_PUSH_VAST_BALANCE': 'https://kuma.example.com/api/push/vast-balance-token',
+            'AI_BILLS_KUMA_PUSH_VAST_INSTANCES': 'https://kuma.example.com/api/push/vast-instances-token',
+        }
+        down = {'vast_balance': {'status': 'down', 'message': 'Vast.ai prepaid credit $2.00 (minimum $5.00)'},
+                'vast_instances': {'status': 'down', 'message': 'Vast.ai: 1 over 3 h: #321 (4.00 h)'}}
+        up = {'vast_balance': {'status': 'up', 'message': 'Vast.ai prepaid credit $10.00 (minimum $5.00)'},
+              'vast_instances': {'status': 'up', 'message': 'Vast.ai: 0 running, none over 3 h'}}
+        for status, verdicts in (('down', down), ('up', up)):
+            with self.subTest(status=status):
+                http = FakeHttp(guards={'guards': verdicts})
+                pushed, logs = self.run_guards(http, env)
+                self.assertEqual(pushed, {'vast_balance': status, 'vast_instances': status})
+                self.assertEqual(http.pushes(), {
+                    'vast-balance-token': {'status': [status], 'msg': [verdicts['vast_balance']['message']]},
+                    'vast-instances-token': {'status': [status], 'msg': [verdicts['vast_instances']['message']]},
+                })
+                self.assertEqual(logs, [])
+
     def test_unreadable_guards_endpoint_pushes_down_everywhere(self):
         for failure, reason in ((HTTPError(GUARDS_URL, 503, 'unavailable', {}, io.BytesIO(b'')), 'HTTP 503'),
                                 (URLError('timed out'), 'URLError'), ({'unexpected': True}, 'unexpected response shape')):

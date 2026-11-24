@@ -4,7 +4,7 @@ import type { Guard, GuardsReport } from '@/lib/guards';
 import { fmtDate } from './format';
 import { Card, Cell, Pill, Table, type Column } from './ui';
 
-const guardNames: Record<keyof GuardsReport['guards'], string> = { stale: 'Quota freshness (5 h)', consistency: 'Proxy vs website cross-check', probe: 'Model probe (daily)', mapping: 'Configured quota links', credits: 'Codex credits spent while quota is free' };
+const guardNames: Record<keyof GuardsReport['guards'], string> = { stale: 'Quota freshness (5 h)', consistency: 'Proxy vs website cross-check', probe: 'Model probe (daily)', mapping: 'Configured quota links', credits: 'Codex credits spent while quota is free', vast_balance: 'Vast.ai prepaid credit', vast_instances: 'Vast.ai instance uptime' };
 const checkColumns: Column<'account' | 'verdict' | 'proxy' | 'website' | 'at'>[] = [
   { key: 'account', label: 'Account' }, { key: 'verdict', label: 'Verdict' }, { key: 'proxy', label: 'Proxy' }, { key: 'website', label: 'Website' }, { key: 'at', label: 'Checked', mono: true }];
 const probeColumns: Column<'model' | 'outcome'>[] = [{ key: 'model', label: 'Model', mono: true }, { key: 'outcome', label: 'Outcome' }];
@@ -18,12 +18,15 @@ function GuardRow({ name, guard, tz }: { name: string; guard: Guard; tz: string 
   </li>;
 }
 
-/** What the quota guards saw: the same up/down the push monitors relay, with the last cross-check and probe behind it. */
+/** What the guards saw: the same up/down the push monitors relay, with the last cross-check and probe behind it. */
 export function QuotaGuards({ report, tz }: { report: GuardsReport | null; tz: string }) {
-  if (!report) return <Card title="Quota guards"><p className="t-small">Loading quota guards…</p></Card>;
-  return <Card title="Quota guards" subtitle={`Evaluated ${fmtDate(report.generatedAt, tz)} · relayed to the push monitors by the collector`} aria-label="Quota guards">
+  if (!report) return <Card title="Guards"><p className="t-small">Loading guards…</p></Card>;
+  return <Card title="Guards" subtitle={`Evaluated ${fmtDate(report.generatedAt, tz)} · relayed to the push monitors by the collector`} aria-label="Guards">
     <div className="stack">
-      <ul className="alert-list" aria-label="Guards">{(Object.keys(guardNames) as (keyof GuardsReport['guards'])[]).map((key) => <GuardRow key={key} name={guardNames[key]} guard={report.guards[key]} tz={tz} />)}</ul>
+      <ul className="alert-list" aria-label="Guards">{(Object.keys(guardNames) as (keyof GuardsReport['guards'])[]).map((key) => {
+        const guard = report.guards[key];
+        return guard ? <GuardRow key={key} name={guardNames[key]} guard={guard} tz={tz} /> : null;
+      })}</ul>
       {report.checks.length ? <Table columns={checkColumns} rows={report.checks} rowKey={(check) => check.accountKey} renderCell={(check, column) => {
         switch (column.key) {
           case 'account': return check.accountKey;

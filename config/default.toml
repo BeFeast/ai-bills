@@ -23,6 +23,11 @@ vast_api_key = { env = "VAST_API_KEY" }
 snapshot_path = "/data/snapshot.json"
 history_path = "/data/history.jsonl"
 
+# Optional thresholds for the collector's Vast.ai observations (defaults shown).
+# [guards.vast]
+# min_balance_usd = 5
+# max_instance_hours = 3
+
 # Example account block (enable only after supplying your own account).
 # [[accounts]]
 # key = "codex-personal"

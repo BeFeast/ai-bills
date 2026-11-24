@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Read Vast.ai prepaid credit and running instances. Accept the key on stdin."""
+import fcntl
+import json
+import math
+import os
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+BASE = "https://console.vast.ai"
+DAY = 86400
+INSTANCE_FIELDS = ["id", "actual_status", "label", "gpu_name", "num_gpus",
+                   "dph_total", "start_date", "uptime_mins"]
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def number(value, minimum=None):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        if minimum is None or value >= minimum:
+            return value
+    return None
+
+
+def running_instance(row, observed, key):
+    if not isinstance(row, dict) or "actual_status" not in row:
+        raise ValueError("Invalid instance record")
+    if row["actual_status"] != "running":
+        return None
+    instance_id = row["id"]
+    if type(instance_id) is not int or instance_id <= 0:
+        raise ValueError("Invalid instance ID")
+    uptime = number(row.get("uptime_mins"), 0)
+    start = number(row.get("start_date"), 0)
+    seconds = uptime * 60 if uptime is not None else None
+    if seconds is None and start is not None and 0 < start <= observed:
+        seconds = observed - start
+    rate = number(row.get("dph_total"), 0)
+    cost = number(rate * (seconds / 3600), 0) if rate is not None and seconds is not None else None
+
+    def display(field):
+        value = row.get(field)
+        if not isinstance(value, str):
+            return None
+        return " ".join(value.replace(key, "[redacted]").split())[:160] or None
+
+    return {
+        "id": instance_id, "label": display("label"), "gpu": display("gpu_name"),
+        "gpuCount": number(row.get("num_gpus"), 1), "rateUsdPerHour": rate,
+        "uptimeSeconds": number(seconds, 0), "estimatedCostUsd": cost,
+    }
+
+
+def fetch_instances(get, observed, key):
+    rows = {}
+    cursors = set()
+    query = {"select_cols": json.dumps(INSTANCE_FIELDS)}
+    while True:
+        page = get("/api/v1/instances/?" + urlencode(query))
+        if page.get("success") is not True or not isinstance(page.get("instances"), list):
+            raise ValueError("Invalid instances page")
+        for row in page["instances"]:
+            instance = running_instance(row, observed, key)
+            if instance:
+                rows[instance["id"]] = instance
+        cursor = page["next_token"]
+        if cursor is None:
+            return [rows[instance_id] for instance_id in sorted(rows)]
+        if not isinstance(cursor, str) or not cursor or cursor in cursors or len(cursors) >= 99:
+            raise ValueError("Invalid instances cursor")
+        cursors.add(cursor)
+        query["after_token"] = cursor
+
+
+def project(history, observed, credit):
+    # Keep at most 24 hours and bound the state size for unusually frequent runs.
+    samples = []
+    for sample in history:
+        if isinstance(sample, list) and len(sample) == 2:
+            at, balance = map(number, sample)
+            if at is not None and balance is not None and observed - DAY <= at < observed:
+                samples.append((at, balance))
+    samples = sorted(dict(samples).items())[-1440:] + [(observed, credit)]
+    spent = elapsed = 0
+    for (previous_at, previous_credit), (at, balance) in zip(samples, samples[1:]):
+        if balance <= previous_credit:
+            spent += previous_credit - balance
+            elapsed += at - previous_at
+    burn = number(spent / elapsed * DAY) if elapsed >= 3600 else None
+    days = number(max(0, credit) / burn) if burn else None
+    return samples, {"burnUsdPerDay": burn, "daysLeft": days}
+
+
+def update_history(path, observed, credit):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.with_suffix(path.suffix + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            history = json.loads(path.read_text())
+        except (FileNotFoundError, ValueError):
+            history = []
+        if not isinstance(history, list):
+            history = []
+        samples, projection = project(history, observed, credit)
+        if any(isinstance(row, list) and len(row) == 2 and number(row[0]) is not None
+               and row[0] > observed for row in history):
+            return projection
+        temp = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
+        try:
+            with temp:
+                json.dump(samples, temp)
+            os.replace(temp.name, path)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+        return projection
+
+
+def collect(key, state_path, open_url=None, now=None):
+    now = datetime.now(timezone.utc) if now is None else now
+    open_url = build_opener(NoRedirect).open if open_url is None else open_url
+
+    def get(path):
+        request = Request(BASE + path, headers={"Authorization": "Bearer " + key, "Accept": "application/json"})
+        with open_url(request, timeout=10) as response:
+            return json.load(response)
+
+    def observe(description, read):
+        row = {"ok": False, "observedAt": now.isoformat(), "status": None}
+        if not key or key == "null":
+            return {**row, "error": "Credential unavailable"}
+        try:
+            return {**row, **read(), "ok": True, "status": 200}
+        except HTTPError as error:
+            with error:
+                return {**row, "status": error.code, "error": f"Vast.ai {description} rejected (HTTP {error.code})"}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            return {**row, "error": f"Vast.ai {description} unavailable or invalid"}
+
+    def read_credit():
+        credit = number(get("/api/v0/users/current/")["credit"])
+        if credit is None:
+            raise ValueError("Invalid prepaid credit")
+        return {"balanceUsd": credit}
+
+    observed = now.timestamp()
+    credits = observe("credit", read_credit)
+    instances = observe("instances", lambda: {"running": fetch_instances(get, observed, key)})
+    if credits["ok"] and state_path is not None:
+        try:
+            credits.update(update_history(state_path, observed, credits["balanceUsd"]))
+        except OSError:
+            print("Vast.ai credit history unavailable", file=sys.stderr)
+    # Preserve the original snapshot field for older dashboard versions.
+    return {"credit": credits.get("balanceUsd"), "credits": credits, "instances": instances}
+
+
+if __name__ == "__main__":
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    state_path = Path(os.environ.get("AI_BILLS_VAST_HISTORY_FILE") or state_home / "ai-bills/vast-credit.json")
+    print(json.dumps(collect(sys.stdin.read().strip(), state_path), allow_nan=False))

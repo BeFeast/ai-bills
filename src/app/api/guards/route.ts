@@ -6,7 +6,7 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 const headers = { 'cache-control': 'no-store' };
 
-/** Quota guards of the tenant: read by the dashboard and, with the ingest token, by the collector's push relay. */
+/** Guards of the tenant: read by the dashboard and, with the ingest token, by the collector's push relay. */
 export async function GET() {
   const { tenant, forbidden } = await requireTenant(); if (forbidden) return forbidden;
   try { return NextResponse.json(await guardsReport(tenant), { headers }); }

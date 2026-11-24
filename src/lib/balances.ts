@@ -31,11 +31,11 @@ const RUNPOD_BALANCE_QUERY = 'query { myself { clientBalance currentSpendPerHr }
 const VAST_CURRENT_USER_URL = 'https://console.vast.ai/api/v0/users/current/';
 const LIVE_BALANCE_TIMEOUT_MS = 15_000;
 
-export async function fetchLiveBalances(): Promise<LiveBalances> {
+export async function fetchLiveBalances({ includeVast = true } = {}): Promise<LiveBalances> {
   const config = loadConfig();
   const [runpod, vast] = await Promise.all([
     probe('RunPod', () => fetchRunpodBalance(config.secrets.runpod_api_key)),
-    probe('Vast.ai', () => fetchVastBalance(config.secrets.vast_api_key)),
+    includeVast ? probe('Vast.ai', () => fetchVastBalance(config.secrets.vast_api_key)) : { result: null, diagnostics: [] },
   ]);
   return {
     runpod: runpod.result,
