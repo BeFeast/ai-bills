@@ -1,5 +1,7 @@
 'use client';
 
+import { useDashboardReadOnly } from './DashboardAccess';
+
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ProductSubscription } from '@/lib/overview';
 
@@ -20,7 +22,12 @@ type AccessProps = ({ subscription: ProductSubscription; account?: never } | { s
   layout?: 'stack' | 'row';
 };
 
-export function AccountBrowserAccess({ subscription, account, children, showEntranceLink = true, browserSelector, layout = 'stack' }: AccessProps) {
+export function AccountBrowserAccess(props: AccessProps) {
+  if (useDashboardReadOnly()) return <>{props.children}</>;
+  return <WritableAccountBrowserAccess {...props} />;
+}
+
+function WritableAccountBrowserAccess({ subscription, account, children, showEntranceLink = true, browserSelector, layout = 'stack' }: AccessProps) {
   const provider = subscription?.provider || account?.provider || '';
   const label = subscription?.label || account?.email || 'Email not recorded';
   const selected = browserSelector ?? (subscription ? { subscriptionId: subscription.id } : { accountKey: account!.key });

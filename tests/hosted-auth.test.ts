@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
+import { NextRequest, type NextFetchEvent } from 'next/server';
 import { describe, expect, it, vi } from 'vitest';
-import { authMode, authorizeEmail, clerkRuntime, parseEmailList } from '../src/lib/hosted-auth';
-import { publicUrl } from '../src/middleware';
+import { authMode, authorizeEmail, clerkRuntime, IDENTITY_HEADERS, parseEmailList } from '../src/lib/hosted-auth';
+import middleware, { publicUrl } from '../src/middleware';
 import { bearerAccepted, parseTokenDigests, readBounded, validateSnapshot } from '../src/lib/snapshot-ingest';
 
 describe('hosted authorization', () => {
@@ -99,4 +100,29 @@ describe('clerk runtime wiring', () => {
     expect(() => clerkRuntime({ AI_BILLS_PUBLIC_ORIGIN: 'not a url', AI_BILLS_CLERK_PRIMARY_ORIGIN: 'https://zecori.befeast.com' })).toThrow(/AI_BILLS_PUBLIC_ORIGIN/);
     expect(() => clerkRuntime({ AI_BILLS_PUBLIC_ORIGIN: 'http://zecori-demo.befeast.com', AI_BILLS_CLERK_PRIMARY_ORIGIN: 'https://zecori.befeast.com' })).toThrow(/AI_BILLS_PUBLIC_ORIGIN/);
   });
+});
+
+const snapshotAuth = vi.hoisted(() => vi.fn());
+vi.mock('@clerk/nextjs/server', async importOriginal => ({
+  ...await importOriginal<typeof import('@clerk/nextjs/server')>(),
+  clerkMiddleware: (handler: (auth: typeof snapshotAuth, request: NextRequest) => unknown) =>
+    (request: NextRequest) => handler(snapshotAuth, request),
+}));
+
+it('forwards only a verified snapshot session and leaves collector bearer auth to the ingest handler', async () => {
+  vi.stubEnv('AI_BILLS_AUTH', 'clerk');
+  vi.stubEnv('DATABASE_URL', 'postgres://fixture');
+  const { userId } = IDENTITY_HEADERS;
+  const forwardedUser = `x-middleware-request-${userId}`;
+  const event = {} as NextFetchEvent;
+  const request = (headers: HeadersInit) => new NextRequest('https://dashboard.invalid/api/snapshot', { method: 'PUT', headers });
+  try {
+    snapshotAuth.mockResolvedValueOnce({ userId: 'verified-user' });
+    expect((await middleware(request({ [userId]: 'spoofed' }), event))?.headers.get(forwardedUser)).toBe('verified-user');
+    snapshotAuth.mockClear();
+    expect((await middleware(request({ [userId]: 'spoofed', authorization: 'Bearer collector' }), event))?.headers.get(forwardedUser)).toBeNull();
+    expect(snapshotAuth).not.toHaveBeenCalled();
+    snapshotAuth.mockResolvedValueOnce({ userId: null });
+    expect((await middleware(request({ [userId]: 'spoofed' }), event))?.headers.get(forwardedUser)).toBeNull();
+  } finally { vi.unstubAllEnvs(); }
 });

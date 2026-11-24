@@ -8,7 +8,7 @@ const headers = { 'cache-control': 'no-store' };
 
 /** Guards of the tenant: read by the dashboard and, with the ingest token, by the collector's push relay. */
 export async function GET() {
-  const { tenant, forbidden } = await requireTenant(); if (forbidden) return forbidden;
+  const { tenant, forbidden } = await requireTenant({ viewer: 'stored' }); if (forbidden) return forbidden;
   try { return NextResponse.json(await guardsReport(tenant), { headers }); }
   catch (error) {
     console.error('[zecori] guards report failed', error instanceof Error ? error.message : error);

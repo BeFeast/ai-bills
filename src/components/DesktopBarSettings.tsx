@@ -1,9 +1,12 @@
 'use client';
+
+import { useDashboardReadOnly } from './DashboardAccess';
 import { useEffect, useState } from 'react';
 import { Button, Notice } from './ui';
 
 const names: Record<string, string> = { antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex', cursor: 'Cursor', kimi: 'Kimi', meta: 'Meta Muse', xai: 'xAI' };
 export function DesktopBarSettings({ providers }: { providers: string[] }) {
+  const readOnly = useDashboardReadOnly();
   const [selection, setSelection] = useState<string[] | null>(null);
   const [editable, setEditable] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -43,7 +46,7 @@ export function DesktopBarSettings({ providers }: { providers: string[] }) {
     {error && <Notice tone="bad">{error}</Notice>}
     {message && <Notice tone="ok">{message}</Notice>}
     {loaded && !editable && <p>Only an administrator can change these shared settings.</p>}
-    <fieldset disabled={!loaded || !editable || busy}>
+    {!readOnly ? <fieldset disabled={!loaded || !editable || busy}>
       <legend>Providers · left to right</legend>
       {shown.map((p, i) => <div key={p} className="desktop-bar-provider">
         <label><input type="checkbox" checked onChange={() => { setSelection(shown.filter(x => x !== p)); setMessage(''); }} /> {names[p] ?? p}</label>
@@ -54,6 +57,6 @@ export function DesktopBarSettings({ providers }: { providers: string[] }) {
       {!shown.length && <p>Only the Zecori icon will appear.</p>}
       <p>Each meter averages known accounts equally. Hover over the bar for exact values; click for account details.</p>
       <div className="toolbar"><Button onClick={save}>{busy ? 'Saving…' : 'Save'}</Button><Button variant="secondary" onClick={() => { setSelection(null); setMessage(''); }}>Use automatic selection</Button></div>
-    </fieldset>
+    </fieldset> : null}
   </section>;
 }

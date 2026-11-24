@@ -1,3 +1,4 @@
+import { cachedRoutingState, rememberRoutingState } from './routing-state-cache';
 import { readSnapshot, type Scope } from './storage';
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -116,7 +117,7 @@ export async function accountRegistry(config: AppConfig = loadConfig(), scope?: 
     } catch { source('proxy-configured', 'error', 'Configured upstream inventory cannot be read'); }
   }
   const unique = bindAccountIdentities([...new Map(accounts.map(a => [a.id, a])).values()], config.accounting?.account_bindings ?? []);
-  const observations = [...peekUsageObservations()];
+  const observations = scope?.role === 'viewer' ? [] : [...peekUsageObservations()];
   for (const configured of config.accounts) {
     const entries = object(snapshot[`${configured.provider}_usage`]);
     const entry = object(quotaEntry(entries, configured, config.accounts).entry);
@@ -137,7 +138,7 @@ export async function accountRegistry(config: AppConfig = loadConfig(), scope?: 
     sources.push(funds.accountBalance.freshness, funds.keyUsage.freshness);
   }
   applyProxyCredentials(unique, snapshot, accounts, config.accounts, config.accounting?.account_bindings ?? []);
-  const routing = await readRoutingEnrollment();
+  const routing = await readRoutingEnrollment(scope);
   if (routing.policy) applyRoutingEnrollment(unique, routing.policy);
   else for (const row of unique) row.routingEnrolled = null;
   if (routing.source) sources.push(routing.source);
@@ -248,15 +249,23 @@ export function applyRoutingEnrollment(accounts: RegistryAccount[], policy: Enro
   }
 }
 
-async function readRoutingEnrollment(): Promise<{ policy?: EnrollmentPolicy; source: Freshness | null }> {
+async function readRoutingEnrollment(scope?: Scope): Promise<{ policy?: EnrollmentPolicy; source: Freshness | null }> {
   const id = 'routing-enrollment'; const maxAgeSeconds = 60;
   const url = process.env.AI_BILLS_ROUTING_URL; const token = process.env.AI_BILLS_ROUTING_TOKEN;
   if (!url || !token) return { source: null }; // Routing service retired: enrollment is not a coverage gap.
   try {
+    if (scope?.role === 'viewer') {
+      const cached = cachedRoutingState(scope, url);
+      const data = cached ? object(cached.data) : {};
+      const policy = object(data.policy);
+      if (!cached || !Array.isArray(policy.accounts)) return { source: { id, status: 'missing', observedAt: null, maxAgeSeconds, message: 'No recent routing policy has been saved yet' } };
+      return { policy: policy as EnrollmentPolicy, source: freshness(id, cached.observedAt, maxAgeSeconds) };
+    }
     const response = await fetch(`${url.replace(/\/$/, '')}/control/state`, { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store', signal: AbortSignal.timeout(1500), redirect: 'error' });
     if (!response.ok) throw new Error('Policy unavailable');
     const data = await response.json();
     if (!data.policy || !Array.isArray(data.policy.accounts)) throw new Error('Invalid policy');
-    return { policy: data.policy, source: { id, status: 'fresh', observedAt: new Date().toISOString(), maxAgeSeconds, message: `Active routing enrollment observed (policy v${data.policy.version})` } };
+    const observation = rememberRoutingState(scope, url, data);
+    return { policy: data.policy, source: { id, status: 'fresh', observedAt: observation.observedAt, maxAgeSeconds, message: `Active routing enrollment observed (policy v${data.policy.version})` } };
   } catch { return { source: { id, status: 'error', observedAt: null, maxAgeSeconds, message: 'Routing policy unavailable; enrollment is unknown' } }; }
 }

@@ -1,0 +1,13 @@
+[server]
+timezone = "UTC"
+
+[infisical]
+api_url = "https://secrets.invalid"
+workspace_id = "fixture"
+environment = "test"
+
+[[accounting.sources]]
+id = "remote-finance"
+kind = "json-http"
+url = "https://finance.invalid/records"
+authorization = { infisical = "/viewer-test:FINANCE_AUTH" }

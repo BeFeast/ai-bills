@@ -7,7 +7,7 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 const headers = { 'cache-control': 'no-store' };
 export async function GET() {
-  const { tenant, forbidden } = await requireTenant(); if (forbidden) return forbidden;
+  const { tenant, forbidden } = await requireTenant({ viewer: 'stored' }); if (forbidden) return forbidden;
   if (tenant.access !== 'session') return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers });
   return NextResponse.json({ providers: await readWidgetPreferences(tenant), editable: tenant.role === 'admin' && !!tenant.id && !!getDb() }, { headers });
 }

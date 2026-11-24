@@ -1,5 +1,5 @@
 import { activeSessionProviders } from './t3-state';
-import { fetchUsageThroughCdp } from './cdp';
+import { fetchUsageThroughCdp, storedProviderUsage } from './cdp';
 import { rememberUsageObservations } from './usage-observations';
 import { loadConfig, tenantAccounts } from './config';
 import { publicUsageAccount } from './account-auth';
@@ -107,6 +107,21 @@ function cacheAgeMs(entry: UsageCache | null, now = Date.now()): number {
 
 export async function getUsageResponse(force = false, scope?: Scope): Promise<UsageResponseBody> {
   const config = loadConfig();
+  if (scope?.role === 'viewer') {
+    const snapshot = await readSnapshot(config, scope);
+    const cached = slots.get(scope.id)?.cache;
+    const previous = new Map(cached?.results.map(result => [result.account.key, result]) ?? []);
+    const accounts = tenantAccounts(config, snapshot.body);
+    const active = activeSessionProviders(snapshot.body);
+    const results = accounts.map(account => {
+      const stored = storedProviderUsage(account, snapshot.body, accounts);
+      const existing = previous.get(account.key);
+      const result = existing?.fetchedAt && (!stored.fetchedAt || Date.parse(existing.fetchedAt) > Date.parse(stored.fetchedAt)) ? existing : stored;
+      return { ...result, account: publicUsageAccount(account), activeSessions: active.has(account.provider) };
+    });
+    const latest = [snapshot.version, cached?.generatedAt].filter((date): date is string => !!date).sort().at(-1) ?? null;
+    return usageResponse({ results, generatedAt: latest }, config.server.timezone);
+  }
   const slot = slotFor(scope);
   const ttlMs = Math.max(5, config.server.usage_refresh_seconds || 60) * 1000;
   // Auto-refresh used to call /api/usage without ?refresh=1, which forever returned the
@@ -122,14 +137,17 @@ export async function getUsageResponse(force = false, scope?: Scope): Promise<Us
     // The ongoing shared refresh handles its error even after this response ends.
     void pending.catch(() => undefined);
   }
-  const data = slot.cache;
+  return usageResponse(slot.cache, config.server.timezone, slot.refreshPromise !== null);
+}
+
+function usageResponse(data: { generatedAt: string | null; results: ProviderUsage[] } | null, timezone: string, refreshing = false): UsageResponseBody {
   return {
     generatedAt: data?.generatedAt ?? null,
-    timezone: config.server.timezone,
+    timezone,
     accounts: data?.results ?? [],
     combined: combinedOverview(data?.results ?? []),
     apiShape: Object.fromEntries((data?.results ?? []).map((result) => [result.account.key, apiShapeSummary(result.data)])),
-    refreshing: slot.refreshPromise !== null,
+    refreshing,
   };
 }
 

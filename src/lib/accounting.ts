@@ -71,7 +71,7 @@ function at(value: unknown, path: string | undefined): unknown {
   if (!path) return value;
   return path.split('.').reduce<unknown>((v, key) => v && typeof v === 'object' ? (v as Record<string, unknown>)[key] : undefined, value);
 }
-export async function readFinancialSource(source: FinancialSource): Promise<{ records: FinancialRecord[]; freshness: Freshness }> {
+export async function readFinancialSource(source: FinancialSource, { storedOnly = false } = {}): Promise<{ records: FinancialRecord[]; freshness: Freshness }> {
   const maxAge = source.max_age_seconds ?? 300;
   const unavailable = (status: Freshness['status'], message: string) => ({ records: [], freshness: { id: source.id, status, observedAt: null, maxAgeSeconds: maxAge, message } });
   if (source.kind === 'unsupported') return unavailable('unsupported', 'No supported financial adapter; manual records may be added');
@@ -80,6 +80,7 @@ export async function readFinancialSource(source: FinancialSource): Promise<{ re
     let payload: unknown;
     if (source.kind === 'json-file' && source.path) payload = JSON.parse(await readFile(source.path, 'utf8'));
     else if (source.kind === 'json-http' && source.url) {
+      if (storedOnly) return unavailable('missing', 'No stored observation for this financial source');
       const authorization = await resolveSecret(source.authorization);
       const response = await fetch(source.url, { method: 'GET', headers: authorization ? { authorization } : {}, signal: AbortSignal.timeout(5000), redirect: 'error', cache: 'no-store' });
       if (!response.ok) return unavailable('error', `Provider read failed (HTTP ${response.status})`);
@@ -137,9 +138,9 @@ export async function appendFinancialRecordsTo(store: { read(): Promise<{ rows: 
   return { inserted, duplicates: requested.length - inserted };
 }
 
-export async function accountingOverview(config: AccountingConfig = {}, month = currentMonth(), journalInput: JournalInput = null): Promise<AccountingOverview> {
+export async function accountingOverview(config: AccountingConfig = {}, month = currentMonth(), journalInput: JournalInput = null, { storedOnly = false } = {}): Promise<AccountingOverview> {
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new AccountingInputError('Invalid month');
-  const results = await Promise.all((config.sources ?? []).map(readFinancialSource));
+  const results = await Promise.all((config.sources ?? []).map(source => readFinancialSource(source, { storedOnly })));
   const coverage = results.map(result => result.freshness);
   const diagnostics: string[] = [];
   let journal: FinancialRecord[] = [];

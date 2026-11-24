@@ -1,5 +1,7 @@
 'use client';
 
+import { useDashboardReadOnly } from './DashboardAccess';
+
 import { accountResetAdvice } from '@/lib/account-reset-advice';
 import { ResetAdvice } from './ResetAdvice';
 import { Fragment, type ReactNode } from 'react';
@@ -168,8 +170,9 @@ const sourceLabel: Record<UsageFallbackSource, string> = { proxy_headers: 'proxy
 
 /** The proxy credential is dead: only a proxy re-login fixes it; the website sign-in is a separate login. */
 function ProxyAuthNotice({ result }: { result: ProviderUsage }) {
+  const readOnly = useDashboardReadOnly();
   return <Notice tone="bad" role="alert"><strong>Proxy OAuth expired — re-login proxy.</strong> The proxy reports: {result.proxyAuth?.message}. Opening the account browser does not fix this; the proxy credential needs its own sign-in.
-    {result.account.provider === 'claude' ? <ProxyReconnect accountKey={result.account.key} /> : null}</Notice>;
+    {!readOnly && result.account.provider === 'claude' ? <ProxyReconnect accountKey={result.account.key} /> : null}</Notice>;
 }
 
 /** Last known numbers: when they were seen, which source they came from and why nothing newer exists. */
@@ -348,6 +351,7 @@ function codexCreditRows(data?: CodexUsagePayload): KvRows {
 }
 
 function CodexCard(props: ProviderCardProps) {
+  if (useDashboardReadOnly()) return <CodexCardBody {...props} tools={null} belowHeader={null} />;
   if (props.result.account.authOwner !== 'cliproxy') return <LocalCodexCard {...props} />;
   const url = props.result.account.authManagementUrl;
   return (

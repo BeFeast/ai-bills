@@ -11,7 +11,7 @@ import {
   validateCdpEndpoint,
   waitForCdpStartup,
 } from './cdp-startup';
-import { parseCursorUsagePayload, parseKimiPlan, parseKimiUsagePayload, type AntigravityUsagePayload, type ClaudeUsagePayload, type CodexUsagePayload, type CursorUsagePayload, type KimiUsagePayload, type MetaUsagePayload, type ProviderConfig, type ProviderUsage, type ProxyAuthEvidence, type XaiUsagePayload, usageUrl } from './usage';
+import { parseCursorUsagePayload, parseKimiPlan, parseKimiUsagePayload, type AntigravityUsagePayload, type AnyUsagePayload, type ClaudeUsagePayload, type CodexUsagePayload, type CursorUsagePayload, type KimiUsagePayload, type MetaUsagePayload, type ProviderConfig, type ProviderUsage, type ProxyAuthEvidence, type XaiUsagePayload, usageUrl } from './usage';
 import { checkDue, compareReadings, proxyClaudeReading, recordCheck, webClaudeReading } from './quota-consistency';
 import { CLAUDE_LAST_KNOWN_MS, FRESH_MS } from './usage-evidence';
 import { quotaEntry } from './snapshot-keys';
@@ -844,9 +844,9 @@ export function fetchCodexFromSnapshot(account: ProviderConfig, provided?: unkno
   } catch { return account.quota_snapshot_key ? missing() : null; }
 }
 
-function fetchProviderFromSnapshot<T extends AntigravityUsagePayload | MetaUsagePayload | XaiUsagePayload>(
+function fetchProviderFromSnapshot<T extends AnyUsagePayload>(
   account: ProviderConfig,
-  bucket: 'antigravity_usage' | 'meta_usage' | 'xai_usage',
+  bucket: `${ProviderConfig['provider']}_usage`,
   sourceUrl: string,
   provided?: unknown,
   siblings: readonly ProviderConfig[] = [],
@@ -891,4 +891,15 @@ export function fetchMetaFromSnapshot(account: ProviderConfig, provided?: unknow
 
 export function fetchXaiFromSnapshot(account: ProviderConfig, provided?: unknown, siblings: readonly ProviderConfig[] = []): ProviderUsage {
   return fetchProviderFromSnapshot<XaiUsagePayload>(account, 'xai_usage', 'proxy-collector:xai-quota', provided, siblings);
+}
+
+/** Read quota evidence already delivered by the collector, without contacting a provider. */
+export function storedProviderUsage(account: ProviderConfig, snapshot: unknown, siblings: readonly ProviderConfig[]): ProviderUsage {
+  const { provider } = account;
+  if (provider === 'claude') return fetchClaudeFromSnapshot(account, snapshot, siblings);
+  if (provider === 'codex') {
+    const result = fetchCodexFromSnapshot(account, snapshot, siblings);
+    if (result) return result;
+  }
+  return fetchProviderFromSnapshot<AnyUsagePayload>(account, `${provider}_usage`, 'collector-quota', snapshot, siblings);
 }

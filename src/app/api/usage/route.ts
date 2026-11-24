@@ -6,8 +6,8 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
-  const { tenant, forbidden } = await requireTenant(); if (forbidden) return forbidden;
   const force = new URL(request.url).searchParams.get('refresh') === '1';
+  const { tenant, forbidden } = await requireTenant({ viewer: force ? undefined : 'stored' }); if (forbidden) return forbidden;
   try {
     const body = await getUsageResponse(force, tenant);
     return NextResponse.json(body, { headers: { 'cache-control': 'no-store' } });

@@ -1,7 +1,9 @@
 'use client';
 
+import { useDashboardReadOnly } from './DashboardAccess';
+
 import { useCallback, useEffect, useState } from 'react';
-import { failoverModes, normalizeT3State, type T3Selection, type T3State, type T3Thread } from '@/lib/t3-state';
+import { failoverModes, normalizeT3State, type T3Selection, type T3State, type T3Thread, type T3Summary } from '@/lib/t3-state';
 import { Button, Notice, Pill, Select } from './ui';
 import styles from './SessionsSection.module.css';
 
@@ -72,6 +74,39 @@ function SessionCard({ thread, state, disabled, mutate }: {
 }
 
 export function SessionsSection() {
+  return useDashboardReadOnly() ? <StoredSessionsSection /> : <LiveSessionsSection />;
+}
+
+function StoredSessionsSection() {
+  const [summary, setSummary] = useState<T3Summary>();
+  const [status, setStatus] = useState('Loading session summary…');
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch('/api/widget', { cache: 'no-store', signal: controller.signal }).then(async response => {
+      if (!response.ok) throw new Error('Session summary unavailable');
+      const { t3Summary } = await response.json();
+      if (!controller.signal.aborted) {
+        setSummary(t3Summary);
+        setStatus(t3Summary ? '' : 'No session summary in the collector snapshot.');
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) setStatus('Session summary unavailable.');
+    });
+    return () => controller.abort();
+  }, []);
+  return <section className={styles.section} aria-label="Sessions & Failover">
+    {status ? <p role="status">{status}</p> : null}
+    {summary ? <dl className={styles.selections}>
+      <div><dt>Tracked sessions</dt><dd>{summary.totalThreads}</dd></div>
+      <div><dt>Active failovers</dt><dd>{summary.activeFailovers}</dd></div>
+      <div><dt>Held sessions</dt><dd>{summary.heldCount}</dd></div>
+      <div><dt>Usage limit failures</dt><dd>{summary.failedLimitCount}</dd></div>
+      <div><dt>Automatic failover</dt><dd>{summary.autoFailoverMode || 'Unknown'}</dd></div>
+    </dl> : null}
+  </section>;
+}
+
+function LiveSessionsSection() {
   const [state, setState] = useState<T3State | null>(null);
   const [project, setProject] = useState('');
   const [snapshot, setSnapshot] = useState(false);

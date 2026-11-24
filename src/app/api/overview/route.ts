@@ -9,8 +9,10 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 const headers = { 'cache-control': 'no-store' };
 export async function GET() {
-  const { tenant, forbidden } = await requireTenant(); if (forbidden) return forbidden;
-  return NextResponse.json(await productOverview(undefined, tenant), { headers });
+  const { tenant, forbidden } = await requireTenant({ viewer: 'stored' }); if (forbidden) return forbidden;
+  const overview = await productOverview(undefined, tenant);
+  if (tenant.role === 'viewer' && overview.links) overview.links.proxyManagementUrl = null;
+  return NextResponse.json(overview, { headers });
 }
 export async function PATCH(request: Request) {
   const { tenant, forbidden } = await requireTenant(); if (forbidden) return forbidden;

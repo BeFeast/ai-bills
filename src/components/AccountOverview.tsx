@@ -1,5 +1,7 @@
 'use client';
 
+import { useDashboardReadOnly } from './DashboardAccess';
+
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { fmtDate, fmtMoney } from './format';
 import { Button, Cell, Input, Notice, Pill, Select, StatTile, Table, TileGrid, type Column } from './ui';
@@ -43,6 +45,7 @@ const kindOptions = [
 ];
 
 export function AccountOverview({ tz }: { tz: string }) {
+  const readOnly = useDashboardReadOnly();
   const [month, setMonth] = useState('');
   const [inventory, setInventory] = useState<Inventory | null>(null);
   const [accounting, setAccounting] = useState<Accounting | null>(null);
@@ -159,6 +162,7 @@ export function AccountOverview({ tz }: { tz: string }) {
       <Table columns={reconciliationColumns} rows={accounting?.reconciliation?.rows ?? []} rowKey={(row) => row.provider} renderCell={reconciliationCell} empty="Nothing to reconcile: no statement records and no priced usage for this month." />
     </details>
     <Table caption="Account inventory, routing enrollment and quota evidence" columns={inventoryColumns} rows={inventory?.accounts ?? []} rowKey={(account) => account.id} renderCell={inventoryCell} empty="No accounts observed yet. Check source coverage above." />
+    {!readOnly ? <>
     <details className="bf-card details-card">
       <summary><span>Add a manual financial record</span><span className="details-hint">payments, consumption, balances or subscription schedule</span></summary>
       <form className="stack stack--loose" onSubmit={saveRecord} onChange={() => { pendingRecord.current = null; }}>
@@ -201,6 +205,7 @@ export function AccountOverview({ tz }: { tz: string }) {
         </div> : null}
       </form>
     </details>
+    </> : null}
     <details className="bf-card details-card" open>
       <summary><span>Financial records</span><span className="details-hint">{accounting?.records.length ?? 0} in selected month</span></summary>
       <Table columns={recordColumns} rows={accounting?.records ?? []} rowKey={(record) => record.id || `${record.sourceId}:${record.sourceRecordId}`} renderCell={recordCell} empty="No records in this period. Totals may be unknown." />

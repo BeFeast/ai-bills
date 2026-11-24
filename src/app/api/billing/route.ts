@@ -14,27 +14,29 @@ export const dynamic = 'force-dynamic';
 const NO_STORE = { 'cache-control': 'no-store' };
 
 export async function GET() {
-  const { tenant, forbidden } = await requireTenant(); if (forbidden) return forbidden;
+  const { tenant, forbidden } = await requireTenant({ viewer: 'stored' }); if (forbidden) return forbidden;
   try {
     const snapshot = await fetchBillingSnapshot({ scope: tenant });
     const config = loadConfig();
     const journal = journalStoreFor(tenant); const history = historyStoreFor(tenant);
     const journalInput = journal ? await journal.read().then(read => ({ records: journalRecordsFromRows(read.rows), observedAt: read.observedAt })) : null;
-    snapshot.accounting = await accountingOverview(config.accounting, currentMonth(config.server.timezone), journalInput);
+    snapshot.accounting = await accountingOverview(config.accounting, currentMonth(config.server.timezone), journalInput, { storedOnly: tenant.role === 'viewer' });
     snapshot.freshness = [freshness('billing-snapshot', snapshot.generatedAt, 300), ...snapshot.accounting.coverage];
     for (const source of snapshot.freshness.filter(row => row.status !== 'fresh')) {
       snapshot.diagnostics.push({ level: 'warn', source: source.id, message: source.message });
     }
 
-    // The enriched Vast observation keeps the balance, projection, and alerts on the same source.
-    const live = await fetchLiveBalances({ includeVast: !snapshot.vast });
-    if (live.runpod && live.runpod.balanceUsd !== null) {
-      upsertBalance(snapshot, 'RunPod', { balanceUsd: live.runpod.balanceUsd, spendPerHr: live.runpod.spendPerHr });
+    if (tenant.role !== 'viewer') {
+      // The enriched Vast observation keeps the balance, projection, and alerts on the same source.
+      const live = await fetchLiveBalances({ includeVast: !snapshot.vast });
+      if (live.runpod && live.runpod.balanceUsd !== null) {
+        upsertBalance(snapshot, 'RunPod', { balanceUsd: live.runpod.balanceUsd, spendPerHr: live.runpod.spendPerHr });
+      }
+      if (live.vast && live.vast.balanceUsd !== null) {
+        upsertBalance(snapshot, 'Vast.ai', { balanceUsd: live.vast.balanceUsd });
+      }
+      snapshot.diagnostics.push(...live.diagnostics);
     }
-    if (live.vast && live.vast.balanceUsd !== null) {
-      upsertBalance(snapshot, 'Vast.ai', { balanceUsd: live.vast.balanceUsd });
-    }
-    snapshot.diagnostics.push(...live.diagnostics);
 
     // Sparklines from local history.
     const [runpodSeries, vastSeries, estSeries] = await Promise.all([
@@ -49,7 +51,7 @@ export async function GET() {
     }
 
     // Record this sample (after the live overlay so history tracks live values).
-    const historyError = await recordHistory(snapshot, { store: history });
+    const historyError = tenant.role === 'viewer' ? null : await recordHistory(snapshot, { store: history });
     if (historyError) {
       snapshot.diagnostics.push({ level: 'warn', message: historyError, source: 'billing-history' });
     }

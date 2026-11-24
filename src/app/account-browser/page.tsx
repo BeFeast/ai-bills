@@ -24,6 +24,12 @@ export default async function AccountBrowserPage({ searchParams }: { searchParam
   }
   if (!resolved) return <main><h1>Account browser</h1><p role="alert">No account browser is configured for this selection.</p><a href="/">Back to dashboard</a></main>;
   const { account, binding } = resolved;
+  if (tenant.role === 'viewer') return <main>
+    <h1>Account browser</h1>
+    <p>{account.provider} · {account.email}</p>
+    <p>Browser access requires a membership with write permissions.</p>
+    <p><a href="/">Back to dashboard</a></p>
+  </main>;
   return <main>
     <h1>Account browser</h1>
     <p>{account.provider} · {account.email}</p>

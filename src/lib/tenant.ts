@@ -14,7 +14,7 @@ import { tenantForDeviceDigest } from './device-tokens';
  * ingest token (the collector and its browser refresh), or a device token (read-only, widget only).
  */
 export type TenantAccess = 'session' | 'ingest' | 'device';
-export type TenantContext = { id: string | null; slug: string; role: 'admin' | 'member'; userId: string | null; email: string | null; access: TenantAccess };
+export type TenantContext = { id: string | null; slug: string; role: typeof memberships.$inferSelect.role; userId: string | null; email: string | null; access: TenantAccess };
 export type TenantDenied = { denied: true; reason: 'no-identity' | 'not-a-member'; email: string | null };
 
 const MEMBERSHIP_TTL_MS = 60_000;
@@ -42,20 +42,30 @@ export function rememberMembership(userId: string, value: TenantContext | Tenant
  * as it always did, so a deploy without the variable cannot lock the operator out.
  */
 export async function membershipFor(db: Db, userId: string, email: string | null, env: Record<string, string | undefined> = process.env): Promise<TenantContext | TenantDenied> {
-  const rows = await db.select({ tenantId: memberships.tenantId, role: memberships.role }).from(memberships).where(eq(memberships.clerkUserId, userId)).limit(1);
+  const row = await findMembership(db, userId);
   const tenantOf = async (tenantId: string) => (await db.query.tenants.findFirst({ where: (t, { eq: equal }) => equal(t.id, tenantId), columns: { slug: true } }))?.slug ?? 'unknown';
-  if (rows[0]) return { id: rows[0].tenantId, slug: await tenantOf(rows[0].tenantId), role: rows[0].role, userId, email, access: 'session' };
+  if (row) return { id: row.tenantId, slug: await tenantOf(row.tenantId), role: row.role, userId, email, access: 'session' };
   const verdict = authorizeEmail(email, parseEmailList(env.AI_BILLS_ALLOWED_EMAILS), parseEmailList(env.AI_BILLS_ADMIN_EMAILS));
   if (!verdict.allowed) return { denied: true, reason: email ? 'not-a-member' : 'no-identity', email };
   const tenant = await ensureTenant(db, defaultTenantSlug(env));
   const role = verdict.admin ? 'admin' : 'member';
-  await withTenant(db, tenant.id, tx => tx.insert(memberships).values({ tenantId: tenant.id, clerkUserId: userId, email: normalizeEmail(email ?? ''), role }).onConflictDoNothing());
+  const inserted = await withTenant(db, tenant.id, tx => tx.insert(memberships).values({ tenantId: tenant.id, clerkUserId: userId, email: normalizeEmail(email ?? ''), role }).onConflictDoNothing().returning({ role: memberships.role }));
+  if (!inserted.length) {
+    const existing = await findMembership(db, userId);
+    if (!existing) return { denied: true, reason: 'not-a-member', email };
+    return { id: existing.tenantId, slug: await tenantOf(existing.tenantId), role: existing.role, userId, email, access: 'session' };
+  }
   console.info(`[zecori] adopted ${email} from the allow list into tenant ${tenant.slug} as ${role}`);
   return { id: tenant.id, slug: tenant.slug, role, userId, email, access: 'session' };
 }
 
+async function findMembership(db: Db, userId: string) {
+  const [row] = await db.select({ tenantId: memberships.tenantId, role: memberships.role }).from(memberships).where(eq(memberships.clerkUserId, userId)).limit(1);
+  return row;
+}
+
 /** The tenant of the current request (Node side). Public paths never call this; the middleware has already required a session. */
-export async function resolveTenant(env: Record<string, string | undefined> = process.env): Promise<TenantContext | TenantDenied> {
+export async function resolveTenant(env: Record<string, string | undefined> = process.env, { fresh = false } = {}): Promise<TenantContext | TenantDenied> {
   const db = getDb(env);
   if (authMode(env) !== 'clerk' || !membershipMode(env) || !db) {
     // File-backed or allow-list mode: one tenant, decided by configuration, not by the person.
@@ -78,7 +88,7 @@ export async function resolveTenant(env: Record<string, string | undefined> = pr
   const email = incoming.get(IDENTITY_HEADERS.email);
   if (!userId) return { denied: true, reason: 'no-identity', email };
   const cached = membershipCache.get(userId);
-  if (cached && Date.now() - cached.at < MEMBERSHIP_TTL_MS) return cached.value;
+  if (!fresh && cached && Date.now() - cached.at < MEMBERSHIP_TTL_MS) return cached.value;
   const value = await membershipFor(db, userId, email, env);
   rememberMembership(userId, value);
   return value;
@@ -89,13 +99,28 @@ export const isDenied = (value: TenantContext | TenantDenied): value is TenantDe
 /**
  * For API routes: the tenant, or the 401/403 to return. Every non-public route calls this first
  * (tests/tenancy-routes.test.ts enforces it). A device token is refused everywhere except the one
- * route that opts in with `{ device: true }` — that is what keeps a widget credential read-only.
+ * route that opts in with `{ device: true }`. Viewers are denied unless the handler opts in to
+ * a pure read or serves a stored-data variant without collection or writes. Recheck membership
+ * before any path where a cached writer role could still grant access after a downgrade.
  */
-export async function requireTenant(options: { device?: boolean } = {}): Promise<{ tenant: TenantContext; forbidden: null } | { tenant: null; forbidden: NextResponse }> {
-  const resolved = await resolveTenant();
+export async function requireTenant(options: { device?: boolean; viewer?: 'read' | 'stored' } = {}): Promise<{ tenant: TenantContext; forbidden: null } | { tenant: null; forbidden: NextResponse }> {
+  const resolved = await resolveTenant(process.env, { fresh: options.viewer !== 'read' });
   if (isDenied(resolved)) return { tenant: null, forbidden: NextResponse.json({ error: resolved.reason === 'no-identity' ? 'Unauthorized' : 'Forbidden', account: resolved.email ?? undefined }, { status: resolved.reason === 'no-identity' ? 401 : 403, headers: { 'cache-control': 'no-store', ...(resolved.reason === 'no-identity' ? { 'www-authenticate': 'Bearer' } : {}) } }) };
   if (resolved.access === 'device' && !options.device) return { tenant: null, forbidden: NextResponse.json({ error: 'Forbidden', reason: 'A device token can only read the widget' }, { status: 403, headers: { 'cache-control': 'no-store' } }) };
+  if (!options.viewer && resolved.role === 'viewer') return { tenant: null, forbidden: viewerForbidden() };
   return { tenant: resolved, forbidden: null };
+}
+
+const viewerForbidden = () => NextResponse.json({ error: 'Forbidden', reason: 'Viewer access is read-only' }, { status: 403, headers: { 'cache-control': 'no-store' } });
+
+/** Snapshot ingestion keeps its own bearer authorization. Check any forwarded Clerk session
+ * against explicit memberships only, so a call to the collector endpoint cannot adopt a user. */
+export async function snapshotViewerForbidden(): Promise<NextResponse | null> {
+  if (!membershipMode()) return null;
+  const userId = (await headers()).get(IDENTITY_HEADERS.userId);
+  const db = getDb();
+  if (userId && db && (await findMembership(db, userId))?.role === 'viewer') return viewerForbidden();
+  return null;
 }
 
 /**

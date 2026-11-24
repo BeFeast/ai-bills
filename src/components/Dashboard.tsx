@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BillingSnapshot } from '@/lib/billing';
 import type { UsageResponseBody } from '@/lib/usage-service';
 import { DEFAULT_TZ, fmtDate } from './format';
+import { DashboardReadOnly } from './DashboardAccess';
 import { ProductOverviewPanel } from './ProductOverviewPanel';
 import { PRODUCT_ATTRIBUTION, PRODUCT_TAGLINE, ZecoriMark, ZecoriSignature, ZecoriWordmark } from './Brand';
 import type { ProductOverview } from '@/lib/overview';
@@ -48,7 +49,13 @@ const isView = (value: string | null): value is View => value !== null && Object
 /** The view named in the URL (`?view=accounts`), so a section can be bookmarked and shared; anything else is the overview. */
 const viewFromLocation = (): View => { if (typeof window === 'undefined') return 'overview'; const value = new URLSearchParams(window.location.search).get('view'); return isView(value) ? value : 'overview'; };
 
-export function Dashboard({ hosted = false }: { hosted?: boolean } = {}) {
+export function Dashboard({ hosted = false, readOnly = false }: { hosted?: boolean; readOnly?: boolean } = {}) {
+  return <DashboardReadOnly.Provider value={readOnly}>
+    <DashboardContent hosted={hosted} readOnly={readOnly} />
+  </DashboardReadOnly.Provider>;
+}
+
+function DashboardContent({ hosted, readOnly }: { hosted: boolean; readOnly: boolean }) {
   const [view, setViewState] = useState<View>('overview');
   // Hydration renders the overview; the URL decides right after, and the back button keeps working.
   useEffect(() => {
@@ -93,7 +100,7 @@ export function Dashboard({ hosted = false }: { hosted?: boolean } = {}) {
     if (refreshingRef.current) return;
     refreshingRef.current = true;
     setRefreshing(true);
-    setStatus({ text: 'Refreshing provider quotas…', tone: '' });
+    setStatus({ text: readOnly ? 'Loading stored quotas…' : 'Refreshing provider quotas…', tone: '' });
     const overviewRefresh = refreshOverview();
     const registryRefresh = (async () => {
       try {
@@ -127,7 +134,7 @@ export function Dashboard({ hosted = false }: { hosted?: boolean } = {}) {
       }
     })();
     try {
-      const res = await fetch(`/api/usage${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
+      const res = await fetch(`/api/usage${force && !readOnly ? '?refresh=1' : ''}`, { cache: 'no-store' });
       const data = (await res.json()) as UsageResponseBody;
       setUsage(data);
       const ok = data.accounts.filter((a) => a.ok).length;
@@ -145,7 +152,7 @@ export function Dashboard({ hosted = false }: { hosted?: boolean } = {}) {
       refreshingRef.current = false;
       setRefreshing(false);
     }
-  }, [refreshOverview]);
+  }, [readOnly, refreshOverview]);
 
   useEffect(() => {
     setNow(Date.now());
@@ -200,7 +207,7 @@ export function Dashboard({ hosted = false }: { hosted?: boolean } = {}) {
     >
       {overview && overviewError ? <Notice tone="warn" role="status">{overviewError}. Showing the last loaded overview.</Notice> : null}
       {registryError ? <Notice tone="warn" role="status">{registryError}</Notice> : null}
-      {overview?.links?.proxyManagementUrl && view === 'accounts' ? <div className="toolbar"><ButtonLink size="sm" href={overview.links.proxyManagementUrl} target="_blank" rel="noreferrer">CLIProxyAPI ↗</ButtonLink></div> : null}
+      {!readOnly && overview?.links?.proxyManagementUrl && view === 'accounts' ? <div className="toolbar"><ButtonLink size="sm" href={overview.links.proxyManagementUrl} target="_blank" rel="noreferrer">CLIProxyAPI ↗</ButtonLink></div> : null}
 
       {view === 'overview' && alerts?.active.length ? <Notice tone={alerts.active.some(c => c.state === 'bad') ? 'bad' : 'warn'} role="status">{alerts.active.length} alert{alerts.active.length === 1 ? '' : 's'} active: {alerts.active.slice(0, 3).map(c => c.title).join(' · ')}{alerts.active.length > 3 ? ' · …' : ''} <button type="button" className="text-link" onClick={() => setView('alerts')}>Open alerts →</button></Notice> : null}
       {view === 'overview' && guardsDown.length ? <Notice tone="bad" role="status">Guard down: {guardsDown.map(([, guard]) => guard.message).join(' · ')} <button type="button" className="text-link" onClick={() => setView('alerts')}>Open alerts →</button></Notice> : null}
@@ -208,8 +215,8 @@ export function Dashboard({ hosted = false }: { hosted?: boolean } = {}) {
       {view !== 'accounts' && view !== 'alerts' && view !== 'desktop' && view !== 'sessions' ? <ProductOverviewPanel data={overview} accounts={usage?.accounts ?? []} registry={registry?.accounts ?? []} view={view} onView={setView} error={overviewError} onUpdated={refreshOverview} guardNotes={guardNotes} /> : null}
 
       {view === 'accounts' ? <>
-        {proxyExpired.length ? <Notice tone="bad" role="alert">Proxy OAuth expired for {proxyExpired.map((result) => result.account.label).join(', ')} — re-login the proxy credential. The account browser sign-in is separate and does not fix it.</Notice> : null}
-        {attention && !proxyExpired.length ? <Notice tone="warn" role="status">Some quota connections need attention. Use the controls below to reconnect.</Notice> : null}
+        {proxyExpired.length ? <Notice tone="bad" role="alert">Proxy OAuth expired for {proxyExpired.map((result) => result.account.label).join(', ')}{readOnly ? '.' : ' — re-login the proxy credential. The account browser sign-in is separate and does not fix it.'}</Notice> : null}
+        {attention && !proxyExpired.length ? <Notice tone="warn" role="status">Some quota connections need attention.{readOnly ? '' : ' Use the controls below to reconnect.'}</Notice> : null}
         {usage?.accounts.map((result) => <UsageCard key={result.account.key} result={result} accounts={usage.accounts} now={now} tz={tz} onAuthorized={() => refresh(true)} />)}
         {usage && !usage.accounts.length ? <p className="t-small">No provider accounts are configured for automatic quota collection.</p> : null}
         {!usage ? <p className="t-small">Loading account quotas…</p> : null}

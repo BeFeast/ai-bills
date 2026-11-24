@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { defaultTenantSlug, ensureTenant, getDb } from '@/lib/db';
 import { MAX_SNAPSHOT_BYTES, bearerAccepted, bearerDigest, parseTokenDigests, readBounded, validateSnapshot } from '@/lib/snapshot-ingest';
 import { storeSnapshot } from '@/lib/snapshot-store';
-import { tenantForIngestDigest } from '@/lib/tenant';
+import { snapshotViewerForbidden, tenantForIngestDigest } from '@/lib/tenant';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 const headers = { 'cache-control': 'no-store' };
@@ -10,6 +10,7 @@ const headers = { 'cache-control': 'no-store' };
 /** Collector push: bearer token (hashed on this side), envelope check, stored for the tenant the token names (`ingest_tokens`;
  * environment digests map to the default tenant). Never reads or evaluates the content beyond the envelope and the quota entries it records. */
 export async function PUT(request: Request) {
+  const forbidden = await snapshotViewerForbidden(); if (forbidden) return forbidden;
   const digests = parseTokenDigests(process.env.AI_BILLS_INGEST_TOKEN_SHA256);
   const db = getDb();
   if (!db) return NextResponse.json({ error: 'Snapshot ingest needs the database (DATABASE_URL)' }, { status: 503, headers });

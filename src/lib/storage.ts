@@ -4,6 +4,7 @@ import { historyPoints, journalRecords, quotaObservations, subscriptionOverrides
 import type { AppConfig } from './config';
 import type { CreditSample } from './codex-credits';
 import { getDb, withTenant, type Db } from './db';
+import type { TenantContext } from './tenant';
 
 /**
  * Tenancy phase 5: the database is the only store. Every reader takes the tenant scope; without a
@@ -11,7 +12,7 @@ import { getDb, withTenant, type Db } from './db';
  * and the callers say so instead of inventing data.
  */
 /** Shaped so a TenantContext (which has `id`) can be passed straight in. */
-export type Scope = { id: string | null };
+export type Scope = Pick<TenantContext, 'id'> & Partial<Pick<TenantContext, 'role'>>;
 const dbFor = (scope: Scope | undefined, env = process.env): { db: Db; tenantId: string } | null => {
   const db = scope?.id ? getDb(env) : null;
   return db && scope?.id ? { db, tenantId: scope.id } : null;

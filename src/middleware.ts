@@ -25,7 +25,15 @@ const clerkOptions = (() => { if (authMode() !== 'clerk') return {}; const c = c
 const withClerk = clerkMiddleware(async (auth, request) => {
   // A caller must never be able to present an identity of its own choosing to the handlers.
   const headers = stripIdentityHeaders(request.headers);
-  if (isPublic(request)) return NextResponse.next({ request: { headers } });
+  if (isPublic(request)) {
+    // Keep collector bearer requests public to Clerk. For browser sessions, forward only
+    // the verified identity so the Node handler can enforce the viewer restriction.
+    if (request.nextUrl.pathname === '/api/snapshot' && membershipMode() && !/^Bearer\s+\S+$/i.test(request.headers.get('authorization') ?? '')) {
+      const { userId } = await auth();
+      if (userId) headers.set(IDENTITY_HEADERS.userId, userId);
+    }
+    return NextResponse.next({ request: { headers } });
+  }
   // A machine client presents the tenant's ingest token instead of a session (the collector's browser-quota refresh).
   // API routes only — pages always go through the session — and the Node side resolves the token through
   // ingest_tokens, answering 401 itself when it is not a live one (every API route calls requireTenant first).

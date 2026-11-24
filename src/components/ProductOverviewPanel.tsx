@@ -1,5 +1,7 @@
 'use client';
 
+import { useDashboardReadOnly } from './DashboardAccess';
+
 import { accountResetAdvice } from '@/lib/account-reset-advice';
 import { ResetAdvice } from './ResetAdvice';
 import { useState, type FormEvent, type ReactNode } from 'react';
@@ -71,6 +73,7 @@ const subscriptionColumns: Column<'sub' | 'plan' | 'cost' | 'renew' | 'access'>[
 ];
 
 export function ProductOverviewPanel({ data, accounts, registry = [], view, onView, onUpdated, error, now = Date.now(), guardNotes }: { data: ProductOverview | null; accounts: ProviderUsage[]; registry?: RegistryAccount[]; view: View; onView: (view: View) => void; onUpdated?: () => void | Promise<void>; error?: string; now?: number; guardNotes?: Record<string, string[]> }) {
+  const readOnly = useDashboardReadOnly();
   const [draft, setDraft] = useState<SubscriptionDraft | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
@@ -124,7 +127,7 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
       case 'plan': { const drift = planDrift(s, accounts); return drift ? <Cell main={drift.plan} sub={`reported by the provider · recorded as ${drift.declared}`} /> : s.plan || 'Plan not recorded'; }
       case 'cost': return <Cell main={<span className="tabular">{money(s.amount, s.currency)}</span>} sub={s.amount !== null ? `per ${s.period === 'year' ? 'year' : s.period === 'month' ? 'month' : 'billing period'}${s.costEvidence === 'estimated' ? ' · estimate' : ''}` : null} />;
       case 'renew': return s.renewsAt ? <Cell main={date(s.renewsAt)} sub={s.renewsAt.slice(0,10) < today ? 'Past renewal; check billing' : 'Renews'} /> : s.endsAt ? <Cell main={date(s.endsAt)} sub={s.endsAt.slice(0,10) < today ? 'Recorded end date' : 'Ends'} /> : <Cell main={<span className="date-missing">Date not recorded</span>} sub="Check account billing" />;
-      case 'access': return <AccountBrowserAccess subscription={s}>{view === 'subscriptions' ? <Button variant="ghost" size="sm" aria-label={`Edit ${s.label} subscription`} onClick={() => { setSaveError(''); setDraft({ id: s.id, label: s.label, amount: s.amount === null ? '' : String(s.amount), currency: s.currency, period: s.period, renewsAt: s.renewsAt?.slice(0,10) || '', endsAt: s.endsAt?.slice(0,10) || '', status: s.status }); }}>Edit</Button> : null}</AccountBrowserAccess>;
+      case 'access': return <AccountBrowserAccess subscription={s}>{!readOnly && view === 'subscriptions' ? <Button variant="ghost" size="sm" aria-label={`Edit ${s.label} subscription`} onClick={() => { setSaveError(''); setDraft({ id: s.id, label: s.label, amount: s.amount === null ? '' : String(s.amount), currency: s.currency, period: s.period, renewsAt: s.renewsAt?.slice(0,10) || '', endsAt: s.endsAt?.slice(0,10) || '', status: s.status }); }}>Edit</Button> : null}</AccountBrowserAccess>;
     }
   }
 
@@ -253,8 +256,8 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
       </div>
     </Card> : null}
 
-    <Dialog open={!!draft} title={draft ? `Edit ${draft.label}` : ''} titleId="subscription-editor-title" description="Record the price and dates shown in your billing settings. This does not change the provider subscription." onClose={() => setDraft(null)} busy={saving}>
-      {draft ? <form onSubmit={saveSubscription}>
+    <Dialog open={!readOnly && !!draft} title={draft ? `Edit ${draft.label}` : ''} titleId="subscription-editor-title" description="Record the price and dates shown in your billing settings. This does not change the provider subscription." onClose={() => setDraft(null)} busy={saving}>
+      {!readOnly && draft ? <form onSubmit={saveSubscription}>
         <div className="dialog-grid">
           <Input label="Price" type="number" min="0" step="0.01" value={draft.amount} placeholder="Unknown" onChange={event => setDraft({ ...draft, amount: event.target.value })} />
           <Input label="Currency" required pattern="[A-Z]{3}" maxLength={3} value={draft.currency} onChange={event => setDraft({ ...draft, currency: event.target.value.toUpperCase() })} />

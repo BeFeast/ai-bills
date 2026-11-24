@@ -1,4 +1,5 @@
-import { boolean, doublePrecision, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
+import { boolean, check, doublePrecision, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 
 /**
  * Tenancy schema (spec: Dev/Areas/ai-bills/specs/2026-09-21-multi-tenancy.md). Every table that
@@ -20,9 +21,13 @@ export const memberships = pgTable('memberships', {
   tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
   clerkUserId: text('clerk_user_id').notNull(),
   email: text('email').notNull(),
-  role: text('role', { enum: ['admin', 'member'] }).notNull().default('member'),
+  role: text('role', { enum: ['admin', 'member', 'viewer'] }).notNull().default('member'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-}, table => [uniqueIndex('memberships_tenant_user_idx').on(table.tenantId, table.clerkUserId), index('memberships_user_idx').on(table.clerkUserId)]);
+}, table => [
+  uniqueIndex('memberships_tenant_user_idx').on(table.tenantId, table.clerkUserId),
+  index('memberships_user_idx').on(table.clerkUserId),
+  check('memberships_role_check', sql`${table.role} IN ('admin', 'member', 'viewer')`),
+]);
 
 /** Only the SHA-256 of a token is stored; the collector holds the plaintext. */
 export const ingestTokens = pgTable('ingest_tokens', {

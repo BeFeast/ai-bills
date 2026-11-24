@@ -11,10 +11,11 @@ const headers = { 'cache-control': 'no-store' };
 const accountKey = (value: unknown) => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(value) ? value : null;
 
 export async function GET(request: Request) {
-  const { tenant, forbidden } = await requireTenant(); if (forbidden) return forbidden;
+  const { tenant, forbidden } = await requireTenant({ viewer: 'stored' }); if (forbidden) return forbidden;
   const key = accountKey(new URL(request.url).searchParams.get('accountKey'));
   if (!key) return NextResponse.json({ error: 'Select an account' }, { status: 400, headers });
-  return NextResponse.json({ configured: reauthConfigured(loadConfig()), job: reauthJob(tenant.id, key) }, { headers });
+  const job = reauthJob(tenant.id, key);
+  return NextResponse.json({ configured: reauthConfigured(loadConfig()), job: tenant.role === 'viewer' && job ? { ...job, remoteUrl: null } : job }, { headers });
 }
 
 /** Starts the proxy's OAuth flow for one account. The proxy and its browser profiles are the instance's, not a tenant's:

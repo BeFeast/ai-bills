@@ -1,5 +1,7 @@
 'use client';
 
+import { useDashboardReadOnly } from './DashboardAccess';
+
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { policyChanges, remainingAllowance, reorderCandidate, routingRequest, type RoutingPolicy, type RoutingRequest, type RoutingState, type Validation } from '@/lib/routing-client';
 import { fmtDate, fmtMoney } from './format';
@@ -14,6 +16,7 @@ const requestColumns: Column<'time' | 'route' | 'outcome' | 'liability'>[] = [
 const statusOptions = [{ value: 'approved', label: 'Approved' }, { value: 'hidden', label: 'Hidden for new sessions' }, { value: 'denied', label: 'Denied for all subsequent requests' }];
 
 export function RoutingSection({ tz }: { tz: string }) {
+  const readOnly = useDashboardReadOnly();
   const [state, setState] = useState<RoutingState | null>(null);
   const [draft, setDraft] = useState<RoutingPolicy | null>(null);
   const [tab, setTab] = useState<Tab>('requests');
@@ -32,10 +35,10 @@ export function RoutingSection({ tz }: { tz: string }) {
     fetching.current = true;
     try {
       const data = await routingRequest<RoutingState>('state');
-      if (mounted.current) { setState(data); setDraft((current) => current ?? structuredClone(data.policy)); setLastObserved(new Date().toISOString()); setError(''); }
+      if (mounted.current) { setState(data); setDraft((current) => readOnly ? data.policy : current ?? structuredClone(data.policy)); setLastObserved(new Date().toISOString()); setError(''); }
     } catch (cause) { if (mounted.current) setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { fetching.current = false; }
-  }, []);
+  }, [readOnly]);
   useEffect(() => { mounted.current = true; void refresh(); const id = setInterval(() => void refresh(), 3_000); return () => { mounted.current = false; clearInterval(id); }; }, [refresh]);
 
   useEffect(() => {
@@ -47,12 +50,12 @@ export function RoutingSection({ tz }: { tz: string }) {
     return () => { active = false; clearInterval(id); };
   }, []);
   useEffect(() => {
-    if (!registry || !draft) return;
+    if (readOnly || !registry || !draft) return;
     const missing = registry.accounts.filter((account) => !draft.accounts.some((known) => known.id === account.id));
     if (!missing.length) return;
     setDraft((current) => current ? { ...current, accounts: [...current.accounts, ...missing.map((account) => ({ id: account.id, label: account.label, enabled: false }))] } : current);
     setValidation(null); setValidatedDraft('');
-  }, [registry, state?.policy.version]);
+  }, [readOnly, registry, state?.policy.version]);
 
   function edit(update: (policy: RoutingPolicy) => void) {
     if (!draft) return;
@@ -135,13 +138,13 @@ export function RoutingSection({ tz }: { tz: string }) {
         <Table columns={requestColumns} rows={state.requests.filter((r) => [r.id, r.client_id, r.role, r.model, r.requested_model, r.account_id].join(' ').toLowerCase().includes(query.toLowerCase()))} rowKey={(r) => r.id} renderCell={requestCell} empty="No managed requests observed. Existing traffic outside this service is not included in the allowance." />
       </div> : null}
       {tab === 'models' && draft ? <>
-        <p className="t-small">Hide removes a model from new sessions. Deny blocks subsequent requests, including existing sessions. In-flight attempts retain their liability.</p>
+        {!readOnly ? <p className="t-small">Hide removes a model from new sessions. Deny blocks subsequent requests, including existing sessions. In-flight attempts retain their liability.</p> : null}
         {draft.models.map((model, index) => <div key={model.id} className="bf-card policy-card">
           <div className="policy-card__title"><strong>{model.label}</strong><code className="code-chip">{model.id}</code><Pill tone={model.status === 'approved' ? 'ok' : model.status === 'hidden' ? 'idle' : 'bad'}>{model.status}</Pill></div>
-          <div className="form-grid">
+          {!readOnly ? <div className="form-grid">
             <Input label="Display name" disabled={busy} value={model.label} onChange={(e) => edit((p) => { p.models[index].label = e.target.value; })} />
             <Select label="Availability" disabled={busy} value={model.status} options={statusOptions} onChange={(e) => edit((p) => { p.models[index].status = e.target.value as typeof model.status; })} />
-          </div>
+          </div> : null}
           <span className="t-small">{model.capabilities.join(' · ')} · input {model.input_limit_tokens?.toLocaleString() ?? 'Unknown'} / output {model.output_limit_tokens?.toLocaleString() ?? 'Unknown'} tokens</span>
           <details>
             <summary className="t-small" style={{ fontWeight: 600 }}>Account routes and pricing evidence</summary>
@@ -163,28 +166,30 @@ export function RoutingSection({ tz }: { tz: string }) {
         {role.candidates.map((id, position) => <div className="candidate" key={id}>
           <span className="candidate__pos">{String(position + 1).padStart(2, '0')}</span>
           <span className="candidate__label">{draft.models.find((m) => m.id === id)?.label || id}</span>
+          {!readOnly ? <>
           <Button variant="ghost" size="sm" disabled={busy || position === 0} aria-label={`Move ${id} up in ${role.id}`} onClick={() => edit((p) => { p.roles[index].candidates = reorderCandidate(role.candidates, position, -1); })}>↑</Button>
           <Button variant="ghost" size="sm" disabled={busy || position === role.candidates.length - 1} aria-label={`Move ${id} down in ${role.id}`} onClick={() => edit((p) => { p.roles[index].candidates = reorderCandidate(role.candidates, position, 1); })}>↓</Button>
           <Button variant="ghost" size="sm" disabled={busy} onClick={() => edit((p) => { p.roles[index].candidates = role.candidates.filter((m) => m !== id); })}>Remove</Button>
+          </> : null}
         </div>)}
-        <Select label="Add candidate" disabled={busy} value="" onChange={(e) => { if (e.target.value) edit((p) => { p.roles[index].candidates.push(e.target.value); }); }} options={[{ value: '', label: 'Choose an approved model' }, ...draft.models.filter((m) => m.status === 'approved' && !role.candidates.includes(m.id)).map((m) => ({ value: m.id, label: m.label }))]} />
+        {!readOnly ? <Select label="Add candidate" disabled={busy} value="" onChange={(e) => { if (e.target.value) edit((p) => { p.roles[index].candidates.push(e.target.value); }); }} options={[{ value: '', label: 'Choose an approved model' }, ...draft.models.filter((m) => m.status === 'approved' && !role.candidates.includes(m.id)).map((m) => ({ value: m.id, label: m.label }))]} /> : null}
       </div>)}</div> : null}
       {tab === 'clients' && draft ? <>
         <p className="t-small">These subsets apply to both model listings and request dispatch. Client identity comes from its authenticated connection.</p>
         <div className="card-grid">{draft.clients.map((client, index) => <div key={client.id} className="bf-card policy-card" style={{ gap: 14 }}>
           <h3 className="t-h3 mono">{client.id}</h3>
-          {(['roles', 'models'] as const).map((kind) => <div className="check-group" key={kind}><span className="t-micro">{kind}</span><div className="check-group__items">{draft[kind].map((item) => <Checkbox key={item.id} disabled={busy} checked={client[kind].includes(item.id)} label={'label' in item ? item.label : item.id} onChange={(e) => edit((p) => { p.clients[index][kind] = e.target.checked ? [...client[kind], item.id] : client[kind].filter((id) => id !== item.id); })} />)}</div></div>)}
+          {(['roles', 'models'] as const).map((kind) => <div className="check-group" key={kind}><span className="t-micro">{kind}</span><div className="check-group__items">{draft[kind].map((item) => readOnly ? (client[kind].includes(item.id) ? <span key={item.id}>{'label' in item ? item.label : item.id}</span> : null) : <Checkbox key={item.id} disabled={busy} checked={client[kind].includes(item.id)} label={'label' in item ? item.label : item.id} onChange={(e) => edit((p) => { p.clients[index][kind] = e.target.checked ? [...client[kind], item.id] : client[kind].filter((id) => id !== item.id); })} />)}</div></div>)}
         </div>)}</div>
       </> : null}
       {tab === 'accounts' && draft ? <>
-        <p className="t-small">Discovered accounts enter accounting automatically and remain unenrolled. Enable a configured account route explicitly, then validate and apply the policy. Credentials and upstream bindings remain on the server.</p>
+        {!readOnly ? <p className="t-small">Discovered accounts enter accounting automatically and remain unenrolled. Enable a configured account route explicitly, then validate and apply the policy. Credentials and upstream bindings remain on the server.</p> : null}
         {draft.accounts.map((account, index) => {
           const discovered = registry?.accounts.find((item) => item.id === account.id);
           const routes = draft.models.flatMap((model) => model.routes.filter((route) => route.account_id === account.id).map((route) => ({ model: model.label, billing: route.billing })));
           return <div key={account.id} className="bf-card policy-card" style={{ gap: 8 }}>
             <div className="policy-card__title" style={{ gap: 14 }}>
               <h3 className="t-h3">{account.label}</h3>
-              <Checkbox label="Enroll in routing" checked={account.enabled} disabled={busy || (!routes.length && !account.enabled)} onChange={(event) => edit((policy) => { policy.accounts[index].enabled = event.target.checked; })} />
+              {!readOnly ? <Checkbox label="Enroll in routing" checked={account.enabled} disabled={busy || (!routes.length && !account.enabled)} onChange={(event) => edit((policy) => { policy.accounts[index].enabled = event.target.checked; })} /> : null}
               <span className="mono-faint" style={{ marginLeft: 'auto' }}>{state.policy.accounts.find((item) => item.id === account.id)?.enabled ? 'Active: enrolled' : 'Active: accounting only'}</span>
             </div>
             <span style={{ fontSize: 13 }}>{discovered ? `${discovered.provider} · ${discovered.origin} · billing ${discovered.billingMode}` : 'Configured routing account'}</span>
@@ -194,21 +199,21 @@ export function RoutingSection({ tz }: { tz: string }) {
         })}
       </> : null}
       {tab === 'suggestions' ? <>
-        <p className="t-small">Suggestions never activate themselves. Accept adds a proposal to the draft for validation and explicit Apply.</p>
+        {!readOnly ? <p className="t-small">Suggestions never activate themselves. Accept adds a proposal to the draft for validation and explicit Apply.</p> : null}
         {state.suggestions.map((suggestion) => <div key={suggestion.id} className="bf-card policy-card" style={{ gap: 8 }}>
           <h3 className="t-h3">{suggestion.title || suggestion.id}</h3>
           <span style={{ fontSize: 13, color: 'var(--text-dim)' }}>{suggestion.reason || 'No comparison evidence supplied.'}</span>
           <span className="mono-faint">{suggestion.status || 'pending'}{suggestion.created_at ? ` · ${fmtDate(suggestion.created_at, tz)}` : ''}</span>
-          <div className="toolbar" style={{ marginTop: 4 }}>
+          {!readOnly ? <div className="toolbar" style={{ marginTop: 4 }}>
             <Button variant="secondary" size="sm" disabled={busy || changes.length > 0 || (suggestion.status !== undefined && suggestion.status !== 'pending')} onClick={() => void decideSuggestion(suggestion.id, 'accept')}>Accept into draft</Button>
             <Button variant="ghost" size="sm" disabled={busy || (suggestion.status !== undefined && suggestion.status !== 'pending')} onClick={() => void decideSuggestion(suggestion.id, 'reject')}>Reject</Button>
-          </div>
+          </div> : null}
           {changes.length ? <span className="t-small">Apply or discard your current draft before accepting another suggestion.</span> : null}
         </div>)}
         {!state.suggestions.length ? <p className="t-small">No suggestions available. The active catalog stays unchanged.</p> : null}
       </> : null}
       </div>
-      {changes.length || conflict || validation ? <div className="bf-card bf-card--selected policy-card review">
+      {!readOnly && (changes.length || conflict || validation) ? <div className="bf-card bf-card--selected policy-card review">
         <h3 className="t-h3">Review draft changes</h3>
         {conflict ? <Notice tone="warn">Active policy changed to v{state.policy.version}; this draft started from v{draft?.version}. Reload the active policy and reapply your intended edits.</Notice> : null}
         <pre className="code-box">{changes.length ? changes.map((line) => `• ${line}`).join('\n') : 'No policy changes.'}</pre>

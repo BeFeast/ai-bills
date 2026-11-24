@@ -1,4 +1,5 @@
 import type { accountResetAdvice } from '@/lib/account-reset-advice';
+import { useDashboardReadOnly } from './DashboardAccess';
 import { fmtDate } from './format';
 import { ButtonLink, Card, Pill } from './ui';
 
@@ -7,9 +8,10 @@ export function ResetAdvice({ reset, label, tz }: {
   label?: string;
   tz?: string;
 }) {
+  const readOnly = useDashboardReadOnly();
   const { advice, history, manageUrl } = reset;
   if (!advice.availableCount && !history.length) return null;
-  const manage = manageUrl && advice.availableCount > 0
+  const manage = !readOnly && manageUrl && advice.availableCount > 0
     ? <ButtonLink href={manageUrl} target="_blank" rel="noreferrer" size="sm">Manage resets</ButtonLink>
     : null;
   return <Card title={<>{label ? `${label} · ` : ''}{advice.title ?? 'Usage limit resets'}{' '}

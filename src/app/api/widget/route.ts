@@ -6,7 +6,7 @@ export const dynamic = 'force-dynamic';
 const headers = { 'cache-control': 'no-store' };
 /** The desktop widget's read: a device token or a signed-in person. The ingest token feeds this instance; it does not read it. */
 export async function GET() {
-  const { tenant, forbidden } = await requireTenant({ device: true }); if (forbidden) return forbidden;
+  const { tenant, forbidden } = await requireTenant({ device: true, viewer: 'stored' }); if (forbidden) return forbidden;
   if (tenant.access === 'ingest') return NextResponse.json({ error: 'Forbidden', reason: 'An ingest token cannot read the widget' }, { status: 403, headers });
   try { return NextResponse.json(await widgetPayload(tenant), { headers }); }
   catch (error) {

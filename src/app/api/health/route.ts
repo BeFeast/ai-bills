@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { sourceHealth } from '@/lib/source-health';
 import { loadConfig } from '@/lib/config';
-import { defaultTenant, getDb } from '@/lib/db';
+import { defaultTenantSlug, getDb } from '@/lib/db';
 import { readSnapshot } from '@/lib/storage';
 
 export const dynamic = 'force-dynamic';
@@ -10,6 +10,11 @@ export const dynamic = 'force-dynamic';
 export async function GET() {
   let snapshot: unknown = {};
   const db = getDb();
-  if (db) { try { snapshot = (await readSnapshot(loadConfig(), { id: (await defaultTenant(db)).id })).body; } catch { snapshot = {}; } }
+  if (db) {
+    try {
+      const tenant = await db.query.tenants.findFirst({ where: (table, { eq }) => eq(table.slug, defaultTenantSlug()), columns: { id: true } });
+      if (tenant) snapshot = (await readSnapshot(loadConfig(), tenant)).body;
+    } catch { snapshot = {}; }
+  }
   return NextResponse.json(sourceHealth(Date.now(), snapshot), { headers: { 'cache-control': 'no-store' } });
 }

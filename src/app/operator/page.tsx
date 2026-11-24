@@ -1,3 +1,4 @@
+import { forbidden } from 'next/navigation';
 import { getDb } from '@/lib/db';
 import { isOperator, operatorOverview, type OperatorTenantRow } from '@/lib/operator';
 import { isDenied, resolveTenant } from '@/lib/tenant';
@@ -11,8 +12,9 @@ const tone = (row: OperatorTenantRow, now: number) => !row.lastReceivedAt ? 'bad
 
 /** Operator screen: one row per tenant. Read under the operator context, so it needs the operator address, not a tenant's membership. */
 export default async function OperatorPage() {
-  const tenant = await resolveTenant();
+  const tenant = await resolveTenant(process.env, { fresh: true });
   if (isDenied(tenant)) return <ForbiddenNotice email={tenant.email} />;
+  if (tenant.role === 'viewer') forbidden();
   if (!isOperator(tenant)) return <ForbiddenNotice email={tenant.email} />;
   const db = getDb();
   if (!db) return <main className="auth-page"><p className="auth-page__lead">No database configured — this instance is its only tenant.</p></main>;

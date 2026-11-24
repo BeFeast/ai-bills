@@ -7,6 +7,7 @@ import type { TenantContext } from './tenant';
 
 /** Platform operators are named by address in AI_BILLS_OPERATOR_EMAILS; without Clerk the single configured tenant's admin is the operator. */
 export function isOperator(tenant: TenantContext, env: Record<string, string | undefined> = process.env): boolean {
+  if (tenant.role === 'viewer') return false;
   if (tenant.userId === null) return tenant.role === 'admin';
   return Boolean(tenant.email) && parseEmailList(env.AI_BILLS_OPERATOR_EMAILS).includes(normalizeEmail(tenant.email!));
 }
