@@ -204,6 +204,26 @@ describe('Widget payload for Antigravity, Meta Muse, xAI and Cursor on-demand', 
       snapshot: { body: {}, version: FETCHED_AT }, now: NOW, timezone: 'UTC',
     }).accounts[0];
     expect(usageRow.headline).toMatchObject({ label: 'Weekly', remainingPercent: 35, resetsAt: '2026-11-25T00:00:00Z' });
+
+    const retained = fetchMetaFromSnapshot(base.account, {
+      meta_usage: { 'dev@example.invalid': {
+        ok: true, fetched_at: FETCHED_AT, source: 'retained',
+        data: { is_subs_active: true, subs_usage: {
+          window: { used_percent: 0, resets_at: null, window_duration_mins: 300 },
+          weekly: { used_percent: 65, resets_at: '2026-11-25T00:00:00Z' },
+        } },
+      } },
+    });
+    const retainedRow = buildWidgetPayload({
+      usage: wrapUsage([retained]), snapshot: { body: {}, version: FETCHED_AT }, now: NOW, timezone: 'UTC',
+    }).accounts[0];
+    expect(retainedRow).toMatchObject({
+      state: 'stale',
+      windows: expect.arrayContaining([
+        expect.objectContaining({ label: '5h window', remainingPercent: 100, resetsAt: null }),
+        expect.objectContaining({ label: 'Weekly', remainingPercent: 35, resetsAt: '2026-11-25T00:00:00Z' }),
+      ]),
+    });
   });
 
   it('projects xAI GrokBuild weekly pool and Cursor on-demand subline conditionally', () => {

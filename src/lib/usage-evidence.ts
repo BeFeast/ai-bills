@@ -20,6 +20,11 @@ export function usageEvidence(result: ProviderUsage, now: number, maxAgeSeconds 
     const data = result.data as ClaudeUsagePayload | undefined;
     if (data && (data.five_hour || data.seven_day || data.limits?.length)) return { state: 'stale', lastKnown: true, message: `Showing the last known quota; the newest refresh failed: ${result.direct?.error ?? 'no newer observation'}.` };
   }
+  if (result.account.provider === 'meta' && result.source === 'retained') {
+    const lastKnown = now - observed <= BROWSER_LAST_KNOWN_MS;
+    return { state: 'stale', ...(lastKnown ? { lastKnown: true as const } : {}),
+      message: `The newest Meta quota read failed: ${result.direct?.error ?? 'no newer observation'}.` };
+  }
   if (now - observed > maxAgeSeconds * 1000 && result.source === 'retained' && BROWSER_PROVIDERS.includes(result.account.provider) && now - observed <= BROWSER_LAST_KNOWN_MS) {
     return { state: 'stale', lastKnown: true, message: `Last known quota; the newest read failed: ${result.direct?.error ?? 'no newer observation'}.` };
   }

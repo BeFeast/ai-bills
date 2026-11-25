@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read Meta Muse subscription state and quota via CLIProxyAPI api-call (strictly API-only, no CDP).
+"""Read Meta Muse subscription state and quota via CLIProxyAPI and the account-bound Meta portal.
 
 Reads local `dca_token` from the Meta auth file in AI_BILLS_CLIPROXY_AUTH_DIR and calls
 POST https://api.meta.ai/muse-code/key (x-api-version: 1.0.0, body {}) through CLIProxyAPI
@@ -9,16 +9,17 @@ Security invariant: `api_key`, `dca_token`, `access_token`, `user_avatar_url`, `
 `user_full_name`, and any other non-allowlisted fields are strictly stripped and NEVER written
 to stdout or the snapshot.
 
-When Meta includes `subs_usage` (`window` / `weekly`), numeric percentages are published.
-While Meta omits `subs_usage`, active quota cooldowns from CLIProxyAPI `auth-files` project
-as 0% left until `retry_at`; without cooldown and with `is_subs_active: true`, the account is
-published as healthy `Active` with no invented percentage."""
+When Meta includes `subs_usage`, prefer it. For an explicitly bound account, fill missing
+usage from the subscription-quota JSON used by the Meta portal, using its own browser session.
+Otherwise active cooldowns project as 0% left until `retry_at`, and an active subscription
+without quota data has no percentage."""
 import hashlib
 import json
 import math
 import os
 import random
 import re
+import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,7 @@ META_API_VERSION = '1.0.0'
 RETRY_DELAYS = ((2, 4),)
 TRANSIENT = {429, 500, 502, 503, 504}
 RETAIN_SECONDS = 6 * 3600
+PORTAL_MAX_AGE_SECONDS = 600
 EXPIRED_AUTH = re.compile(r'invalid[ _-]?grant|authentication[ _-]?error|re-?authenticat', re.IGNORECASE)
 EXPIRED_ERROR = 'Proxy OAuth expired — re-login proxy'
 
@@ -62,6 +64,60 @@ def finite_float(value):
         return num if math.isfinite(num) else None
     except (ValueError, TypeError):
         return None
+
+
+def parse_portal_quota(quota, now):
+    if not isinstance(quota, dict):
+        raise ValueError
+    observed = parse_time(quota.get('as_of'))
+    if not observed or not -60 <= (now - observed).total_seconds() <= PORTAL_MAX_AGE_SECONDS:
+        raise ValueError
+
+    def window(kind):
+        used = finite_float(quota.get(kind + '_weighted_used'))
+        limit = finite_float(quota.get(kind + '_weighted_limit'))
+        reset_value = quota.get(kind + '_resets_at')
+        reset = parse_time(reset_value)
+        if used is None or used < 0 or limit is None or limit <= 0:
+            raise ValueError
+        if reset is None and (reset_value is not None or kind != 'window' or used != 0):
+            raise ValueError
+        if reset is not None and reset <= now:
+            raise ValueError
+        return {'used_percent': round(min(used / limit, 1) * 100, 2),
+                'resets_at': reset.isoformat() if reset else None}
+
+    current = window('window')
+    weekly = window('weekly')
+    duration = finite_float(quota.get('window_duration_secs'))
+    if duration is None or duration < 60:
+        raise ValueError
+    current['window_duration_mins'] = round(duration / 60)
+    return {'window': current, 'weekly': weekly}, observed
+
+
+def read_portal_quota(endpoint, team_id, email):
+    result = subprocess.run(
+        ['node', str(Path(__file__).with_name('ai-meta-web-quota.mjs')), endpoint, team_id, email],
+        capture_output=True, check=True, timeout=14,
+        env={'PATH': os.environ.get('PATH', os.defpath)},
+    )
+    return json.loads(result.stdout)
+
+
+def fill_portal_quota(entry, prior, cooldowns, now, portal, email, read_portal):
+    try:
+        quota, observed = parse_portal_quota(read_portal(*portal, email), now)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        entry.update(ok=False, status=None, error='Meta portal quota unavailable or stale')
+        entry.pop('data', None)
+        entry.pop('source', None)
+        if isinstance(prior, dict) and isinstance(prior.get('data'), dict) and prior['data'].get('subs_usage'):
+            retain_previous(entry, prior, cooldowns, now)
+        return
+    entry['data']['subs_usage'] = quota
+    entry['data']['status_mode'] = 'usage'
+    entry.update(fetched_at=observed.isoformat(), source='web')
 
 
 def load_previous(path, bucket='meta_usage'):
@@ -317,7 +373,8 @@ def retain_previous(entry, prior, cooldowns, now):
 
 
 def collect(auth_dir, mgmt_url=None, mgmt_key=None, client_key=None, auth_files_path=None,
-            open_url=urlopen, previous=None, sleep=time.sleep, now=None):
+            open_url=urlopen, previous=None, sleep=time.sleep, now=None,
+            portal=None, read_portal=read_portal_quota):
     if not Path(auth_dir).is_dir():
         raise FileNotFoundError('Proxy auth inventory is unavailable')
     previous = previous or {}
@@ -371,6 +428,12 @@ def collect(auth_dir, mgmt_url=None, mgmt_key=None, client_key=None, auth_files_
                 try:
                     sanitized = sanitize_response(payload, cooldowns)
                     entry.update(ok=True, status=status, data=sanitized, source='direct')
+                    usage = sanitized['subs_usage'] or {}
+                    complete = all('used_percent' in usage.get(kind, {}) for kind in ('window', 'weekly'))
+                    if (portal and unique and norm_email == portal[2]
+                            and sanitized['is_subs_active'] is True and not complete
+                            and (not sanitized['user_email'] or sanitized['user_email'].lower() == norm_email)):
+                        fill_portal_quota(entry, prior, cooldowns, attempted, portal[:2], norm_email, read_portal)
                 except ValueError as err:
                     entry.update(status=status, error=str(err))
                     retain_previous(entry, prior, cooldowns, attempted)
@@ -389,6 +452,8 @@ def collect(auth_dir, mgmt_url=None, mgmt_key=None, client_key=None, auth_files_
 
 
 if __name__ == '__main__':
+    portal = (os.environ.get('AI_BILLS_META_CDP_URL'), os.environ.get('AI_BILLS_META_TEAM_ID'),
+              os.environ.get('AI_BILLS_META_EMAIL', '').strip().lower())
     print(json.dumps(collect(
         os.environ['AI_BILLS_CLIPROXY_AUTH_DIR'],
         mgmt_url=os.environ.get('AI_BILLS_CLIPROXY_MGMT_URL'),
@@ -396,4 +461,5 @@ if __name__ == '__main__':
         client_key=os.environ.get('AI_BILLS_CLIPROXY_CLIENT_KEY'),
         auth_files_path=os.environ.get('AI_BILLS_AUTH_FILES_FILE'),
         previous=load_previous(os.environ.get('AI_BILLS_PREVIOUS_SNAPSHOT'), 'meta_usage'),
+        portal=portal if all(portal) else None,
     )))

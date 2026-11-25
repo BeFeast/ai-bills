@@ -66,7 +66,11 @@ def project(snapshot, now=None):
                     for kind in ('window', 'weekly'):
                         window = subs_usage.get(kind)
                         if isinstance(window, dict) and window.get('used_percent') is not None:
-                            windows.append((window.get('used_percent'), window.get('resets_at')))
+                            used, reset = window['used_percent'], window.get('resets_at')
+                            # Meta starts the rolling reset timer with the first request.
+                            if kind == 'window' and type(used) in (int, float) and used == 0 and reset is None:
+                                continue
+                            windows.append((used, reset))
                 if not windows:
                     for cd in data.get('cooldowns') or []:
                         if isinstance(cd, dict) and cd.get('retry_at'):

@@ -269,6 +269,80 @@ class MetaMuseCollectorTests(unittest.TestCase):
             self.assertAlmostEqual(projected[stable]['remaining_fraction'], 0.28)
             self.assertEqual(projected[stable]['reset_at'], '2026-11-25T00:00:00+00:00')
 
+    def _portal_quota(self):
+        # Synthetic values in the subscription_quota response's field format.
+        return {
+            'as_of': int(NOW.timestamp()) - 30,
+            'window_duration_secs': 18000,
+            'window_weighted_limit': '2000000',
+            'window_weighted_used': '0',
+            'window_resets_at': None,
+            'weekly_weighted_limit': '5000000',
+            'weekly_weighted_used': '2761000',
+            'weekly_resets_at': int((NOW + timedelta(days=5)).timestamp()),
+            'api_key': 'LLM|synthetic-minted-api-key-NEVER-LEAK',
+        }
+
+    def _collect_portal(self, auth_dir, auth_files, reader, **kwargs):
+        return meta_mod.collect(
+            auth_dir, MGMT_URL, 'mgmt', None, auth_files,
+            open_url=lambda req, timeout: fake_response({'status_code': 200, 'body': self._mint_payload()}),
+            sleep=lambda _: None, now=NOW,
+            portal=('http://example.invalid:9222', '42', 'user@example.invalid'),
+            read_portal=reader, **kwargs,
+        )
+
+    def test_portal_quota_fills_both_windows_and_projects_weekly_when_idle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auth_dir, auth_files = self._setup(directory)
+
+            def reader(endpoint, team_id, email):
+                self.assertEqual((endpoint, team_id, email), ('http://example.invalid:9222', '42', 'user@example.invalid'))
+                return self._portal_quota()
+
+            result = self._collect_portal(auth_dir, auth_files, reader)
+            self._assert_no_secrets(result)
+            entry = result['user@example.invalid']
+            self.assertEqual(entry['source'], 'web')
+            self.assertEqual(entry['fetched_at'], '2026-11-21T13:59:30+00:00')
+            self.assertEqual(entry['data']['status_mode'], 'usage')
+            self.assertEqual(entry['data']['subs_usage'], {
+                'window': {'used_percent': 0.0, 'resets_at': None, 'window_duration_mins': 300},
+                'weekly': {'used_percent': 55.22, 'resets_at': '2026-11-26T14:00:00+00:00'},
+            })
+            stable = meta_mod.credential_id('meta', 'user@example.invalid')
+            projected = projection_mod.project({'meta_usage': result}, now=NOW)
+            self.assertAlmostEqual(projected[stable]['remaining_fraction'], 0.4478)
+            self.assertEqual(projected[stable]['reset_at'], '2026-11-26T14:00:00+00:00')
+
+    def test_portal_invalid_response_retains_observation_without_freshening_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auth_dir, auth_files = self._setup(directory)
+            valid = self._collect_portal(auth_dir, auth_files, lambda *args: self._portal_quota())
+            for change in ({'weekly_weighted_used': None}, {'window_weighted_limit': '0'}, {'as_of': 1}):
+                with self.subTest(change=change):
+                    def malformed(*args):
+                        return {**self._portal_quota(), **change}
+
+                    failed = self._collect_portal(auth_dir, auth_files, malformed)
+                    self.assertFalse(failed['user@example.invalid']['ok'])
+                    self.assertNotIn('data', failed['user@example.invalid'])
+                    retained = self._collect_portal(auth_dir, auth_files, malformed, previous=valid)
+                    entry = retained['user@example.invalid']
+                    self.assertEqual(entry['source'], 'retained')
+                    self.assertEqual(entry['fetched_at'], valid['user@example.invalid']['fetched_at'])
+                    self.assertEqual(entry['data']['subs_usage']['weekly']['used_percent'], 55.22)
+
+    def test_portal_window_has_reset_while_active(self):
+        reset = NOW + timedelta(hours=1)
+        raw = {**self._portal_quota(), 'window_weighted_used': '400000', 'window_resets_at': int(reset.timestamp())}
+        quota, _ = meta_mod.parse_portal_quota(raw, NOW)
+        self.assertEqual(quota['window']['used_percent'], 20)
+        self.assertEqual(quota['window']['resets_at'], reset.isoformat())
+        raw['window_resets_at'] = None
+        with self.assertRaises(ValueError):
+            meta_mod.parse_portal_quota(raw, NOW)
+
     def test_subs_usage_absent_with_active_cooldown_yields_zero_percent(self):
         with tempfile.TemporaryDirectory() as directory:
             auth_dir, auth_files = self._setup(directory, cooldowns=[

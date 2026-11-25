@@ -56,7 +56,8 @@ export function sourceHealth(now = Date.now(), snapshot: unknown = {}) {
     const browser = BROWSER_PROVIDERS.includes(account.provider);
     const lastKnownMs = account.provider === 'claude' ? CLAUDE_LAST_KNOWN_MS : browser && chosen?.source === 'retained' ? BROWSER_LAST_KNOWN_MS : 0;
     const lastKnown = lastKnownMs > 0 && chosen?.ok === true && Number.isFinite(time) && time <= now + 60_000 && now - time <= lastKnownMs;
-    const status = !observedAt ? 'missing' : current && chosen!.ok && !chosen!.source ? 'fresh' : lastKnown ? 'fallback' : !current ? 'stale' : chosen!.ok ? 'fresh' : 'error';
+    const metaRetained = account.provider === 'meta' && chosen?.source === 'retained';
+    const status = !observedAt ? 'missing' : metaRetained ? 'stale' : current && chosen!.ok && !chosen!.source ? 'fresh' : lastKnown ? 'fallback' : !current ? 'stale' : chosen!.ok ? 'fresh' : 'error';
     // The browser path describes this process's own session, never a collector observation.
     const browserCurrent = Boolean(inProcess) && current;
     return { id: account.key, provider: account.provider as string, expected: true, status, observedAt, maxAgeSeconds: status === 'fallback' ? lastKnownMs / 1000 : 600,
