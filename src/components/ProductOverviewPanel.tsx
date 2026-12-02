@@ -18,8 +18,13 @@ import { planDrift } from '@/lib/plans';
 import { Button, ButtonLink, Card, Cell, Dialog, Input, Notice, Panel, Pill, Progress, Select, StatTile, Table, TileGrid, type Column } from './ui';
 
 type View = 'overview' | 'subscriptions' | 'accounts' | 'usage' | 'alerts' | 'routing' | 'details';
-type SubscriptionDraft = { id: string; label: string; amount: string; currency: string; period: 'month' | 'year' | 'unknown'; renewsAt: string; endsAt: string; status: string };
-const money = (amount: number | null, currency = 'USD') => amount === null ? 'Price not recorded' : new Intl.NumberFormat('en', { style: 'currency', currency, maximumFractionDigits: 2 }).format(amount);
+type SubscriptionDraft = { id: string; label: string; amount: string; currency: string; period: 'month' | 'year' | 'unknown'; renewsAt: string; endsAt: string; status: string; category: ProductSubscription['category']; kind: ProductSubscription['kind']; paymentMethod: string; billingAccount: string; cancelUrl: string; baseline: Record<BillingField, string | null> };
+type BillingField = 'category' | 'kind' | 'paymentMethod' | 'billingAccount' | 'cancelUrl';
+/** The date that matters next: a renewal confirmed by charges moves forward; an unconfirmed one stays on the recorded date. */
+const nextDate = (s: ProductSubscription) => s.renewal?.nextRenewsAt ?? s.renewsAt;
+const statusOptions = [{ value: 'active', label: 'Active' }, { value: 'past_due', label: 'Past due (payment failed)' }, { value: 'cancelled', label: 'Cancelled' }, { value: 'expired', label: 'Expired' }, { value: 'unknown', label: 'Unknown' }];
+const moneyList = (rows: { currency: string; amount: number }[]) => rows.map(row => money(row.amount, row.currency)).join(' + ');
+const money = (amount: number | null, currency = 'USD') => amount === null ? 'Price not recorded' : new Intl.NumberFormat('en', { style: 'currency', currency }).format(amount);
 function date(value: string | null) { return value && Number.isFinite(Date.parse(value)) ? new Date(value.length === 10 ? `${value}T12:00:00Z` : value).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Jerusalem' }) : null; }
 /** Client ids are free-form; map the known CLIs onto a provider mark, a display name and a share-bar colour. */
 function clientIdentity(name: string): { display: string; provider: string; color: string } {
@@ -68,6 +73,9 @@ function spendAmount(c: OverviewUsageGroup, amount: number | null): string {
   return amount ? `≥ ${fmtMoney(amount)}` : 'API price unknown';
 }
 
+const meteredColumns: Column<'sub' | 'kind' | 'spend' | 'access'>[] = [
+  { key: 'sub', label: 'Account' }, { key: 'kind', label: 'Billing' }, { key: 'spend', label: 'Charged this month' }, { key: 'access', label: 'Access' },
+];
 const subscriptionColumns: Column<'sub' | 'plan' | 'cost' | 'renew' | 'access'>[] = [
   { key: 'sub', label: 'Subscription / account' }, { key: 'plan', label: 'Plan' }, { key: 'cost', label: 'Cost' }, { key: 'renew', label: 'Renewal or expiry' }, { key: 'access', label: 'Access' },
 ];
@@ -82,8 +90,12 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
     if (!draft) return;
     setSaving(true); setSaveError('');
     try {
-      const { label: _label, ...values } = draft;
-      const response = await fetch('/api/overview', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...values, amount: draft.amount === '' ? null : Number(draft.amount), renewsAt: draft.renewsAt || null, endsAt: draft.endsAt || null }) });
+      const { label: _label, category, kind, paymentMethod, billingAccount, cancelUrl, baseline, ...values } = draft;
+      // Billing fields are sent only when edited in this dialog (compared with what it opened with, not with a
+      // refreshed copy), so a later inventory update is never overwritten by a stale value.
+      const billing = Object.fromEntries(Object.entries({ category, kind, paymentMethod: paymentMethod.trim() || null, billingAccount: billingAccount.trim() || null, cancelUrl: cancelUrl.trim() || null })
+        .filter(([field, value]) => baseline[field as BillingField] !== value));
+      const response = await fetch('/api/overview', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...values, ...billing, amount: draft.amount === '' ? null : Number(draft.amount), renewsAt: draft.renewsAt || null, endsAt: draft.endsAt || null }) });
       const result = await response.json();
       if (!response.ok) throw new Error(typeof result.error === 'string' ? result.error : 'Unable to save subscription.');
       await onUpdated?.(); setDraft(null);
@@ -91,9 +103,12 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
     finally { setSaving(false); }
   }
   if (!data) return <Card title="Your subscriptions and usage" aria-label="Zecori is loading"><div className="intro"><ZecoriMark size={56} /><div className="intro__text"><p className="intro__lead">Zecori, your AI treasurer, is opening the books.</p><p className="t-small">{error || 'Loading subscription prices, remaining quota and usage…'}</p></div></div></Card>;
-  const subscriptions = data.subscriptions.filter(s => s.status !== 'cancelled' && s.status !== 'expired');
+  // Metered (PAYG) and prepaid rows have no fixed price or renewal: they get their own section below the plans.
+  const subscriptions = data.subscriptions.filter(s => s.status !== 'cancelled' && s.status !== 'expired' && (s.kind ?? 'subscription') === 'subscription');
+  // Like the full plan list, ended metered rows stay listed so a mistaken status can be edited back.
+  const metered = data.subscriptions.filter(s => (s.kind ?? 'subscription') !== 'subscription');
   const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Jerusalem' });
-  const upcoming = subscriptions.filter(s => (s.renewsAt || s.endsAt || '').slice(0,10) >= today).sort((a,b) => (a.renewsAt || a.endsAt || '').localeCompare(b.renewsAt || b.endsAt || ''));
+  const upcoming = subscriptions.filter(s => (nextDate(s) || s.endsAt || '').slice(0,10) >= today).sort((a,b) => (nextDate(a) || a.endsAt || '').localeCompare(nextDate(b) || b.endsAt || ''));
   const costs = data.summary.knownMonthlyCosts.map(c => money(c.amount,c.currency)).join(' + ') || 'Not recorded';
   const api = data.usage.apiEquivalentUsd ?? data.usage.pricedApiEquivalentUsd;
   const partialApi = data.usage.apiEquivalentUsd === null && api !== null;
@@ -115,20 +130,40 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
   const declaredOnly = otherAccounts.filter(account => !liveAccounts.includes(account));
   const shownAccounts = liveAccounts;
   const usageSubtitle = data.usage.tokens === null ? (confirmedSubset ? `≥ ${fmtTokens(confirmedTokens ?? 0)} tokens · ≥ ${data.usage.reconciliation?.confirmedRequests?.toLocaleString() ?? 'Unknown'} requests · confirmed subset` : 'Monthly usage unavailable') : `${fmtTokens(data.usage.tokens)} tokens · ${data.usage.requests?.toLocaleString() ?? 'Unknown'} requests`;
-  const shownSubscriptions = view === 'overview' ? subscriptions.slice(0, 4) : data.subscriptions;
+  const shownSubscriptions = view === 'overview' ? subscriptions.slice(0, 4) : data.subscriptions.filter(s => (s.kind ?? 'subscription') === 'subscription');
 
   const endedButActive = (s: ProductSubscription) => s.status === 'active' && !s.renewsAt && Boolean(s.endsAt) && s.endsAt!.slice(0, 10) < today;
 
   function subscriptionCell(s: ProductSubscription, column: Column<typeof subscriptionColumns[number]['key']>): ReactNode {
     switch (column.key) {
       // A recorded service period that is over contradicts an `active` status: say so instead of counting the plan as current.
-      case 'sub': return <div className="identity"><ProviderIcon provider={s.provider} /><Cell main={s.label} sub={`${s.provider}${s.status === 'cancelled' || s.status === 'expired' ? ` · ${s.status}` : s.status !== 'active' ? ' · status unverified' : endedButActive(s) ? ' · ended, still marked active' : ''}`} /></div>;
+      case 'sub': return <div className="identity"><ProviderIcon provider={s.provider} /><Cell main={s.label} sub={`${s.provider}${s.category === 'infrastructure' ? ' · infrastructure' : ''}${s.status === 'cancelled' || s.status === 'expired' ? ` · ${s.status}` : s.status === 'past_due' ? ' · payment past due' : s.status !== 'active' ? ' · status unverified' : endedButActive(s) ? ' · ended, still marked active' : ''}${s.billingAccount && s.billingAccount !== s.label ? ` · billed to ${s.billingAccount}` : ''}`} /></div>;
       // The provider's own usage endpoint outranks the inventory text: show what it reports and what was recorded.
       case 'plan': { const drift = planDrift(s, accounts); return drift ? <Cell main={drift.plan} sub={`reported by the provider · recorded as ${drift.declared}`} /> : s.plan || 'Plan not recorded'; }
-      case 'cost': return <Cell main={<span className="tabular">{money(s.amount, s.currency)}</span>} sub={s.amount !== null ? `per ${s.period === 'year' ? 'year' : s.period === 'month' ? 'month' : 'billing period'}${s.costEvidence === 'estimated' ? ' · estimate' : ''}` : null} />;
-      case 'renew': return s.renewsAt ? <Cell main={date(s.renewsAt)} sub={s.renewsAt.slice(0,10) < today ? 'Past renewal; check billing' : 'Renews'} /> : s.endsAt ? <Cell main={date(s.endsAt)} sub={s.endsAt.slice(0,10) < today ? 'Recorded end date' : 'Ends'} /> : <Cell main={<span className="date-missing">Date not recorded</span>} sub="Check account billing" />;
-      case 'access': return <AccountBrowserAccess subscription={s}>{!readOnly && view === 'subscriptions' ? <Button variant="ghost" size="sm" aria-label={`Edit ${s.label} subscription`} onClick={() => { setSaveError(''); setDraft({ id: s.id, label: s.label, amount: s.amount === null ? '' : String(s.amount), currency: s.currency, period: s.period, renewsAt: s.renewsAt?.slice(0,10) || '', endsAt: s.endsAt?.slice(0,10) || '', status: s.status }); }}>Edit</Button> : null}</AccountBrowserAccess>;
+      case 'cost': {
+        const change = s.conditions?.find(condition => condition.kind === 'price_change');
+        const sub = [s.amount !== null ? `per ${s.period === 'year' ? 'year' : s.period === 'month' ? 'month' : 'billing period'}${s.costEvidence === 'estimated' ? ' · estimate' : ''}` : null, s.paymentMethod, s.lastCharge ? `last charged ${date(s.lastCharge.at)}${s.lastCharge.amount !== null && s.lastCharge.currency ? ` · ${money(s.lastCharge.amount, s.lastCharge.currency)}` : ''}` : null].filter(Boolean).join(' · ');
+        return <Cell main={<span className="tabular">{money(s.amount, s.currency)}{change ? <> <Pill tone="warn" title={`Charged ${money(change.chargeAmount, change.currency)} on ${date(change.chargeDate)}; recorded price ${money(change.expectedAmount, change.currency)}`}>price {change.changePercent > 0 ? '+' : ''}{change.changePercent}%</Pill></> : null}</span>} sub={sub || null} />;
+      }
+      case 'renew': return renewalCell(s);
+      case 'access': return <AccountBrowserAccess subscription={s}>{s.cancelUrl && !readOnly && view === 'subscriptions' ? <ButtonLink variant="ghost" size="sm" href={s.cancelUrl} target="_blank" rel="noreferrer" aria-label={`Cancel page for ${s.label}`}>Cancel page ↗</ButtonLink> : null}{!readOnly && view === 'subscriptions' ? <Button variant="ghost" size="sm" aria-label={`Edit ${s.label} subscription`} onClick={() => editSubscription(s)}>Edit</Button> : null}</AccountBrowserAccess>;
     }
+  }
+
+  function editSubscription(s: ProductSubscription) {
+    setSaveError('');
+    setDraft({ id: s.id, label: s.label, amount: s.amount === null ? '' : String(s.amount), currency: s.currency, period: s.period, renewsAt: s.renewsAt?.slice(0,10) || '', endsAt: s.endsAt?.slice(0,10) || '', status: s.status,
+      category: s.category ?? 'ai', kind: s.kind ?? 'subscription', paymentMethod: s.paymentMethod ?? '', billingAccount: s.billingAccount ?? '', cancelUrl: s.cancelUrl ?? '',
+      baseline: { category: s.category ?? 'ai', kind: s.kind ?? 'subscription', paymentMethod: s.paymentMethod, billingAccount: s.billingAccount, cancelUrl: s.cancelUrl } });
+  }
+
+  /** Renewal column: a past date is shown as confirmed only when a charge matched it; otherwise it says so. */
+  function renewalCell(s: ProductSubscription): ReactNode {
+    const renewal = s.renewal;
+    if (renewal?.state === 'scheduled' && renewal.derived) return <Cell main={date(renewal.nextRenewsAt)} sub={`Derived from ${renewal.confirmedBy.length} confirmed charge${renewal.confirmedBy.length === 1 ? '' : 's'}`} />;
+    if (renewal?.state === 'not_confirmed') return <Cell main={date(renewal.unconfirmedSince ?? s.renewsAt)} sub={<span className="date-missing">Renewal not confirmed: no matching charge</span>} />;
+    if (s.renewsAt) return <Cell main={date(s.renewsAt)} sub={s.renewsAt.slice(0,10) < today ? 'Past renewal; check billing' : 'Renews'} />;
+    return s.endsAt ? <Cell main={date(s.endsAt)} sub={s.endsAt.slice(0,10) < today ? 'Recorded end date' : 'Ends'} /> : <Cell main={<span className="date-missing">Date not recorded</span>} sub="Check account billing" />;
   }
 
   function rankColumn(label: string, groups: OverviewUsageGroup[]) {
@@ -157,12 +192,23 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
       <StatTile label="Active subscriptions" value={<>{data.summary.activeSubscriptionCount}{data.summary.subscriptionCountComplete === false ? '+' : ''}</>} note={data.summary.subscriptionCountComplete ? 'Plans and accounts' : 'Some plan statuses need checking'} onClick={() => onView('subscriptions')} />
       <StatTile label="Subscription cost / month" value={`${data.summary.unknownPriceCount && data.summary.knownMonthlyCosts.length ? '≥ ' : ''}${costs}${data.summary.monthlyCostEvidence === 'estimated' ? ' est.' : ''}`} note={data.summary.unknownPriceCount ? `${data.summary.unknownPriceCount} prices still need checking` : data.summary.monthlyCostEvidence === 'estimated' ? 'Includes estimated plan prices' : 'Recurring plan prices'} onClick={() => onView('subscriptions')} />
       <StatTile label={`If paid by API · ${month}`} value={data.usage.tokens === null ? (confirmedSubset && api !== null ? `≥ ${fmtMoney(api)}` : 'Usage unavailable') : api === null ? 'Pricing incomplete' : apiValue} note={confirmedSubset ? `Confirmed subset · ≥ ${fmtTokens(confirmedTokens ?? 0)} tokens; native observations may overlap` : data.usage.reconciliation?.status === 'partial' ? 'Native observations may overlap; see confirmed subtotal' : data.usage.tokens === null ? 'Monthly usage has not been imported' : estimatedApi !== null ? `Verified prices + ~estimated from earlier versions${noPriceModels.length ? `; ${noPriceModels.length} models unpriced` : ''}` : partialApi ? 'Known prices; some models unpriced' : `${fmtTokens(data.usage.tokens)} tokens measured`} onClick={() => onView('usage')} />
-      <StatTile label="Next renewal / expiry" value={upcoming[0] ? date(upcoming[0].renewsAt || upcoming[0].endsAt) : 'Dates need checking'} note={upcoming[0] ? `${upcoming[0].provider} · ${upcoming[0].label}` : 'Open billing beside each plan'} onClick={() => onView('subscriptions')} />
+      <StatTile label="Next renewal / expiry" value={upcoming[0] ? date(nextDate(upcoming[0]) || upcoming[0].endsAt) : 'Dates need checking'} note={upcoming[0] ? `${upcoming[0].provider} · ${upcoming[0].label}` : 'Open billing beside each plan'} onClick={() => onView('subscriptions')} />
     </TileGrid> : null}
 
     {view === 'overview' || view === 'subscriptions' ? <Card id="subscriptions" title="Subscriptions" subtitle="What you pay, when it renews, and where to manage it." actions={view === 'overview' ? <Button variant="secondary" size="sm" onClick={() => onView('subscriptions')}>All plans →</Button> : null}>
       <Table className="subs-table" columns={subscriptionColumns} rows={shownSubscriptions} rowKey={s => s.id} renderCell={subscriptionCell} empty="No subscriptions recorded yet." />
       {view === 'overview' && subscriptions.length > 4 ? <p style={{ marginTop: 12 }}><button type="button" className="text-link" onClick={() => onView('subscriptions')}>Show all {subscriptions.length} plan entries →</button></p> : null}
+    </Card> : null}
+
+    {view === 'subscriptions' && metered.length ? <Card id="metered" title="Pay-as-you-go and prepaid" subtitle="No fixed price: not included in the monthly subscription cost. Charges this month come from recorded charges.">
+      <Table className="subs-table" columns={meteredColumns} rows={metered} rowKey={s => s.id} renderCell={(s, column) => {
+        switch (column.key) {
+          case 'sub': return subscriptionCell(s, { key: 'sub', label: '' });
+          case 'kind': return s.kind === 'prepaid' ? 'Prepaid balance' : 'Pay as you go';
+          case 'spend': return <Cell main={<span className="tabular">{s.monthToDate?.length ? moneyList(s.monthToDate) : 'No charges recorded'}</span>} sub={[s.paymentMethod, s.lastCharge ? `last charged ${date(s.lastCharge.at)}` : null].filter(Boolean).join(' · ') || null} />;
+          case 'access': return subscriptionCell(s, { key: 'access', label: '' });
+        }
+      }} />
     </Card> : null}
 
     {view === 'usage' ? (() => {
@@ -259,10 +305,15 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
     <Dialog open={!readOnly && !!draft} title={draft ? `Edit ${draft.label}` : ''} titleId="subscription-editor-title" description="Record the price and dates shown in your billing settings. This does not change the provider subscription." onClose={() => setDraft(null)} busy={saving}>
       {!readOnly && draft ? <form onSubmit={saveSubscription}>
         <div className="dialog-grid">
-          <Input label="Price" type="number" min="0" step="0.01" value={draft.amount} placeholder="Unknown" onChange={event => setDraft({ ...draft, amount: event.target.value })} />
+          <Input label="Price" type="number" min="0" step="any" value={draft.amount} placeholder="Unknown" onChange={event => setDraft({ ...draft, amount: event.target.value })} />
           <Input label="Currency" required pattern="[A-Z]{3}" maxLength={3} value={draft.currency} onChange={event => setDraft({ ...draft, currency: event.target.value.toUpperCase() })} />
           <Select label="Billing period" value={draft.period} onChange={event => setDraft({ ...draft, period: event.target.value as SubscriptionDraft['period'] })} options={[{ value: 'month', label: 'Monthly' }, { value: 'year', label: 'Yearly' }, { value: 'unknown', label: 'Unknown' }]} />
-          <Select label="Status" value={draft.status} onChange={event => setDraft({ ...draft, status: event.target.value })} options={[{ value: 'active', label: 'Active' }, { value: 'cancelled', label: 'Cancelled' }, { value: 'expired', label: 'Expired' }, { value: 'unknown', label: 'Unknown' }]} />
+          <Select label="Status" value={draft.status} onChange={event => setDraft({ ...draft, status: event.target.value })} options={statusOptions} />
+          <Select label="Category" value={draft.category} onChange={event => setDraft({ ...draft, category: event.target.value as SubscriptionDraft['category'] })} options={[{ value: 'ai', label: 'AI' }, { value: 'infrastructure', label: 'Infrastructure' }]} />
+          <Select label="Billing kind" value={draft.kind} onChange={event => setDraft({ ...draft, kind: event.target.value as SubscriptionDraft['kind'] })} options={[{ value: 'subscription', label: 'Fixed subscription' }, { value: 'payg', label: 'Pay as you go' }, { value: 'prepaid', label: 'Prepaid balance' }]} />
+          <Input label="Payment method" maxLength={80} value={draft.paymentMethod} placeholder="e.g. Visa 1234 (last four digits only)" onChange={event => setDraft({ ...draft, paymentMethod: event.target.value })} />
+          <Input label="Billing account" maxLength={200} value={draft.billingAccount} placeholder="Login the provider bills" onChange={event => setDraft({ ...draft, billingAccount: event.target.value })} />
+          <Input label="Cancel page" type="url" maxLength={500} value={draft.cancelUrl} placeholder="https://" onChange={event => setDraft({ ...draft, cancelUrl: event.target.value })} />
           <Input label="Renewal date" type="date" value={draft.renewsAt} onChange={event => setDraft({ ...draft, renewsAt: event.target.value })} />
           <Input label="End date" type="date" value={draft.endsAt} onChange={event => setDraft({ ...draft, endsAt: event.target.value })} />
         </div>

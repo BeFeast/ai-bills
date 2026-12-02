@@ -3,7 +3,7 @@ import { emptySnapshot, fetchBillingSnapshot, type BillingBalance, type BillingS
 import { fetchLiveBalances } from '@/lib/balances';
 import { readSeries, recordHistory } from '@/lib/history';
 import { loadConfig } from '@/lib/config';
-import { accountingOverview, currentMonth, freshness } from '@/lib/accounting';
+import { accountingOverview, currentDay, currentMonth, freshness } from '@/lib/accounting';
 import { requireTenant } from '@/lib/tenant';
 import { historyStoreFor, journalStoreFor } from '@/lib/storage';
 import { journalRecordsFromRows } from '@/lib/accounting';
@@ -20,7 +20,7 @@ export async function GET() {
     const config = loadConfig();
     const journal = journalStoreFor(tenant); const history = historyStoreFor(tenant);
     const journalInput = journal ? await journal.read().then(read => ({ records: journalRecordsFromRows(read.rows), observedAt: read.observedAt })) : null;
-    snapshot.accounting = await accountingOverview(config.accounting, currentMonth(config.server.timezone), journalInput, { storedOnly: tenant.role === 'viewer' });
+    snapshot.accounting = await accountingOverview(config.accounting, currentMonth(config.server.timezone), journalInput, { storedOnly: tenant.role === 'viewer', today: currentDay(config.server.timezone) });
     snapshot.freshness = [freshness('billing-snapshot', snapshot.generatedAt, 300), ...snapshot.accounting.coverage];
     for (const source of snapshot.freshness.filter(row => row.status !== 'fresh')) {
       snapshot.diagnostics.push({ level: 'warn', source: source.id, message: source.message });

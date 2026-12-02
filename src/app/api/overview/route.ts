@@ -12,6 +12,8 @@ export async function GET() {
   const { tenant, forbidden } = await requireTenant({ viewer: 'stored' }); if (forbidden) return forbidden;
   const overview = await productOverview(undefined, tenant);
   if (tenant.role === 'viewer' && overview.links) overview.links.proxyManagementUrl = null;
+  // A cancel page can be a signed provider link: account actions stay with members.
+  if (tenant.role === 'viewer') for (const subscription of overview.subscriptions) subscription.cancelUrl = null;
   return NextResponse.json(overview, { headers });
 }
 export async function PATCH(request: Request) {

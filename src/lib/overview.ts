@@ -1,7 +1,8 @@
 import { loadConfig, type AppConfig } from './config';
-import { currentMonth } from './accounting';
+import { currentMonth, journalRecordsFromRows, safePaymentMethod, type FinancialRecord } from './accounting';
+import { BILLABLE_STATUSES, SUBSCRIPTION_BILLING_FIELDS, SUBSCRIPTION_CATEGORIES, SUBSCRIPTION_KINDS, chargesBySubscription, deriveRenewal, lastCharge, localDate, monthToDate, priceConditions, type LastCharge, type Renewal, type SubscriptionCategory, type SubscriptionCondition, type SubscriptionKind } from './renewals';
 import { readSubscriptionOverrides, type SubscriptionOverride } from './subscription-overrides';
-import { overridesStoreFor, readSnapshot, type Scope } from './storage';
+import { journalStoreFor, overridesStoreFor, readSnapshot, type Scope } from './storage';
 import { credentialSafeName } from './redact';
 
 export type SubscriptionConfig = {
@@ -10,7 +11,13 @@ export type SubscriptionConfig = {
   replaces_provider?: string; quantity?: number; renews_at?: string; ends_at?: string; manage_url?: string; login_url?: string;
   account_keys?: string[]; source_note?: string; observed_at?: string;
   cost_evidence?: 'verified' | 'declared' | 'estimated' | 'unknown';
+  category?: SubscriptionCategory; kind?: SubscriptionKind; payment_method?: string; billing_account?: string;
+  last_charge_at?: string; last_charge_amount?: number; last_charge_currency?: string; cancel_url?: string;
 };
+/**
+ * `paymentMethod` is a label with the last four card digits at most; `billingAccount` is the login the provider bills.
+ * `renewal`, `lastCharge`, `monthToDate` and `conditions` are derived from journal charges and are never written back.
+ */
 export type ProductSubscription = {
   id: string; provider: string; label: string; plan: string; status: string;
   amount: number | null; currency: string; period: 'month' | 'year' | 'unknown';
@@ -18,6 +25,11 @@ export type ProductSubscription = {
   manageUrl: string | null; loginUrl: string | null; accountKeys: string[];
   sourceNote: string; observedAt: string | null;
   costEvidence: 'verified' | 'declared' | 'estimated' | 'unknown';
+  category: SubscriptionCategory; kind: SubscriptionKind; paymentMethod: string | null; billingAccount: string | null;
+  lastChargeAt: string | null; lastChargeAmount: number | null; lastChargeCurrency: string | null; cancelUrl: string | null;
+  /** False when the id came from the row's position in the inventory: a removed row would hand it to the next one, so charges and billing edits never attach to it. */
+  stableId: boolean;
+  renewal?: Renewal; lastCharge?: LastCharge | null; monthToDate?: { currency: string; amount: number }[]; conditions?: SubscriptionCondition[];
 };
 /**
  * `apiEquivalentUsd` and `pricedApiEquivalentUsd` are verified prices only. A model priced only through an
@@ -35,7 +47,8 @@ export type ProductOverview = {
   month: string;
   links?: { proxyManagementUrl: string | null };
   subscriptions: ProductSubscription[];
-  summary: { activeSubscriptionCount: number; subscriptionCountComplete: boolean; knownMonthlyCosts: { currency: string; amount: number }[]; unknownPriceCount: number; monthlyCostEvidence: 'verified' | 'declared' | 'estimated' | 'unknown' };
+  /** Fixed-price plans only: `payg` and `prepaid` rows are counted in `meteredCount` and never priced into the monthly total. */
+  summary: { activeSubscriptionCount: number; subscriptionCountComplete: boolean; knownMonthlyCosts: { currency: string; amount: number }[]; unknownPriceCount: number; monthlyCostEvidence: 'verified' | 'declared' | 'estimated' | 'unknown'; meteredCount?: number; renewalsNotConfirmed?: number; priceChanges?: number };
   usage: { period: 'month'; apiEquivalentUsd: number | null; pricedApiEquivalentUsd: number | null; estimatedApiEquivalentUsd: number | null; estimated: Record<string, OverviewEstimate>; tokens: number | null; requests: number | null; byClient: OverviewUsageGroup[]; byProject: OverviewUsageGroup[]; byModel: OverviewUsageGroup[]; byAccount?: OverviewUsageGroup[]; reconciliation?: { status: string; confirmedTokens: number | null; confirmedRequests: number | null; nativeObservations: number | null }; unpriced: Record<string, number>; observedAt: string | null; last24h?: OverviewRecentUsage };
   features: { routing: boolean };
 };
@@ -64,13 +77,20 @@ function subscription(raw: Row, fallbackId: string): ProductSubscription {
   const period = raw.period === 'month' || raw.period === 'year' ? raw.period : 'unknown';
   const amount = number(raw.amount);
   const evidence = ['verified', 'declared', 'estimated'].includes(text(raw.cost_evidence)) ? raw.cost_evidence as ProductSubscription['costEvidence'] : amount === null ? 'unknown' : 'declared';
-  return { id: text(raw.id) || fallbackId, provider, label: text(raw.label) || provider, plan: text(raw.plan) || 'Plan not recorded',
+  const result: ProductSubscription = { id: text(raw.id) || fallbackId, provider, label: text(raw.label) || provider, plan: text(raw.plan) || 'Plan not recorded',
     status: text(raw.status) || 'unknown', amount, currency: /^[A-Z]{3}$/.test(text(raw.currency)) ? text(raw.currency) : 'USD', period,
     quantity: raw.quantity === null ? null : number(raw.quantity) ?? 1, renewsAt: date(raw.renews_at), endsAt: date(raw.ends_at),
     manageUrl: url(raw.manage_url) || url(raw.dashboard) || defaults?.[1] || null, loginUrl: url(raw.login_url) || defaults?.[0] || null,
     accountKeys: Array.isArray(raw.account_keys) ? raw.account_keys.filter((value): value is string => typeof value === 'string') : [],
-    sourceNote: text(raw.source_note) || 'Provider inventory; renewal date and charged amount have not been reconciled.', observedAt: date(raw.observed_at) || date(raw.verified), costEvidence: evidence };
+    sourceNote: text(raw.source_note) || 'Provider inventory; renewal date and charged amount have not been reconciled.', observedAt: date(raw.observed_at) || date(raw.verified), costEvidence: evidence,
+    category: SUBSCRIPTION_CATEGORIES.includes(raw.category as SubscriptionCategory) ? raw.category as SubscriptionCategory : 'ai',
+    kind: SUBSCRIPTION_KINDS.includes(raw.kind as SubscriptionKind) ? raw.kind as SubscriptionKind : 'subscription',
+    paymentMethod: safePaymentMethod(raw.payment_method), billingAccount: text(raw.billing_account).trim().slice(0, 200) || null,
+    lastChargeAt: date(raw.last_charge_at), lastChargeAmount: number(raw.last_charge_amount),
+    lastChargeCurrency: /^[A-Z]{3}$/.test(text(raw.last_charge_currency)) ? text(raw.last_charge_currency) : null, cancelUrl: httpsUrl(raw.cancel_url), stableId: Boolean(text(raw.id)) };
+  return result;
 }
+const httpsUrl = (value: unknown): string | null => { const href = url(value); return href?.startsWith('https:') ? href : null; };
 function legacyProvider(raw: Row, index: number): ProductSubscription {
   const original = text(raw.cost_usd_month); const parsed = typeof raw.cost_usd_month === 'number' ? number(raw.cost_usd_month) : /^~?\d+(?:\.\d+)?$/.test(original) ? Number(original.replace('~', '')) : null;
   const quantity = text(raw.plan).match(/×\s*(\d+)/)?.[1];
@@ -113,8 +133,15 @@ function recentUsage(ledger: Row, snapshot: Row): OverviewRecentUsage | undefine
     byAccount: groups(candidate.by_account, true) };
 }
 
+/**
+ * Billing edits and `past_due` saved under a position-derived id could belong to a row since removed; they are not
+ * applied. Older edits (price, dates, other statuses) keep their previous behaviour.
+ */
+const withoutRenewalFields = (override: SubscriptionOverride): SubscriptionOverride => Object.fromEntries(Object.entries(override).filter(([field, value]) => !(SUBSCRIPTION_BILLING_FIELDS as readonly string[]).includes(field) && !(field === 'status' && value === 'past_due'))) as SubscriptionOverride;
 /** Product projection: subscriptions are commercial plans, never credential rows. */
-export function buildProductOverview(config: AppConfig, input: unknown, month = currentMonth(config.server.timezone), overrides: Record<string, SubscriptionOverride> = {}, features: ProductOverview['features'] = { routing: routingConfigured() }): ProductOverview {
+/** `charges` are the tenant's journal records (other kinds are ignored); `today` is the tenant-local date the renewals are judged against. */
+export type RenewalInput = { charges?: FinancialRecord[]; today?: string };
+export function buildProductOverview(config: AppConfig, input: unknown, month = currentMonth(config.server.timezone), overrides: Record<string, SubscriptionOverride> = {}, features: ProductOverview['features'] = { routing: routingConfigured() }, renewals: RenewalInput = {}): ProductOverview {
   const snapshot = row(input);
   const explicit = (config.subscriptions ?? []).map(value => subscription(value as unknown as Row, value.id));
   const sourceExplicit = rows(snapshot.subscriptions).map((value, index) => subscription(value, `subscription-${index}`));
@@ -122,15 +149,29 @@ export function buildProductOverview(config: AppConfig, input: unknown, month = 
   const configuredProviders = new Set(explicit.map(value => key(value.provider)));
   const authoritative = [...explicit, ...[...sourceExplicit, ...nested].filter(value => !configuredProviders.has(key(value.provider)))];
   const coveredProviders = new Set([...authoritative.map(value => key(value.provider)), ...(config.subscriptions ?? []).map(value => key(value.replaces_provider || '')), ...rows(snapshot.subscriptions).map(value => key(text(value.replaces_provider)))]);
+  // Legacy provider notes become rows only as subscriptions (ids by position, unchanged from before Renewals).
+  // Metered (payg/prepaid) accounts are declared as explicit inventory rows with an id, never derived from a note.
   const subscriptions = [...authoritative, ...rows(snapshot.providers).filter(value => !coveredProviders.has(key(text(value.provider))) && (text(value.billing).toLowerCase().includes('subscription') || text(value.status) === 'cancelled')).map(legacyProvider)];
-  const unique = [...new Map(subscriptions.map(value => [value.id, value])).values()].map(value => overrides[value.id] ? { ...value, ...overrides[value.id], costEvidence: overrides[value.id].costEvidence ?? value.costEvidence, sourceNote: `${value.sourceNote} Manual update saved ${overrides[value.id].updatedAt}.`, observedAt: overrides[value.id].updatedAt } : value);
+  const unique = [...new Map(subscriptions.map(value => [value.id, value])).values()].map(value => overrides[value.id] ? { ...value, ...(value.stableId ? overrides[value.id] : withoutRenewalFields(overrides[value.id])), stableId: value.stableId, costEvidence: overrides[value.id].costEvidence ?? value.costEvidence, sourceNote: `${value.sourceNote} Manual update saved ${overrides[value.id].updatedAt}.`, observedAt: overrides[value.id].updatedAt } : value);
   const accountEmails = new Map((config.accounts ?? []).map(account => [account.key, account.email?.trim()]));
   for (const value of unique) {
     const emails = [...new Set(value.accountKeys.map(accountKey => accountEmails.get(accountKey)).filter((email): email is string => Boolean(email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))))];
     if (emails.length) value.label = emails.join(', ');
     else if (value.accountKeys.length) value.label = `${value.provider} · email not recorded`;
   }
-  const active = unique.filter(value => value.status === 'active');
+  const today = renewals.today ?? localDate(config.server.timezone);
+  const charges = chargesBySubscription(renewals.charges ?? [], today);
+  for (const value of unique) {
+    // Charges link by id; a position-derived id is not stable enough to carry them.
+    const own = value.stableId ? charges.get(value.id) ?? [] : [];
+    value.renewal = deriveRenewal(value, own, today);
+    value.lastCharge = lastCharge({ at: value.lastChargeAt, amount: value.lastChargeAmount, currency: value.lastChargeCurrency }, own);
+    value.conditions = priceConditions(value, own);
+    if (value.kind !== 'subscription') value.monthToDate = monthToDate(own, month);
+  }
+  // A `past_due` plan still bills (the provider retries); metered and prepaid rows have no fixed price to total.
+  const active = unique.filter(value => BILLABLE_STATUSES.has(value.status) && value.kind === 'subscription');
+  const metered = unique.filter(value => value.kind !== 'subscription' && !['cancelled', 'expired'].includes(value.status));
   const costs = new Map<string, number>();
   for (const value of active) if (value.amount !== null && value.period !== 'unknown') costs.set(value.currency, (costs.get(value.currency) ?? 0) + value.amount / (value.period === 'year' ? 12 : 1));
   const ledger = row(snapshot.usage_ledger); const candidate = row(ledger.month);
@@ -143,8 +184,9 @@ export function buildProductOverview(config: AppConfig, input: unknown, month = 
   }));
   const reconciliation = row(current.reconciliation);
   return { month, links: { proxyManagementUrl: url(config.server.codex_proxy_management_url) }, subscriptions: unique, summary: { activeSubscriptionCount: active.reduce((count, value) => count + (value.quantity ?? 0), 0),
-    subscriptionCountComplete: (rows(snapshot.providers).length > 0 || snapshot.subscription_inventory_complete === true) && unique.filter(value => !['cancelled', 'expired'].includes(value.status)).every(value => value.status === 'active' && value.quantity !== null), knownMonthlyCosts: [...costs].map(([currency, amount]) => ({ currency, amount })),
-    unknownPriceCount: active.filter(value => value.amount === null || value.period === 'unknown').length, monthlyCostEvidence: active.some(value => value.costEvidence === 'estimated') ? 'estimated' : active.some(value => value.costEvidence === 'declared') ? 'declared' : active.length > 0 && active.every(value => value.costEvidence === 'verified') ? 'verified' : 'unknown' },
+    subscriptionCountComplete: (rows(snapshot.providers).length > 0 || snapshot.subscription_inventory_complete === true) && unique.filter(value => value.kind === 'subscription' && !['cancelled', 'expired'].includes(value.status)).every(value => BILLABLE_STATUSES.has(value.status) && value.quantity !== null), knownMonthlyCosts: [...costs].map(([currency, amount]) => ({ currency, amount })),
+    unknownPriceCount: active.filter(value => value.amount === null || value.period === 'unknown').length, monthlyCostEvidence: active.some(value => value.costEvidence === 'estimated') ? 'estimated' : active.some(value => value.costEvidence === 'declared') ? 'declared' : active.length > 0 && active.every(value => value.costEvidence === 'verified') ? 'verified' : 'unknown',
+    meteredCount: metered.length, renewalsNotConfirmed: active.filter(value => value.renewal?.state === 'not_confirmed').length, priceChanges: active.filter(value => value.conditions?.length).length },
     usage: { period: 'month', apiEquivalentUsd: number(current.api_equivalent_usd), pricedApiEquivalentUsd: number(current.priced_api_equivalent_usd) ?? number(current.api_equivalent_usd),
       estimatedApiEquivalentUsd: number(current.estimated_api_equivalent_usd), estimated,
       tokens: number(current.tokens_total), requests: number(current.requests), byClient: groups(current.by_client), byProject: groups(current.by_project), byModel: groups(current.by_model), byAccount: groups(current.by_account, true), unpriced,
@@ -154,5 +196,8 @@ export function buildProductOverview(config: AppConfig, input: unknown, month = 
 export async function productOverview(config: AppConfig = loadConfig(), scope?: Scope): Promise<ProductOverview> {
   // Explicit plans remain useful while usage is unavailable: an unreadable snapshot is an empty one here.
   const snapshot = (await readSnapshot(config, scope)).body;
-  return buildProductOverview(config, snapshot, currentMonth(config.server.timezone), await readSubscriptionOverrides(config, overridesStoreFor(scope)));
+  const journal = journalStoreFor(scope);
+  // The journal only refines renewals; an unreadable one leaves every past date unconfirmed rather than failing the page.
+  const charges = journal ? await journal.read().then(read => journalRecordsFromRows(read.rows)).catch(() => []) : [];
+  return buildProductOverview(config, snapshot, currentMonth(config.server.timezone), await readSubscriptionOverrides(config, overridesStoreFor(scope)), undefined, { charges });
 }

@@ -50,6 +50,13 @@
       "when": 1795515989816,
       "tag": "0006_viewer-memberships",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796196647509,
+      "tag": "0007_charge-corrections",
+      "breakpoints": true
     }
   ]
 }

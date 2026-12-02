@@ -148,6 +148,7 @@ export function AccountOverview({ tz }: { tz: string }) {
     {error ? <Notice tone="bad" role="status">{error} Previous observations remain visible.</Notice> : null}
     <TileGrid>
       <StatTile label="Payments this month" value={fmtMoney(accounting?.paymentsUsd ?? null)} note="Recorded payments; not added to consumption" />
+      <StatTile label="Subscription charges" value={fmtMoney(accounting?.chargesUsd ?? null)} note="Charges linked to subscriptions; kept apart from payments" />
       <StatTile label="Provider accrued consumption" value={fmtMoney(accounting?.accruedUsd ?? null)} note="Provider charges reported for this month" />
       <StatTile label="API-equivalent estimate" value={fmtMoney(accounting?.apiEquivalentUsd ?? null)} note="Hypothetical list-price value, not cash spent" />
       <StatTile label="Account coverage" value={inventory ? `${inventory.accounts.length} tracked` : 'Unknown'} note={inventory ? `${inventory.accounts.filter(a => a.quota.status === 'fresh').length} current quotas · financial coverage partial` : 'Coverage unknown'} />

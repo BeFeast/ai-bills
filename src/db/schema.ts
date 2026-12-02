@@ -97,7 +97,11 @@ export const journalRecords = pgTable('journal_records', {
   record: jsonb('record').notNull(),
   observedAt: timestamp('observed_at', { withTimezone: true }).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-}, table => [uniqueIndex('journal_records_tenant_record_idx').on(table.tenantId, table.recordId)]);
+}, table => [
+  uniqueIndex('journal_records_tenant_record_idx').on(table.tenantId, table.recordId),
+  // A charge can be corrected once; a further correction names the latest correction (drizzle/0007).
+  uniqueIndex('journal_records_supersedes_idx').on(table.tenantId, sql`(${table.record}->>'supersedes')`).where(sql`${table.record}->>'kind' = 'charge' AND ${table.record}->>'supersedes' IS NOT NULL`),
+]);
 
 /** Operator edits to subscriptions (formerly subscription-overrides.json), one row per subscription. */
 export const subscriptionOverrides = pgTable('subscription_overrides', {

@@ -239,7 +239,8 @@ export function normalizeMaestroSnapshot(rawInput: unknown, source = 'maestro'):
     .filter((r) => r.provider);
   const monthlyFixedUsd = sumMoney(
     providerRows
-      .filter((r) => String(firstValue(r!.billing, r!.plan) ?? '').toLowerCase().startsWith('subscription'))
+      // A row declared `kind: payg|prepaid` has no fixed price, whatever its legacy `billing` text says (Renewals).
+      .filter((r) => String(firstValue(r!.billing, r!.plan) ?? '').toLowerCase().startsWith('subscription') && r!.kind !== 'payg' && r!.kind !== 'prepaid')
       .map((r) => money(firstValue(r!.cost_usd_month, r!.monthlyUsd, r!.monthly_usd))),
   );
 

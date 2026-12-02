@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { hasAllowedOrigin } from '@/lib/request-origin';
-import { AccountingConflictError, AccountingInputError, appendFinancialRecordsTo } from '@/lib/accounting';
+import { AccountingConflictError, AccountingInputError, appendFinancialRecordsTo, currentDay } from '@/lib/accounting';
+import { loadConfig } from '@/lib/config';
 import { MAX_STATEMENT_BYTES, StatementImportError, importStatement, type StatementImportInput } from '@/lib/statement-import';
 import { readBounded } from '@/lib/snapshot-ingest';
 import { requireTenant } from '@/lib/tenant';
@@ -33,7 +34,7 @@ export async function POST(request: Request) {
     const preview = { parsed: parsed.records.length, skipped: parsed.skipped, columns: parsed.columns, mapping: parsed.mapping, sample: parsed.records.slice(0, 5) };
     if (body.dryRun === true) return NextResponse.json({ ...preview, dryRun: true }, { headers: { 'cache-control': 'no-store' } });
     if (!parsed.records.length) throw new AccountingInputError('No rows could be read; nothing was imported');
-    const result = await appendFinancialRecordsTo(store, parsed.records);
+    const result = await appendFinancialRecordsTo(store, parsed.records, { today: currentDay(loadConfig().server.timezone) });
     return NextResponse.json({ ...preview, ...result, dryRun: false }, { headers: { 'cache-control': 'no-store' } });
   } catch (error) {
     const input = error instanceof AccountingInputError || error instanceof StatementImportError || error instanceof SyntaxError;

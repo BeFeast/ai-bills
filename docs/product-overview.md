@@ -45,3 +45,51 @@ an earlier version of their family) and `estimated_from` (`model from source`); 
 estimates reads `includes estimates`, or `partial (includes estimates; unpriced models excluded)`
 when some requests have no price at all. Estimates are never added to the verified columns. When the period holds unreconciled native observations they are appended as one
 explicitly labelled row that may overlap with the rows above. Nothing is recomputed on export.
+
+## Renewals: billing fields, kinds and charges — 2026-12-02
+
+Subscription rows (the inventory file, vault provider notes and UI edits) also carry `category`
+(`ai` or `infrastructure`; default `ai`), `kind` (`subscription`, `payg` or `prepaid`; default
+`subscription`), `payment_method` (a label with the last four card digits at most, e.g.
+`Visa 1234`; a value with more than four digits anywhere is dropped), `billing_account`,
+`last_charge_at`, `last_charge_amount`, `last_charge_currency` and `cancel_url` (https only; hidden
+from viewers, since a cancel page can be a signed provider link).
+`status` adds `past_due`: the payment failed and the provider is retrying, so the plan still counts
+in the fixed monthly cost.
+
+`payg` and `prepaid` rows have no fixed price. They are excluded from `knownMonthlyCosts`,
+`unknownPriceCount` and `activeSubscriptionCount`, counted in `summary.meteredCount`, and shown in a
+separate "Pay-as-you-go and prepaid" section with month-to-date charges per currency.
+Declare a metered account as an explicit subscription row with an `id` (`kind: payg`); a legacy
+provider note with `billing: payg` is not turned into a row. Legacy note rows keep their existing
+position-derived ids (`provider-N`), which shift whenever a note enters or leaves that list, for
+example when any note is marked `cancelled`; this predates Renewals. Rows that need stable edits,
+charges or billing details should carry an explicit `id`.
+Billing's `monthlyFixedUsd` also skips provider rows declared `kind: payg|prepaid`.
+
+A charge is a `charge` record in the accounting journal (`POST /api/accounts/accounting`) with
+`subscriptionId`, `date`, `amount`, `currency`, optional `paymentMethod` and `evidence`
+(`receipt`, `statement` or `billing_page`); a charge cannot be dated in the future, and charges have
+their own id space (a charge from the same source row as a payment is a separate record). The journal is
+append-only: a correction is a new charge whose `supersedes` names the charge of the same subscription
+that is in force (the latest correction); the replaced record stays stored and drops out of totals.
+A charge can be corrected once (database index `journal_records_supersedes_idx`, migration 0007), so a
+chain A ← B ← C leaves only C. Corrections are resolved in journal order; one that names anything else
+(a replaced or unknown record, another subscription, a cycle) is not counted and is reported in the
+accounting diagnostics. Charges are their own figure, `chargesUsd`, apart from `paymentsUsd`: the same
+money may also arrive as an imported payment, and the two are never added together or compared with
+API-equivalent figures. Charges and billing edits attach only to rows with an explicit `id`: a
+position-derived id would move to another row when the inventory changes (`stableId: false`); the
+same holds for a saved `past_due` status. A charge dated after today is ignored until that date, so a
+correction dated tomorrow does not yet displace the charge it corrects.
+
+Each subscription gets derived fields that are never written back:
+
+- `renewal.state`: `scheduled` (next date today or later; `derived: true` when charges moved it
+  from the recorded `renews_at`), `not_confirmed` (a renewal date passed and no charge for this
+  subscription falls within ±3 days of it; `unconfirmedSince` names the date; charges dated after
+  today do not count), `period_unknown` (a charge matched but no period is recorded) or `none` (no date, a metered row, or not billable). Each confirmed date moves forward by one
+  `period` and each charge confirms one date at most.
+- `lastCharge`: the newer of the declared last charge and the latest journal charge.
+- `conditions`: `price_change` when the latest charge differs from `amount` by more than 2% in the
+  same currency (exactly 2% is no change).

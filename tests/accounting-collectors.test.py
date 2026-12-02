@@ -482,6 +482,47 @@ subscriptions:
             self.assertEqual(result[0]['subscriptions'][0]['account_keys'], ['work'])
             self.assertNotIn('do-not-publish', json.dumps(result, default=str))
 
+    def test_subscription_source_keeps_renewal_billing_fields_and_drops_long_card_numbers(self):
+        inventory = module('ai-subscription-inventory')
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'provider.md').write_text('''---
+provider: Fixture Cloud
+billing: payg
+subscriptions:
+  - id: metered
+    plan: Usage
+    status: active
+    category: infrastructure
+    kind: payg
+    payment_method: Visa 1234
+    billing_account: billing@example.com
+    last_charge_at: 2026-11-15
+    last_charge_amount: 12.5
+    last_charge_currency: USD
+    cancel_url: https://cloud.example.com/billing/cancel
+  - id: overdue
+    plan: Pro
+    status: past_due
+    kind: subscription
+    payment_method: Card 4111 1111 1111 1111
+  - id: dotted
+    plan: Pro
+    payment_method: 4111.1111.1111.1111
+---
+''')
+            rows = inventory.collect(directory)[0]['subscriptions']
+            self.assertEqual(rows[0]['category'], 'infrastructure')
+            self.assertEqual(rows[0]['kind'], 'payg')
+            self.assertEqual(rows[0]['payment_method'], 'Visa 1234')
+            self.assertEqual(rows[0]['billing_account'], 'billing@example.com')
+            self.assertEqual(str(rows[0]['last_charge_at']), '2026-11-15')
+            self.assertEqual(rows[0]['last_charge_amount'], 12.5)
+            self.assertEqual(rows[0]['cancel_url'], 'https://cloud.example.com/billing/cancel')
+            self.assertEqual(rows[1]['status'], 'past_due')
+            self.assertIsNone(rows[1]['payment_method'])
+            self.assertIsNone(rows[2]['payment_method'])
+            self.assertNotIn('4111', json.dumps(rows, default=str))
+
 class PriceResolutionTests(unittest.TestCase):
     """resolve_price: exact -> alias -> estimate from an earlier version -> unpriced."""
 
