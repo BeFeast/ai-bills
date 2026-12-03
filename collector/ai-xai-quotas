@@ -147,14 +147,19 @@ def sanitize_xai_payload(billing_raw, user_raw, cooldowns, fallback_email=None):
     cfg = billing_raw.get('config')
     if not isinstance(cfg, dict):
         raise ValueError('xAI billing response missing config object')
-    credit_used = finite_float(cfg.get('creditUsagePercent'))
-    if credit_used is None:
-        raise ValueError('xAI billing response missing creditUsagePercent')
-    credit_used = round(max(0.0, min(100.0, credit_used)), 2)
-
     raw_period = cfg.get('currentPeriod') if isinstance(cfg.get('currentPeriod'), dict) else {}
     start_dt = parse_time(raw_period.get('start') or cfg.get('billingPeriodStart'))
     end_dt = parse_time(raw_period.get('end') or cfg.get('billingPeriodEnd'))
+
+    raw_credit = cfg.get('creditUsagePercent')
+    if raw_credit is None and start_dt and end_dt and start_dt < end_dt:
+        # Grok serializes billing as proto3 JSON, which omits a zero percentage
+        # (e.g. right after a period reset) while still returning the period.
+        raw_credit = 0.0
+    credit_used = finite_float(raw_credit)
+    if credit_used is None:
+        raise ValueError('xAI billing response missing creditUsagePercent')
+    credit_used = round(max(0.0, min(100.0, credit_used)), 2)
     period_type = str(raw_period.get('type') or '').strip() or None
     current_period = {
         'type': period_type,

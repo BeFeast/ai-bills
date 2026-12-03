@@ -460,5 +460,24 @@ class XaiCollectorTests(unittest.TestCase):
             self.assertEqual(projected[stable]['reset_at'], '2026-11-26T14:10:59.078496+00:00')
 
 
+    def test_omitted_credit_usage_with_period_means_zero(self):
+        period = {
+            'type': 'USAGE_PERIOD_TYPE_WEEKLY',
+            'start': '2026-12-03T14:10:59.078496+00:00',
+            'end': '2026-12-10T14:10:59.078496+00:00',
+        }
+        # Fresh period after a plan change: proto3 JSON drops zero-valued fields.
+        billing = {'config': {'currentPeriod': period, 'onDemandCap': {'val': 0}, 'prepaidBalance': {'val': 0}}}
+        data = xai_mod.sanitize_xai_payload(billing, {'subscriptionTier': 'GrokPro'}, [])
+        self.assertEqual(data['credit_usage_percent'], 0.0)
+        self.assertEqual(data['subscription_tier'], 'GrokPro')
+        self.assertEqual(data['product_usage'], [])
+        self.assertEqual(data['current_period']['end'], period['end'])
+
+        for cfg in ({}, {'currentPeriod': {'start': period['end'], 'end': period['start']}}, {'currentPeriod': period, 'creditUsagePercent': 'n/a'}):
+            with self.subTest(cfg=cfg), self.assertRaisesRegex(ValueError, 'creditUsagePercent'):
+                xai_mod.sanitize_xai_payload({'config': cfg}, None, [])
+
+
 if __name__ == '__main__':
     unittest.main()
