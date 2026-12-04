@@ -35,7 +35,7 @@ export function authorizeEmail(email: string | null | undefined, allowed: string
 }
 
 /** Paths that never require a session: liveness for monitors, the bearer-authenticated snapshot ingest, brand assets and the auth pages themselves. */
-export const PUBLIC_PATHS = ['/api/health', '/api/snapshot', '/sign-in(.*)', '/forbidden', '/about', '/privacy', '/terms', '/robots.txt', '/brand/(.*)', '/favicon.ico', '/apple-icon.png', '/fonts/(.*)', '/provider-icons/(.*)'];
+export const PUBLIC_PATHS = ['/api/health', '/api/snapshot', '/r/(.*)', '/sign-in(.*)', '/forbidden', '/about', '/privacy', '/terms', '/robots.txt', '/brand/(.*)', '/favicon.ico', '/apple-icon.png', '/fonts/(.*)', '/provider-icons/(.*)'];
 
 /** Clerk wiring resolved at request time, so one image serves the primary instance and any satellite (partner) instance.
  * `CLERK_PUBLISHABLE_KEY` is read at runtime (falls back to the build-time NEXT_PUBLIC value); a satellite declares the

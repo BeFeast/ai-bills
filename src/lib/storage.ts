@@ -4,6 +4,7 @@ import { historyPoints, journalRecords, quotaObservations, subscriptionOverrides
 import type { AppConfig } from './config';
 import type { CreditSample } from './codex-credits';
 import { getDb, withTenant, type Db } from './db';
+import { lockSchedules, lockSubscription } from './decisions';
 import type { TenantContext } from './tenant';
 
 /**
@@ -12,7 +13,7 @@ import type { TenantContext } from './tenant';
  * and the callers say so instead of inventing data.
  */
 /** Shaped so a TenantContext (which has `id`) can be passed straight in. */
-export type Scope = Pick<TenantContext, 'id'> & Partial<Pick<TenantContext, 'role'>>;
+export type Scope = Pick<TenantContext, 'id'> & Partial<Pick<TenantContext, 'role' | 'slug'>>;
 const dbFor = (scope: Scope | undefined, env = process.env): { db: Db; tenantId: string } | null => {
   const db = scope?.id ? getDb(env) : null;
   return db && scope?.id ? { db, tenantId: scope.id } : null;
@@ -47,7 +48,12 @@ export function dbJournalStore(db: Db, tenantId: string): JournalStore {
     },
     async add(rows) {
       if (!rows.length) return 0;
-      const inserted = await withTenant(db, tenantId, tx => tx.insert(journalRecords).values(rows.map(row => ({ tenantId, ...row }))).onConflictDoNothing().returning({ id: journalRecords.id }));
+      const inserted = await withTenant(db, tenantId, async tx => {
+        // A charge or its correction moves the derived renewal date: like a snapshot, it waits for renewal writes in
+        // progress and they compare the journal version under their lock (decisions.ts `Versions`).
+        await lockSchedules(tx, tenantId);
+        return tx.insert(journalRecords).values(rows.map(row => ({ tenantId, ...row }))).onConflictDoNothing().returning({ id: journalRecords.id });
+      });
       return inserted.length;
     },
   };
@@ -65,8 +71,12 @@ export function dbOverridesStore(db: Db, tenantId: string): OverridesStore {
       return Object.fromEntries(rows.map(row => [row.id, row.override]));
     },
     async write(subscriptionId, override) {
-      await withTenant(db, tenantId, tx => tx.insert(subscriptionOverrides).values({ tenantId, subscriptionId, override, updatedAt: new Date() })
-        .onConflictDoUpdate({ target: [subscriptionOverrides.tenantId, subscriptionOverrides.subscriptionId], set: { override, updatedAt: new Date() } }));
+      await withTenant(db, tenantId, async tx => {
+        // Same lock as renewal writes: a decision being executed never sees the renewal date change under it.
+        await lockSubscription(tx, tenantId, subscriptionId);
+        await tx.insert(subscriptionOverrides).values({ tenantId, subscriptionId, override, updatedAt: new Date() })
+          .onConflictDoUpdate({ target: [subscriptionOverrides.tenantId, subscriptionOverrides.subscriptionId], set: { override, updatedAt: new Date() } });
+      });
     },
   };
 }

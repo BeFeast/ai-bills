@@ -2,9 +2,15 @@ import { dirname, join } from 'node:path';
 import type { AppConfig } from './config';
 import type { ProductOverview, ProductSubscription } from './overview';
 import { safePaymentMethod } from './accounting';
-import { SUBSCRIPTION_BILLING_FIELDS, SUBSCRIPTION_CATEGORIES, SUBSCRIPTION_KINDS, SUBSCRIPTION_STATUSES } from './renewals';
+import { BILLABLE_STATUSES, SUBSCRIPTION_BILLING_FIELDS, SUBSCRIPTION_CATEGORIES, SUBSCRIPTION_KINDS, SUBSCRIPTION_STATUSES } from './renewals';
 type Editable = 'amount' | 'currency' | 'period' | 'renewsAt' | 'endsAt' | 'status' | 'category' | 'kind' | 'paymentMethod' | 'billingAccount' | 'lastChargeAt' | 'lastChargeAmount' | 'lastChargeCurrency' | 'cancelUrl';
-export type SubscriptionOverride = Partial<Pick<ProductSubscription, Editable>> & { updatedAt: string; costEvidence?: ProductSubscription['costEvidence'] };
+export type SubscriptionOverride = Partial<Pick<ProductSubscription, Editable>> & { updatedAt: string; costEvidence?: ProductSubscription['costEvidence']; scheduleEditedAt?: string | null };
+const SCHEDULE_FIELDS = ['renewsAt', 'endsAt', 'period', 'amount', 'currency'] as const;
+
+export function overrideScheduleVersion(override: SubscriptionOverride): string | null {
+  if (override.scheduleEditedAt !== undefined) return override.scheduleEditedAt;
+  return SCHEDULE_FIELDS.some(field => field in override) ? override.updatedAt : '';
+}
 export class SubscriptionInputError extends Error {}
 export class SubscriptionBusyError extends Error {}
 /** No store for this tenant (no database): a configuration state, not something to retry. */
@@ -60,5 +66,14 @@ export async function saveSubscriptionOverride(config: AppConfig, input: unknown
   if (!store) throw new SubscriptionStoreError('Subscription edits need the database; none is configured for this tenant');
   const previous = (await store.read())[id] as SubscriptionOverride | undefined;
   const priceChanged = (['amount', 'currency', 'period'] as const).some(field => field in changes && changes[field] !== existing[field]);
-  await store.write(id, { ...previous, ...changes, ...(priceChanged ? { costEvidence: 'declared' as const } : {}), updatedAt: new Date().toISOString() });
+  const cancellationOnly = changes.status === 'cancelled' && BILLABLE_STATUSES.has(existing.status)
+    && Object.entries(changes).every(([field, value]) => field === 'status' || field === 'endsAt'
+      || value === (field === 'renewsAt' ? existing.renewsAt?.slice(0, 10) ?? null : existing[field as Editable]));
+  const updatedAt = new Date().toISOString();
+  const merged = { ...previous, ...changes, updatedAt };
+  // Keep the prior schedule version when recording cancellation so the accepted Move can still match it.
+  const scheduleEditedAt = cancellationOnly ? (previous ? overrideScheduleVersion(previous) : null)
+    : existing.status === 'cancelled' && changes.status && BILLABLE_STATUSES.has(changes.status) ? updatedAt
+    : overrideScheduleVersion({ ...merged, scheduleEditedAt: undefined });
+  await store.write(id, { ...merged, scheduleEditedAt, ...(priceChanged ? { costEvidence: 'declared' as const } : {}) });
 }

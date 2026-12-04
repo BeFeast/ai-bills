@@ -1,7 +1,8 @@
 import { loadConfig, type AppConfig } from './config';
+import { defaultTenantSlug } from './db';
 import { currentMonth, journalRecordsFromRows, safePaymentMethod, type FinancialRecord } from './accounting';
-import { BILLABLE_STATUSES, SUBSCRIPTION_BILLING_FIELDS, chargedWhileCancelled, evidenceCharges, chargesFromOneSource, parseEvidence, paymentFailure, type UnknownCharge, SUBSCRIPTION_CATEGORIES, SUBSCRIPTION_KINDS, chargesBySubscription, deriveRenewal, lastCharge, localDate, monthToDate, priceConditions, type LastCharge, type Renewal, type SubscriptionCategory, type SubscriptionCondition, type SubscriptionKind } from './renewals';
-import { readSubscriptionOverrides, type SubscriptionOverride } from './subscription-overrides';
+import { BILLABLE_STATUSES, SUBSCRIPTION_BILLING_FIELDS, chargedWhileCancelled, evidenceCharges, chargesFromOneSource, parseEvidence, paymentFailure, type UnknownCharge, SUBSCRIPTION_CATEGORIES, SUBSCRIPTION_KINDS, chargesBySubscription, deriveRenewal, lastCharge, localDate, monthToDate, priceConditions, scheduleAnchor, type LastCharge, type Renewal, type SubscriptionCategory, type SubscriptionCondition, type SubscriptionKind } from './renewals';
+import { overrideScheduleVersion, readSubscriptionOverrides, type SubscriptionOverride } from './subscription-overrides';
 import { journalStoreFor, overridesStoreFor, readSnapshot, type Scope } from './storage';
 import { credentialSafeName } from './redact';
 
@@ -29,6 +30,13 @@ export type ProductSubscription = {
   lastChargeAt: string | null; lastChargeAmount: number | null; lastChargeCurrency: string | null; cancelUrl: string | null;
   /** False when the id came from the row's position in the inventory: a removed row would hand it to the next one, so charges and billing edits never attach to it. */
   stableId: boolean;
+  /** The schedule version decisions bind to (`scheduleAnchor`): set by the overview, sent back by the dashboard with a decision. */
+  anchor?: string | null;
+  /** When the record that sets the renewal schedule (date, end, period) was last written: a saved edit that touches the
+   * schedule, otherwise the inventory row's observation time. Decisions are bound to it. */
+  scheduleVersion?: string | null;
+  /** `config`: declared in the instance configuration (shared by every tenant); `snapshot`: the tenant's own collector data. */
+  origin?: 'config' | 'snapshot';
   /** True when `status` is `past_due` because of a failed payment in the evidence, not because it was recorded so. */
   statusDerived?: boolean;
   renewal?: Renewal; lastCharge?: LastCharge | null; monthToDate?: { currency: string; amount: number }[]; conditions?: SubscriptionCondition[];
@@ -57,7 +65,12 @@ export type ProductOverview = {
   unknownCharges?: UnknownCharge[];
   /** The collector could not read every statement or the receipts file: payment states may be missing. */
   billingEvidenceIncomplete?: boolean;
+  /** Renewal decisions per subscription id, oldest first (added by the API route from renewal_events). */
+  decisions?: Record<string, DecisionSummary[]>;
 };
+export type DecisionSummary = { period: string; choice: 'keep' | 'downgrade' | 'cancel' | 'move'; source: string; at: string; executed: string | null; stale?: boolean;
+  /** In force but not executed any more: `missed` (charged before it was carried out) or `superseded` (a later charge has its own decision). */
+  lapse?: 'missed' | 'superseded' | null };
 type Row = Record<string, unknown>;
 const row = (value: unknown): Row => value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {};
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value.map(row) : [];
@@ -93,7 +106,8 @@ function subscription(raw: Row, fallbackId: string): ProductSubscription {
     kind: SUBSCRIPTION_KINDS.includes(raw.kind as SubscriptionKind) ? raw.kind as SubscriptionKind : 'subscription',
     paymentMethod: safePaymentMethod(raw.payment_method), billingAccount: text(raw.billing_account).trim().slice(0, 200) || null,
     lastChargeAt: date(raw.last_charge_at), lastChargeAmount: number(raw.last_charge_amount),
-    lastChargeCurrency: /^[A-Z]{3}$/.test(text(raw.last_charge_currency)) ? text(raw.last_charge_currency) : null, cancelUrl: httpsUrl(raw.cancel_url), stableId: Boolean(text(raw.id)) };
+    lastChargeCurrency: /^[A-Z]{3}$/.test(text(raw.last_charge_currency)) ? text(raw.last_charge_currency) : null, cancelUrl: httpsUrl(raw.cancel_url), stableId: Boolean(text(raw.id)),
+    scheduleVersion: date(raw.observed_at) || date(raw.verified) };
   return result;
 }
 const httpsUrl = (value: unknown): string | null => { const href = url(value); return href?.startsWith('https:') ? href : null; };
@@ -160,24 +174,38 @@ const safeOverride = (override: SubscriptionOverride): SubscriptionOverride => {
 /** Product projection: subscriptions are commercial plans, never credential rows. */
 /** `charges` are the tenant's journal records (other kinds are ignored); `today` is the tenant-local date the renewals are judged against. */
 export type RenewalInput = { charges?: FinancialRecord[]; today?: string };
-export function buildProductOverview(config: AppConfig, input: unknown, month = currentMonth(config.server.timezone), overrides: Record<string, SubscriptionOverride> = {}, features: ProductOverview['features'] = { routing: routingConfigured() }, renewals: RenewalInput = {}): ProductOverview {
+/** `configAccounts`: resolve account keys through the instance configuration's accounts (its emails). Only the tenant
+ * that owns the configuration (the default tenant) may: another tenant's snapshot can name a colliding key.
+ * `configSubscriptions`: include the instance configuration's subscriptions (their billing accounts, prices, cards). The
+ * same rule: they are the default tenant's rows, never shown to another tenant nor displacing its own rows. */
+export type OverviewOptions = { configAccounts?: boolean; configSubscriptions?: boolean };
+function savedScheduleVersion(override: SubscriptionOverride, inventoryVersion: string | null | undefined) {
+  const version = overrideScheduleVersion(override);
+  return version === null ? inventoryVersion : `${version}|${inventoryVersion ?? ''}`;
+}
+export function buildProductOverview(config: AppConfig, input: unknown, month = currentMonth(config.server.timezone), overrides: Record<string, SubscriptionOverride> = {}, features: ProductOverview['features'] = { routing: routingConfigured() }, renewals: RenewalInput = {}, options: OverviewOptions = {}): ProductOverview {
   const snapshot = row(input);
-  const explicit = (config.subscriptions ?? []).map(value => subscription(value as unknown as Row, value.id));
+  const configured = options.configSubscriptions === false ? [] : config.subscriptions ?? [];
+  const explicit = configured.map(value => ({ ...subscription(value as unknown as Row, value.id), origin: 'config' as const }));
   const sourceExplicit = rows(snapshot.subscriptions).map((value, index) => subscription(value, `subscription-${index}`));
   const nested = rows(snapshot.providers).flatMap(provider => rows(provider.subscriptions).map((value, index) => subscription({ ...value, provider: value.provider ?? provider.provider }, `provider-${key(text(provider.provider))}-${index}`)));
   const configuredProviders = new Set(explicit.map(value => key(value.provider)));
   const authoritative = [...explicit, ...[...sourceExplicit, ...nested].filter(value => !configuredProviders.has(key(value.provider)))];
-  const coveredProviders = new Set([...authoritative.map(value => key(value.provider)), ...(config.subscriptions ?? []).map(value => key(value.replaces_provider || '')), ...rows(snapshot.subscriptions).map(value => key(text(value.replaces_provider)))]);
+  const coveredProviders = new Set([...authoritative.map(value => key(value.provider)), ...configured.map(value => key(value.replaces_provider || '')), ...rows(snapshot.subscriptions).map(value => key(text(value.replaces_provider)))]);
   // Legacy provider notes become rows only as subscriptions (ids by position, unchanged from before Renewals).
   // Metered (payg/prepaid) accounts are declared as explicit inventory rows with an id, never derived from a note.
   const subscriptions = [...authoritative, ...rows(snapshot.providers).filter(value => !coveredProviders.has(key(text(value.provider))) && (text(value.billing).toLowerCase().includes('subscription') || text(value.status) === 'cancelled')).map(legacyProvider)];
-  const unique = [...new Map(subscriptions.map(value => [value.id, value])).values()].map(value => overrides[value.id] ? { ...value, ...safeOverride(value.stableId ? overrides[value.id] : withoutRenewalFields(overrides[value.id])), stableId: value.stableId, costEvidence: overrides[value.id].costEvidence ?? value.costEvidence, sourceNote: `${value.sourceNote} Manual update saved ${overrides[value.id].updatedAt}.`, observedAt: overrides[value.id].updatedAt } : value);
-  const accountEmails = new Map((config.accounts ?? []).map(account => [account.key, account.email?.trim()]));
+  const unique = [...new Map(subscriptions.map(value => [value.id, value])).values()].map(value => overrides[value.id] ? { ...value, ...safeOverride(value.stableId ? overrides[value.id] : withoutRenewalFields(overrides[value.id])), stableId: value.stableId,
+    // Both versions count: an edit of the date and a later inventory change of the period are each a new schedule.
+    scheduleVersion: savedScheduleVersion(overrides[value.id], value.scheduleVersion),
+    costEvidence: overrides[value.id].costEvidence ?? value.costEvidence, sourceNote: `${value.sourceNote} Manual update saved ${overrides[value.id].updatedAt}.`, observedAt: overrides[value.id].updatedAt } : value);
+  const accountEmails = new Map(options.configAccounts === false ? [] : (config.accounts ?? []).map(account => [account.key, account.email?.trim()]));
   for (const value of unique) {
     const emails = [...new Set(value.accountKeys.map(accountKey => accountEmails.get(accountKey)).filter((email): email is string => Boolean(email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))))];
     if (emails.length) value.label = emails.join(', ');
     else if (value.accountKeys.length) value.label = `${value.provider} · email not recorded`;
   }
+  for (const value of unique) value.anchor = scheduleAnchor(value);
   const today = renewals.today ?? localDate(config.server.timezone);
   const charges = chargesBySubscription(renewals.charges ?? [], today);
   // Collector evidence (receipts, statements) adds charges and dunning events; it is derived on read, never stored.
@@ -229,5 +257,7 @@ export async function productOverview(config: AppConfig = loadConfig(), scope?: 
   const journal = journalStoreFor(scope);
   // The journal only refines renewals; an unreadable one leaves every past date unconfirmed rather than failing the page.
   const charges = journal ? await journal.read().then(read => journalRecordsFromRows(read.rows)).catch(() => []) : [];
-  return buildProductOverview(config, snapshot, currentMonth(config.server.timezone), await readSubscriptionOverrides(config, overridesStoreFor(scope)), undefined, { charges });
+  // Without a tenant (file mode) the instance is the owner; a tenant scope without its slug is treated as another tenant.
+  const owner = !scope || scope.slug === defaultTenantSlug();
+  return buildProductOverview(config, snapshot, currentMonth(config.server.timezone), await readSubscriptionOverrides(config, overridesStoreFor(scope)), undefined, { charges }, { configAccounts: owner, configSubscriptions: owner });
 }

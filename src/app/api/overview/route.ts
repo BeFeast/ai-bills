@@ -5,12 +5,15 @@ import { hasAllowedOrigin } from '@/lib/request-origin';
 import { saveSubscriptionOverride, SubscriptionInputError, SubscriptionBusyError, SubscriptionStoreError } from '@/lib/subscription-overrides';
 import { requireTenant } from '@/lib/tenant';
 import { overridesStoreFor } from '@/lib/storage';
+import { getDb } from '@/lib/db';
+import { decisionSummaries } from '@/lib/decisions';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 const headers = { 'cache-control': 'no-store' };
 export async function GET() {
   const { tenant, forbidden } = await requireTenant({ viewer: 'stored' }); if (forbidden) return forbidden;
   const overview = await productOverview(undefined, tenant);
+  overview.decisions = await decisionSummaries(getDb(), tenant.id, overview.subscriptions);
   if (tenant.role === 'viewer' && overview.links) overview.links.proxyManagementUrl = null;
   // A cancel page can be a signed provider link: account actions stay with members.
   if (tenant.role === 'viewer') for (const subscription of overview.subscriptions) subscription.cancelUrl = null;
@@ -26,7 +29,9 @@ export async function PATCH(request: Request) {
     if (text.length > 16_000) throw new SubscriptionInputError('Subscription update is too large');
     const config = loadConfig();
     await saveSubscriptionOverride(config, JSON.parse(text), await productOverview(config, tenant), overridesStoreFor(tenant));
-    return NextResponse.json(await productOverview(config, tenant), { headers });
+    const updated = await productOverview(config, tenant);
+    updated.decisions = await decisionSummaries(getDb(), tenant.id, updated.subscriptions);
+    return NextResponse.json(updated, { headers });
   } catch (error) {
     const input = error instanceof SubscriptionInputError || error instanceof SyntaxError;
     const conflict = error instanceof SubscriptionBusyError;

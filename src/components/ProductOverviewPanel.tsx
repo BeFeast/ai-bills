@@ -5,7 +5,7 @@ import { useDashboardReadOnly } from './DashboardAccess';
 import { accountResetAdvice } from '@/lib/account-reset-advice';
 import { ResetAdvice } from './ResetAdvice';
 import { useState, type FormEvent, type ReactNode } from 'react';
-import type { OverviewUsageGroup, ProductOverview, ProductSubscription } from '@/lib/overview';
+import type { DecisionSummary, OverviewUsageGroup, ProductOverview, ProductSubscription } from '@/lib/overview';
 import type { ProviderUsage } from '@/lib/usage';
 import { buildLimitsHero } from '@/lib/limits-hero';
 import { LimitsHero } from './LimitsHero';
@@ -20,6 +20,27 @@ import { Button, ButtonLink, Card, Cell, Dialog, Input, Notice, Panel, Pill, Pro
 type View = 'overview' | 'subscriptions' | 'accounts' | 'usage' | 'alerts' | 'routing' | 'details';
 type SubscriptionDraft = { id: string; label: string; amount: string; currency: string; period: 'month' | 'year' | 'unknown'; renewsAt: string; endsAt: string; status: string; category: ProductSubscription['category']; kind: ProductSubscription['kind']; paymentMethod: string; billingAccount: string; cancelUrl: string; baseline: Record<BillingField, string | null> };
 type BillingField = 'category' | 'kind' | 'paymentMethod' | 'billingAccount' | 'cancelUrl';
+/** The editor's values for a subscription as saved. */
+/** A decision in force that will not be executed any more (`decisionLapse`): said in the history and the renewal column. */
+export function lapseNote(item: Pick<DecisionSummary, 'lapse'>): string {
+  return item.lapse === 'missed' ? 'not carried out before the charge: the plan renewed' : item.lapse === 'superseded' ? 'replaced by the decision for a later charge' : '';
+}
+/** The latest decision about an earlier charge that was missed (a Cancel or Downgrade the plan renewed past). */
+export function missedDecision(list: DecisionSummary[] = [], period: string | null): DecisionSummary | null {
+  return period ? list.filter(item => item.lapse === 'missed' && item.period < period).at(-1) ?? null : null;
+}
+export function draftOf(s: ProductSubscription): SubscriptionDraft {
+  return ({ id: s.id, label: s.label, amount: s.amount === null ? '' : String(s.amount), currency: s.currency, period: s.period, renewsAt: s.renewsAt?.slice(0,10) || '', endsAt: s.endsAt?.slice(0,10) || '',
+    // A past_due derived from a failed payment is not a recorded status: editing the price must not save it.
+    status: s.statusDerived ? 'active' : s.status,
+    category: s.category ?? 'ai', kind: s.kind ?? 'subscription', paymentMethod: s.paymentMethod ?? '', billingAccount: s.billingAccount ?? '', cancelUrl: s.cancelUrl ?? '',
+    baseline: { category: s.category ?? 'ai', kind: s.kind ?? 'subscription', paymentMethod: s.paymentMethod, billingAccount: s.billingAccount, cancelUrl: s.cancelUrl } });
+}
+/** Whether the editor holds values other than the saved ones (typed by the person, or saved elsewhere since it opened). */
+export function formDiffers(form: SubscriptionDraft, s: ProductSubscription) {
+  const fields = (value: SubscriptionDraft) => JSON.stringify({ ...value, label: undefined, baseline: undefined });
+  return fields(form) !== fields(draftOf(s));
+}
 /** The date that matters next: a renewal confirmed by charges moves forward; an unconfirmed one stays on the recorded date. */
 const nextDate = (s: ProductSubscription) => s.renewal?.nextRenewsAt ?? s.renewsAt;
 const statusOptions = [{ value: 'active', label: 'Active' }, { value: 'past_due', label: 'Past due (payment failed)' }, { value: 'cancelled', label: 'Cancelled' }, { value: 'expired', label: 'Expired' }, { value: 'unknown', label: 'Unknown' }];
@@ -105,6 +126,19 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
     } catch (cause) { setSaveError(cause instanceof Error ? cause.message : 'Unable to save subscription.'); }
     finally { setSaving(false); }
   }
+  /** `anchor`: the schedule version this page shows; the server refuses the decision when the subscription changed since. */
+  async function decide(subscriptionId: string, period: string, anchor: string, choice: 'keep' | 'downgrade' | 'cancel' | 'move') {
+    setSaving(true); setSaveError('');
+    try {
+      const response = await fetch('/api/renewals', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ subscriptionId, period, anchor, choice }) });
+      const result = await response.json();
+      // Changed elsewhere (another tab, a new snapshot): show the current schedule, keep the dialog open to decide again.
+      if (response.status === 409) await onUpdated?.();
+      if (!response.ok) throw new Error(typeof result.error === 'string' ? result.error : 'Unable to record the decision.');
+      await onUpdated?.(); setDraft(null);
+    } catch (cause) { setSaveError(cause instanceof Error ? cause.message : 'Unable to record the decision.'); }
+    finally { setSaving(false); }
+  }
   if (!data) return <Card title="Your subscriptions and usage" aria-label="Zecori is loading"><div className="intro"><ZecoriMark size={56} /><div className="intro__text"><p className="intro__lead">Zecori, your AI treasurer, is opening the books.</p><p className="t-small">{error || 'Loading subscription prices, remaining quota and usage…'}</p></div></div></Card>;
   // Metered (PAYG) and prepaid rows have no fixed price or renewal: they get their own section below the plans.
   const subscriptions = data.subscriptions.filter(s => s.status !== 'cancelled' && s.status !== 'expired' && (s.kind ?? 'subscription') === 'subscription');
@@ -164,15 +198,28 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
 
   function editSubscription(s: ProductSubscription) {
     setSaveError('');
-    setDraft({ id: s.id, label: s.label, amount: s.amount === null ? '' : String(s.amount), currency: s.currency, period: s.period, renewsAt: s.renewsAt?.slice(0,10) || '', endsAt: s.endsAt?.slice(0,10) || '',
-      // A past_due derived from a failed payment is not a recorded status: editing the price must not save it.
-      status: s.statusDerived ? 'active' : s.status,
-      category: s.category ?? 'ai', kind: s.kind ?? 'subscription', paymentMethod: s.paymentMethod ?? '', billingAccount: s.billingAccount ?? '', cancelUrl: s.cancelUrl ?? '',
-      baseline: { category: s.category ?? 'ai', kind: s.kind ?? 'subscription', paymentMethod: s.paymentMethod, billingAccount: s.billingAccount, cancelUrl: s.cancelUrl } });
+    setDraft(draftOf(s));
   }
 
   /** Renewal column: a past date is shown as confirmed only when a charge matched it; otherwise it says so. */
+  /** The decision in force for the next charge, if one was recorded (Telegram, dashboard or the default Keep). */
+  function decisionFor(s: ProductSubscription) {
+    const period = s.renewal?.nextRenewsAt ?? s.renewsAt?.slice(0, 10);
+    return period ? (data?.decisions?.[s.id] ?? []).filter(decision => decision.period === period && !decision.stale).at(-1) ?? null : null;
+  }
+  const choiceLabel: Record<string, string> = { keep: 'Keep', downgrade: 'Downgrade', cancel: 'Cancel', move: 'Move workload' };
+  const sourceLabel: Record<string, string> = { link: 'from Telegram', dashboard: 'in Zecori', default: 'by default' };
   function renewalCell(s: ProductSubscription): ReactNode {
+    const decided = decisionFor(s);
+    const cell = renewalDate(s);
+    if (!decided) {
+      // A Cancel or Downgrade for the previous charge that the plan renewed past: decide again for this one.
+      const missed = missedDecision(data?.decisions?.[s.id], s.renewal?.nextRenewsAt ?? s.renewsAt?.slice(0, 10) ?? null);
+      return missed ? <>{cell}<span className="t-small"><Pill tone="warn">{choiceLabel[missed.choice]} {date(missed.period)} missed</Pill> {lapseNote(missed)}</span></> : cell;
+    }
+    return <>{cell}<span className="t-small"><Pill tone={decided.choice === 'keep' ? 'ok' : 'warn'}>{choiceLabel[decided.choice]}</Pill> {sourceLabel[decided.source] ?? ''}{decided.executed ? ` · ${decided.executed.replace(/_/g, ' ')}` : ''}</span></>;
+  }
+  function renewalDate(s: ProductSubscription): ReactNode {
     const renewal = s.renewal;
     if (renewal?.state === 'scheduled' && renewal.derived) return <Cell main={date(renewal.nextRenewsAt)} sub={`Derived from ${renewal.confirmedBy.length} confirmed charge${renewal.confirmedBy.length === 1 ? '' : 's'}`} />;
     if (renewal?.state === 'not_confirmed') return <Cell main={date(renewal.unconfirmedSince ?? s.renewsAt)} sub={<span className="date-missing">Renewal not confirmed: no matching charge</span>} />;
@@ -337,6 +384,26 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
           <Input label="Renewal date" type="date" value={draft.renewsAt} onChange={event => setDraft({ ...draft, renewsAt: event.target.value })} />
           <Input label="End date" type="date" value={draft.endsAt} onChange={event => setDraft({ ...draft, endsAt: event.target.value })} />
         </div>
+        {(() => {
+          const current = data?.subscriptions.find(value => value.id === draft.id);
+          // Only the charge ahead can be decided (the API refuses any other date).
+          const period = current?.renewal?.state === 'scheduled' ? current.renewal.nextRenewsAt : null;
+          const anchor = current?.anchor;
+          if (!current?.stableId || current.kind !== 'subscription' || !period || !anchor) return null;
+          // Any unsaved change (price, period, status, account, dates), or a form left behind by a change saved elsewhere:
+          // a decision is recorded against the saved subscription, so it would not be about what the form shows.
+          if (formDiffers(draft, current)) return <div className="stack stack--tight" style={{ marginTop: 12 }}><p className="t-small">The form differs from the saved subscription. Save it, or reset the form to the saved values, then decide for the next charge.</p>
+            <div><Button variant="secondary" size="sm" disabled={saving} onClick={() => setDraft(draftOf(current))}>Reset form</Button></div></div>;
+          return <div className="stack stack--tight" style={{ marginTop: 12 }}><p className="t-small">Decision for the charge on {date(period)}{decisionFor(current) ? ` · now ${choiceLabel[decisionFor(current)!.choice]}` : ''}:</p>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>{(['keep', 'downgrade', 'cancel', 'move'] as const).map(choice =>
+              <Button key={choice} variant="secondary" size="sm" disabled={saving} onClick={() => decide(current.id, period, anchor, choice)}>{choiceLabel[choice]}</Button>)}</div></div>;
+        })()}
+        {(() => {
+          // Decision history, kept whole (append-only): a decision about an earlier date stays listed after the date moved.
+          const history = (data?.decisions?.[draft.id] ?? []).slice(-6).reverse();
+          return history.length ? <div className="stack stack--tight" style={{ marginTop: 12 }}><p className="t-small">Decision history</p><ul className="t-small">{history.map(item =>
+            <li key={`${item.period}-${item.at}`}>{date(item.period)}: {choiceLabel[item.choice]} {sourceLabel[item.source] ?? ''}{item.executed ? ` · ${item.executed.replace(/_/g, ' ')}` : ''}{item.stale ? ' · outdated (the subscription was edited since)' : ''}{item.lapse ? ` · ${lapseNote(item)}` : ''}</li>)}</ul></div> : null;
+        })()}
         {saveError ? <p role="alert" className="bf-hint bf-hint--error" style={{ marginTop: 10 }}>{saveError}</p> : null}
         <div className="bf-dialog__footer"><Button variant="secondary" disabled={saving} onClick={() => setDraft(null)}>Cancel</Button><Button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save subscription'}</Button></div>
       </form> : null}

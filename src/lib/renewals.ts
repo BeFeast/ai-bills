@@ -56,6 +56,30 @@ export function addPeriods(anchor: string, period: 'month' | 'year', steps: numb
   const last = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
   return new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth(), Math.min(dayOfMonth, last))).toISOString().slice(0, 10);
 }
+/**
+ * The version of a subscription's renewal schedule that decisions bind to: the recorded renewal date, plus a digest of
+ * every other field that defines what renews (billing period, price, currency, end date), whether it still bills (an
+ * `active` or `past_due` status, a fixed-price kind), which account it bills (provider, plan, account keys, billing
+ * account) and the record versions they came from (a saved edit, the inventory row). Any of them changing, from
+ * whatever source, is a new schedule, so a decision made before never carries over: a plan cancelled or moved to
+ * another account on the same date and price does not keep an old Cancel or Move. Setting a value back is a new
+ * version too. Pure (also used by the browser).
+ */
+export type AnchorFacts = { renewsAt: string | null; period: string; amount: number | null; currency: string; endsAt: string | null; scheduleVersion?: string | null;
+  status: string; kind: string; provider: string; plan: string; accountKeys: string[]; billingAccount: string | null };
+export function scheduleAnchor(plan: AnchorFacts): string | null {
+  if (!plan.renewsAt) return null;
+  // `active` and `past_due` are one state here: a failed payment the provider retries does not change what renews.
+  const billing = BILLABLE_STATUSES.has(plan.status) ? 'billable' : plan.status;
+  const facts = JSON.stringify([plan.period, plan.amount, plan.currency, plan.endsAt?.slice(0, 10) ?? null, plan.scheduleVersion ?? '',
+    billing, plan.kind, plan.provider, plan.plan, [...plan.accountKeys].sort(), plan.billingAccount ?? null]);
+  // cyrb53: a 53-bit digest. Not a secret (the links carrying it are signed); it only has to change when the facts do.
+  let h1 = 0xdeadbeef; let h2 = 0x41c6ce57;
+  for (let i = 0; i < facts.length; i++) { const ch = facts.charCodeAt(i); h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677); }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${plan.renewsAt.slice(0, 10)}@${(4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36)}`;
+}
 /** Calendar date in `timezone`, as YYYY-MM-DD. */
 export function localDate(timezone = 'Asia/Jerusalem', now = new Date()): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
@@ -80,21 +104,24 @@ export function deriveRenewal(plan: Plan, charges: FinancialRecord[], today: str
   const none: Renewal = { state: 'none', nextRenewsAt: null, derived: false, unconfirmedSince: null, confirmedBy: [] };
   if (plan.kind !== 'subscription' || !BILLABLE_STATUSES.has(plan.status) || !plan.renewsAt) return none;
   const recorded = plan.renewsAt.slice(0, 10);
-  if (recorded >= today) return { ...none, state: 'scheduled', nextRenewsAt: recorded };
+  if (recorded > today) return { ...none, state: 'scheduled', nextRenewsAt: recorded };
   // A charge dated after today is not evidence yet (a typo or a pending posting).
   const unused = charges.filter(charge => charge.amount > 0 && charge.date <= today);
   const near = (due: string) => unused.map((charge, index) => ({ index, gap: Math.abs(daysBetween(due, charge.date)) })).filter(entry => entry.gap <= CHARGE_MATCH_DAYS).sort((a, b) => a.gap - b.gap)[0];
   if (plan.period === 'unknown') {
     // Without a period no next date exists; without a charge the passed date is still unconfirmed.
     const match = near(recorded);
-    return match ? { ...none, state: 'period_unknown', nextRenewsAt: recorded, confirmedBy: [unused[match.index].id] } : { ...none, state: 'not_confirmed', nextRenewsAt: recorded, unconfirmedSince: recorded };
+    if (match) return { ...none, state: 'period_unknown', nextRenewsAt: recorded, confirmedBy: [unused[match.index].id] };
+    return recorded === today ? { ...none, state: 'scheduled', nextRenewsAt: recorded }
+      : { ...none, state: 'not_confirmed', nextRenewsAt: recorded, unconfirmedSince: recorded };
   }
   const confirmedBy: string[] = [];
   for (let step = 0; step < MAX_PERIODS; step++) {
     const due = addPeriods(recorded, plan.period, step);
-    if (due >= today) return { state: 'scheduled', nextRenewsAt: due, derived: step > 0, unconfirmedSince: null, confirmedBy };
+    if (due > today) return { state: 'scheduled', nextRenewsAt: due, derived: step > 0, unconfirmedSince: null, confirmedBy };
     // The closest unused charge confirms this date; each charge confirms one renewal at most.
     const match = near(due);
+    if (!match && due === today) return { state: 'scheduled', nextRenewsAt: due, derived: step > 0, unconfirmedSince: null, confirmedBy };
     if (!match) return { state: 'not_confirmed', nextRenewsAt: due, derived: step > 0, unconfirmedSince: due, confirmedBy };
     confirmedBy.push(unused[match.index].id); unused.splice(match.index, 1);
   }
