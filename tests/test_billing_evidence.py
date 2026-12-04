@@ -540,12 +540,54 @@ class RoundTwentyTwoTests(unittest.TestCase):
 
     def test_a_voided_late_charge_clears_so_the_next_one_alerts(self):
         subscription = {'id': 'plan-a', 'status': 'cancelled', 'ends_at': '2026-11-10'}
-        snapshot = {'subscriptions': [subscription], 'billing_evidence': {'evidence': []}}
+        snapshot = {'subscriptions': [subscription], 'billing_evidence': {'evidence': [], 'complete': True}}
         self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}, {'charged-cancelled:plan-a': 'ok'})
 
     def test_an_unavailable_evidence_read_clears_nothing(self):
         snapshot = {'subscriptions': [{'id': 'plan-a', 'status': 'cancelled', 'ends_at': '2026-11-10'}], 'billing_evidence': {'error': 'unavailable', 'evidence': []}}
         self.assertEqual(alerts.billing_conditions(snapshot, TODAY), [])
+
+
+class RoundTwentyThreeTests(unittest.TestCase):
+    CANCELLED = {'id': 'plan-a', 'status': 'cancelled', 'ends_at': '2026-11-10'}
+
+    def test_an_unreadable_card_clears_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'card-a-2026-11.csv').write_text('date,merchant,amount\n2026-11-10,COFFEE,3.00\n')
+            Path(directory, 'card-b-2026-11.csv').write_text('wrong,header\n')
+            specs = [{'path': str(Path(directory) / f'{card}-*.csv'), 'id': card, 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD'} for card in ('card-a', 'card-b')]
+            billing = evidence.collect({'merchants': [{'subscription_id': 'plan-a', 'descriptor': 'MUSICAPP', 'statement': 'card-b'}], 'statements': specs}, '', TODAY)
+        self.assertIs(billing['complete'], False)
+        self.assertEqual(alerts.billing_conditions({'subscriptions': [self.CANCELLED], 'billing_evidence': billing}, TODAY), [])
+
+    def test_a_missing_receipts_file_is_an_incomplete_read(self):
+        self.assertIs(evidence.collect({}, '', TODAY, None, receipts_read=False)['complete'], False)
+        self.assertIs(evidence.collect({}, '', TODAY)['complete'], True)
+        active = {'id': 'plan-b', 'status': 'active'}
+        self.assertEqual(alerts.billing_conditions({'subscriptions': [active], 'billing_evidence': {'evidence': [], 'complete': False}}, TODAY), [])
+
+    def test_an_incomplete_read_still_raises(self):
+        late = {'id': 'x', 'subscription_id': 'plan-a', 'status': 'paid', 'date': '2026-11-12', 'amount': 5.0, 'evidence': 'statement'}
+        conditions = alerts.billing_conditions({'subscriptions': [self.CANCELLED], 'billing_evidence': {'evidence': [late], 'complete': False}}, TODAY)
+        self.assertEqual({c['key']: c['state'] for c in conditions}, {'charged-cancelled:plan-a': 'bad'})
+
+    def test_similar_keys_keep_their_own_state(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 11, 29, tzinfo=timezone.utc)
+        snapshot = {'subscriptions': [{'id': 'team/a', 'status': 'active'}, {'id': 'team_a', 'status': 'active'}], 'billing_evidence': {'complete': True, 'evidence': [
+            {'id': 'f', 'subscription_id': 'team/a', 'status': 'failed', 'date': '2026-11-20', 'evidence': 'receipt'}]}}
+        with tempfile.TemporaryDirectory() as directory:
+            first = alerts.apply_edges(alerts.billing_conditions(snapshot, TODAY), directory, now)
+            second = alerts.apply_edges(alerts.billing_conditions(snapshot, TODAY), directory, now)
+        self.assertEqual([(e['key'], e['kind']) for e in first], [('dunning:team/a', 'raised')])
+        self.assertEqual(second, [])
+
+    def test_an_open_alert_survives_the_state_file_rename(self):
+        from datetime import datetime, timezone
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'dunning_plan-b.state').write_text(json.dumps({'state': 'bad', 'severity': 'P4', 'since': '2026-11-20T00:00:00+00:00'}))
+            cond = alerts.condition('dunning:plan-b', 'P4', 'bad', 't', 'm', 1)
+            self.assertEqual(alerts.apply_edges([cond], directory, datetime(2026, 11, 29, tzinfo=timezone.utc)), [])
 
 
 if __name__ == '__main__':

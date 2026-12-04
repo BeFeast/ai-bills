@@ -225,8 +225,8 @@ def billing_conditions(snapshot, today):
     for sub in snapshot.get("subscriptions") or []:
         if not isinstance(sub, dict) or not sub.get("id"):
             continue
-        # A subscription with no evidence now still gets its conditions ("ok"): when a void removes its only line, a
-        # stored "bad" must clear, or the next late charge would read bad -> bad and never alert.
+        # A subscription with no evidence now still gets its conditions: when a void removes its only line, a stored "bad"
+        # must clear, or the next late charge would read bad -> bad and never alert. Clearing needs a complete read (below).
         rows = by_sub.get(sub["id"], []); label = sub.get("label") or sub.get("provider") or sub["id"]
         # Same rules as the app: a paid row needs an amount; events order by time when known, and on a day with an
         # unknown order the failure counts as the later event (dunning stays open).
@@ -251,7 +251,9 @@ def billing_conditions(snapshot, today):
             out.append(condition(f"charged-cancelled:{sub['id']}", "P4", "bad" if late else "ok",
                                  f"{label}: charged after cancellation {late[-1]}" if late else f"{label}: no charge after cancellation",
                                  "A cancelled plan was charged; check the provider and the payment method" if late else "No charge after the end date", len(late)))
-    return out
+    # A partial read (an unreadable card, a missing receipts file) only raises: an "ok" from it would clear a late charge
+    # or an unpaid invoice that sits in the part that was not read.
+    return out if billing.get("complete") is True else [c for c in out if c["state"] != "ok"]
 
 
 def reset_conditions(report):
@@ -296,8 +298,13 @@ def apply_edges(conditions, state_dir, now):
     root = Path(state_dir); root.mkdir(parents=True, exist_ok=True)
     events = []
     for cond in conditions:
-        path = root / (re.sub(r"[^A-Za-z0-9._@-]", "_", cond["key"]) + ".state")
+        # The readable name alone can collide ('team/a' and 'team_a'); a digest of the exact key keeps each key its own file.
+        # A state written under the older name is read once as a fallback, so an open alert survives the rename.
+        legacy = root / (re.sub(r"[^A-Za-z0-9._@-]", "_", cond["key"]) + ".state")
+        path = legacy.with_name(legacy.stem + "-" + hashlib.sha256(cond["key"].encode()).hexdigest()[:12] + ".state")
         previous = {"state": "ok", "severity": None, "since": None}
+        if not path.exists() and legacy.exists():
+            path.write_text(legacy.read_text())  # carried over once; the new file is the one in force from now on
         if path.exists():
             try:
                 previous = json.loads(path.read_text())

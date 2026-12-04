@@ -18,7 +18,7 @@ Inputs are local files only; this never reads a mailbox or a bank itself.
 Payments and amounts come only from card statements, a structured source. Emails are read only for payment failures
 (dunning): free text gives no reliable amount, and a payment wrongly read from an email could close a real failure.
 
-Output JSON: {observedAt, evidence: [...], unknown: [...]}. Evidence rows:
+Output JSON: {observedAt, evidence: [...], unknown: [...], statement_subscriptions, complete, unreadable_statements?}. Evidence rows:
     paid:   {id, source, subscription_id, status: paid, date, amount, currency, evidence: statement, merchant, payment_method}
     failed: {id, subscription_id, status: failed, date, at|null, evidence: receipt, merchant}
 `unknown` lists recurring statement lines that match no rule: shown to the operator, never counted.
@@ -379,7 +379,7 @@ def with_state(fresh, state_path, today):
     return rows
 
 
-def collect(config, receipts_text='', today=None, state_path=None):
+def collect(config, receipts_text='', today=None, state_path=None, receipts_read=True):
     today = today or datetime.now(timezone.utc).date()
     rules = [r for r in config.get('merchants') or [] if rule_source(r)]
     failures = from_receipts(receipts_text.splitlines(), [r for r in rules if rule_source(r) == 'receipt'], today)
@@ -392,6 +392,9 @@ def collect(config, receipts_text='', today=None, state_path=None):
     # it currently holds no line for them (never from older journal entries).
     covered = sorted({r['subscription_id'] for r in rules if rule_source(r) == 'statement'})
     return {'observedAt': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'evidence': rows, 'unknown': unknown, 'statement_subscriptions': covered,
+            # `complete`: every configured statement and the receipts file were read. Only a complete read may clear an
+            # alert: a missing card or mailbox file proves nothing about a late charge or an unpaid invoice.
+            'complete': not unreadable and receipts_read,
             **({'unreadable_statements': len(unreadable)} if unreadable else {})}
 
 
@@ -404,8 +407,9 @@ def main():
     args = parser.parse_args()
     try:
         config = yaml.safe_load(Path(args.config).read_text(encoding='utf-8')) or {}
-        receipts = Path(args.receipts).read_text(encoding='utf-8') if args.receipts and Path(args.receipts).exists() else ''
-        print(json.dumps(collect(config, receipts, date.fromisoformat(args.today) if args.today else None, args.state)))
+        receipts_read = not args.receipts or Path(args.receipts).exists()
+        receipts = Path(args.receipts).read_text(encoding='utf-8') if args.receipts and receipts_read else ''
+        print(json.dumps(collect(config, receipts, date.fromisoformat(args.today) if args.today else None, args.state, receipts_read)))
     except Exception:
         # Config and mailbox text can hold addresses and queries: a fixed diagnostic only, never a traceback.
         print('billing evidence unavailable', file=sys.stderr)
