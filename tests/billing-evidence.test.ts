@@ -233,3 +233,10 @@ describe('legacy email rows', () => {
     expect(build(legacy).unknownCharges?.map(row => row.merchant)).toEqual(['STREAMING CO']);
   });
 });
+
+describe('round 14 regressions', () => {
+  it('a payment of unknown time never closes a failure at midnight of the same day', () => {
+    const midnight = { evidence: [ev('p', 'chat-plus', 'paid', '2026-11-20', 70, 'ILS'), { ...ev('f', 'chat-plus', 'failed', '2026-11-20', null, null), at: '2026-11-20T00:00:00Z' }] };
+    expect(byId(build(midnight))['chat-plus'].status).toBe('past_due');
+  });
+});

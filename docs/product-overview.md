@@ -104,7 +104,8 @@ receipt}`; free text gives no reliable amount, and a payment wrongly read from a
 config); its decimal mark may be configured (`decimal`), otherwise ambiguous values such as `1.234` are refused, and
 credits (minus, parentheses, `CR`) are never charges; a currency symbol or code in the cell must agree with the
 statement's currency. Statements that mark refunds only in a type column configure `type_column` and `charge_types`.
-With a `reference_column`, a line the bank corrected keeps its id, and the later file of a glob replaces it. Statement
+With a `reference_column`, a line the bank corrected or voided keeps its id, and the file whose name sorts later in a
+glob replaces it (name corrected exports so they sort after the original). Statement
 lines are read fresh every run; only payment failures are kept between runs; an unreadable file is skipped and counted
 (`unreadable_statements`) without hiding the others. The overview derives on read, nothing is written to the
 journal:
@@ -116,7 +117,7 @@ journal:
   a warning);
 - a failed payment with no successful charge after it sets `payment_failed` and turns an `active` plan into `past_due`
   (`statusDerived: true`). A statement line has no time: on the day of a failure the failure counts as the later event,
-  so dunning stays open until a payment on a later day (or one with a later time);
+  so dunning stays open until a payment on a later day (or one with a later time; a tie keeps it open);
 - a charge after `ends_at` of a cancelled or expired plan (without `ends_at`: within 45 days) sets
   `charged_while_cancelled`;
 - `unknownCharges` lists unmatched recurring charges for the operator (never counted, not shown to viewers).

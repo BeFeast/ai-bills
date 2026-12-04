@@ -153,7 +153,7 @@ class StatementTests(unittest.TestCase):
 
     def test_statement_amounts(self):
         cases = {('60.00', None): (60.0, None), ('1’234.56', None): (1234.56, None), ('1.234,56', None): (1234.56, None), ('14,99', None): (14.99, None),
-                 ('1.234.567', None): (1234567.0, None), ('EUR 60.00', None): (60.0, 'EUR'), ('$60.00', None): (60.0, 'USD'), ('€60.00', None): (60.0, 'EUR'), ('USD €60.00', None): (None, None), ('60,00', '.'): (None, None), ('1,234.50', '.'): (1234.5, None),
+                 ('1.234.567', None): (1234567.0, None), ('EUR 60.00', None): (60.0, 'EUR'), ('$60.00', None): (60.0, 'USD'), ('€60.00', None): (60.0, 'EUR'), ('USD €60.00', None): (None, None), ('60,00', '.'): (None, None), ('1,234.50', '.'): (1234.5, None), ('1.234.56', None): (None, None),
                  ('1,234', None): (None, None), ('1.234', None): (None, None), ('1.234', ','): (1234.0, None), ('1,234', '.'): (1234.0, None),
                  ('60.00 CR', None): (None, None), ('60.00 Cr', None): (None, None), ('USD -60.00', None): (None, None), ('(60.00)', None): (None, None),
                  ('60.00 XYZ', None): (None, None), ('0.00', None): (None, None)}
@@ -323,6 +323,30 @@ class RoundThirteenTests(unittest.TestCase):
             state.write_text(json.dumps({'evidence': [{'id': 'old', 'subscription_id': 'm', 'status': 'paid', 'date': '2026-11-07', 'amount': 60.0, 'currency': 'USD', 'evidence': 'receipt'}]}))
             evidence.collect({'merchants': []}, '', TODAY, str(state))
             self.assertEqual(json.loads(state.read_text())['evidence'], [])
+
+
+class RoundFourteenTests(unittest.TestCase):
+    def test_a_voided_transaction_in_a_later_export_removes_the_charge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'a.csv').write_text('date,merchant,amount,ref,type\n2026-11-10,MUSICAPP,60.00,T-1,PURCHASE\n')
+            Path(directory, 'b.csv').write_text('date,merchant,amount,ref,type\n2026-11-10,MUSICAPP,60.00,T-1,VOID\n')
+            spec = {'path': str(Path(directory) / '*.csv'), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount',
+                    'currency': 'USD', 'reference_column': 'ref', 'type_column': 'type', 'charge_types': ['PURCHASE']}
+            self.assertEqual(evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [spec]}, '', TODAY)['evidence'], [])
+
+    def test_a_currency_column_value_is_never_replaced_by_a_symbol(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 's.csv')
+            path.write_text('date,merchant,amount,currency\n2026-11-10,MUSICAPP,¥60.00,CNY\n2026-11-11,MUSICAPP,¥60.00,JPY\n')
+            spec = {'path': str(path), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency_column': 'currency'}
+            rows = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [spec]}, '', TODAY)['evidence']
+            self.assertEqual([(r['date'], r['currency']) for r in rows], [('2026-11-11', 'JPY')])
+
+    def test_a_payment_of_unknown_time_never_closes_a_failure_at_midnight(self):
+        rows = [{'subscription_id': 'a', 'status': 'paid', 'evidence': 'statement', 'date': '2026-11-20', 'amount': 60, 'currency': 'USD'},
+                {'subscription_id': 'a', 'status': 'failed', 'evidence': 'receipt', 'date': '2026-11-20', 'at': '2026-11-20T00:00:00Z'}]
+        snapshot = {'billing_evidence': {'evidence': rows}, 'subscriptions': [{'id': 'a', 'status': 'active'}]}
+        self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}, {'dunning:a': 'bad'})
 
 
 if __name__ == '__main__':

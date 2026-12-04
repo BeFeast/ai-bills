@@ -156,14 +156,14 @@ export function chargesFromOneSource(charges: FinancialRecord[]): FinancialRecor
 }
 /** When an event happened, for ordering a payment against a failure: its time when known, else the end of its day for a
  * payment and the start of the day for a failure (on a day with an unknown order the payment counts as later). */
-// Without a time, a payment counts from the start of its day and a failure until its end: on one day the failure is the
-// later event, so dunning stays open when the order is unknown (the safe direction).
+// Without a time, a payment counts from the start of its day and a failure until its end, and a tie keeps the failure
+// open: on one day the failure is never closed by a payment whose order is unknown (the safe direction).
 const moment = (date: string, at: string | null | undefined, paid: boolean) => at && at.slice(0, 10) >= date ? at : `${date}T${paid ? '00:00:00.000' : '23:59:59.999'}Z`;
 /** Dunning: the latest failure has no successful charge on or after it. `since` is the first failure of that run. */
 export function paymentFailure(failures: BillingEvidence[], charges: FinancialRecord[], today: string): SubscriptionCondition | null {
   // Collector charges carry their time in `observedAt`; a journal charge's `observedAt` is when it was recorded, not paid.
   const lastPaid = charges.filter(row => row.amount > 0 && row.date <= today).map(row => moment(row.date, row.id.startsWith('evidence-') ? row.observedAt : null, true)).sort().at(-1) ?? '';
-  const open = failures.filter(row => row.status === 'failed' && row.date <= today && moment(row.date, row.at, false) > lastPaid).map(row => row.date).sort();
+  const open = failures.filter(row => row.status === 'failed' && row.date <= today && moment(row.date, row.at, false) >= lastPaid).map(row => row.date).sort();
   return open.length ? { kind: 'payment_failed', since: open[0], lastFailureAt: open.at(-1)! } : null;
 }
 /** A cancelled or expired plan charged after its end date (or, without one, within the last 45 days). */
