@@ -14,6 +14,13 @@ from pathlib import Path
 
 PROVIDERS = ('claude', 'codex', 'antigravity', 'cursor', 'meta', 'xai', 'opencode', 'ollama')
 MAX_AGE = 600
+HOUR, DAY = 3600, 86400
+WEEK = 7 * DAY
+# Antigravity bucket names (as the collector normalizes them) -> window key and duration.
+BUCKET_WINDOWS = {'5h': ('5h', 5 * HOUR), 'weekly': ('7d', WEEK)}
+XAI_PERIODS = {'USAGE_PERIOD_TYPE_DAILY': ('1d', DAY), 'USAGE_PERIOD_TYPE_WEEKLY': ('7d', WEEK),
+               'USAGE_PERIOD_TYPE_MONTHLY': ('month', None)}
+ELIGIBILITY = {'ok': (True, 'usable'), 'exhausted': (False, 'exhausted'), 'cooldown': (False, 'cooldown')}
 
 
 def obj(value):
@@ -50,36 +57,107 @@ def quota(status='unknown', fraction=None, reset=None, observed=None):
             'observed_at': iso(observed), 'max_age_seconds': MAX_AGE}
 
 
-def aggregate(entries):
+def seconds(value):
+    value = number(value)
+    return int(value) if value is not None and value > 0 else None
+
+
+def span(start, end):
+    start, end = parse_time(start), parse_time(end)
+    return seconds((end - start).total_seconds()) if start and end else None
+
+
+def duration_key(value):
+    """A window key named after its duration (18000 -> 5h, 604800 -> 7d), or None."""
+    for unit, suffix in ((DAY, 'd'), (HOUR, 'h'), (60, 'm')):
+        if value and value % unit == 0:
+            return f'{value // unit}{suffix}'
+    return f'{value}s' if value else None
+
+
+def window(key, used_percent, reset_at, length, now):
+    """One quota window. Out-of-range usage or a reset that has passed is unknown, never a renewal."""
+    used = number(used_percent)
+    reset = parse_time(reset_at)
+    entry = {'key': key, 'remaining_fraction': None, 'resets_at': None, 'window_seconds': seconds(length), 'status': 'unknown'}
+    if used is not None and 0 <= used <= 100 and (not reset_at or reset and reset > now):
+        fraction = (100 - used) / 100
+        entry.update(remaining_fraction=fraction, resets_at=iso(reset), status='ok' if fraction > 0 else 'exhausted')
+    return entry
+
+
+def cooldown_window(key, until, length=None):
+    return {'key': key, 'remaining_fraction': 0, 'resets_at': iso(until), 'window_seconds': length, 'status': 'cooldown'}
+
+
+def tighter(first, second):
+    """The window that constrains more: unknown first, then less remaining, then the later reset."""
+    rank = lambda w: (w['remaining_fraction'] is not None, w['remaining_fraction'] or 0,
+                      -(parse_time(w['resets_at']) or datetime.min.replace(tzinfo=timezone.utc)).timestamp())
+    return first if rank(first) <= rank(second) else second
+
+
+def unique(windows):
+    """One window per key; a repeated key keeps the more constraining window."""
+    keyed = {}
+    for entry in windows:
+        keyed[entry['key']] = tighter(keyed[entry['key']], entry) if entry['key'] in keyed else entry
+    return list(keyed.values())
+
+
+def stamped(windows, observed):
+    """Each window carries its observation time; a limit carried from an earlier observation keeps its own."""
+    return [{**entry, 'observed_at': entry.get('observed_at') or observed} for entry in windows]
+
+
+def qualified(group, windows):
+    return [{**entry, 'key': f"{group}/{entry['key']}", 'group': group} for entry in windows]
+
+
+def winner(entries):
+    """The entry that decides a pool's scalar summary, and whether it is usable or the first to recover."""
     usable = [row for row in entries if row['status'] == 'ok']
     blocked = [row for row in entries if row['status'] in ('cooldown', 'exhausted')]
     if usable:
-        winner = max(usable, key=lambda row: row['remaining_fraction'] if row['remaining_fraction'] is not None else -1)
-    elif blocked and len(blocked) == len(entries):
-        winner = min(blocked, key=lambda row: parse_time(row['reset_at']) or datetime.max.replace(tzinfo=timezone.utc))
-    else:
+        return max(usable, key=lambda row: row['remaining_fraction'] if row['remaining_fraction'] is not None else -1), usable
+    if blocked and len(blocked) == len(entries):
+        return min(blocked, key=lambda row: parse_time(row['reset_at']) or datetime.max.replace(tzinfo=timezone.utc)), []
+    return None, []
+
+
+def aggregate(entries):
+    best, _ = winner(entries)
+    if best is None:
         return quota(observed=max((parse_time(row['observed_at']) for row in entries if row['observed_at']), default=None))
-    return {key: winner[key] for key in quota()}
+    return {key: best[key] for key in quota()}
 
 
-def limiting(windows, now, observed):
-    valid = []
-    for percent, reset_at in windows:
-        used = number(percent)
-        reset = parse_time(reset_at)
-        if used is not None and 0 <= used <= 100 and (not reset_at or reset and reset > now):
-            valid.append(((100 - used) / 100, reset))
+def aggregate_windows(entries):
+    """Per window key, the least available usable entry: requests can land on any of them. With every entry
+    blocked, the windows of the entry that recovers first. Different keys are never combined."""
+    best, usable = winner(entries)
+    if not usable:
+        return list(best.get('windows', [])) if best else []
+    return unique([entry for row in usable for entry in row.get('windows', [])])
+
+
+def limiting(windows, now, observed, extra=()):
+    valid = [entry for entry in windows if entry['remaining_fraction'] is not None]
     if not valid:
-        return quota(observed=observed)
-    remaining = min(fraction for fraction, _ in valid)
-    resets = [reset for fraction, reset in valid if fraction == remaining and reset]
-    # An account with several exhausted windows recovers once all have reset.
-    return quota('ok' if remaining > 0 else 'exhausted', remaining, max(resets, default=None), observed)
+        result = quota(observed=observed)
+    else:
+        remaining = min(entry['remaining_fraction'] for entry in valid)
+        resets = [parse_time(entry['resets_at']) for entry in valid if entry['remaining_fraction'] == remaining and entry['resets_at']]
+        # An account with several exhausted windows recovers once all have reset.
+        result = quota('ok' if remaining > 0 else 'exhausted', remaining, max(resets, default=None), observed)
+    return {**result, 'windows': unique([*windows, *extra])}
 
 
 def cooldown(until, now, observed):
     reset = parse_time(until)
-    return quota('cooldown', 0, reset, observed) if reset and reset > now else None
+    if reset and reset > now:
+        return {**quota('cooldown', 0, reset, observed), 'windows': [cooldown_window('cooldown', reset)]}
+    return None
 
 
 def credential_cooldown(auth, now, observed):
@@ -93,7 +171,7 @@ def credential_cooldown(auth, now, observed):
     return cooldown(max((retry for retry in retries if retry), default=None), now, observed)
 
 
-def cursor_windows(data):
+def cursor_windows(data, now):
     period = obj(data.get('currentPeriod'))
     plan = obj(period.get('planUsage'))
     used = number(plan.get('totalPercentUsed'))
@@ -104,54 +182,95 @@ def cursor_windows(data):
         if spent is not None or left is not None:
             used = min(100, max(0, (spent if spent is not None else limit - left) * 100 / limit))
     if used is not None and data.get('billingModel') != 'request_count':
-        return [(used, period.get('billingCycleEnd'))]
+        end = period.get('billingCycleEnd')
+        return [window('billing_cycle', used, end, span(period.get('billingCycleStart'), end), now)]
     legacy = obj(data.get('legacyUsage'))
     model = obj(legacy.get('gpt-4'))
     used, limit = number(model.get('numRequests')), number(model.get('maxRequestUsage'))
     start = parse_time(legacy.get('startOfMonth'))
     reset = None if start is None else start.replace(year=start.year + (start.month == 12), month=start.month % 12 + 1, day=1)
-    return [(min(100, used * 100 / limit), iso(reset))] if used is not None and limit and limit > 0 else []
+    return [window('month', min(100, used * 100 / limit), iso(reset), span(start, reset), now)] if used is not None and limit and limit > 0 else []
+
+
+def scoped_windows(data, now):
+    """Claude's per-model weekly allowances (e.g. Fable). They bind only that model, so they stay out of the summary."""
+    result = []
+    for limit in rows(data.get('limits')):
+        if limit.get('kind') != 'weekly_scoped':
+            continue
+        scope = limit.get('scope')
+        model = obj(obj(scope).get('model'))
+        name = str(model.get('display_name') or model.get('id') or obj(scope).get('surface') or (scope if isinstance(scope, str) else '') or 'scoped')
+        entry = {**window('7d:' + (re.sub(r'[^a-z0-9]+', '_', name.lower()).strip('_') or 'scoped'), limit.get('percent'), limit.get('resets_at'), WEEK, now),
+                 'scope': 'model', 'model': name}
+        if parse_time(limit.get('observed_at')):
+            entry['observed_at'] = iso(parse_time(limit['observed_at']))
+        result.append(entry)
+    return result
 
 
 def account_quota(provider, data, now, observed):
+    extra = []
     if provider == 'claude':
-        windows = [(w.get('utilization'), w.get('resets_at')) for key in ('five_hour', 'seven_day') if (w := obj(data.get(key)))]
+        windows = [window(key, w.get('utilization'), w.get('resets_at'), length, now)
+                   for name, key, length in (('five_hour', '5h', 5 * HOUR), ('seven_day', '7d', WEEK)) if (w := obj(data.get(name)))]
+        extra = scoped_windows(data, now)
     elif provider == 'codex':
         limits = obj(data.get('rate_limit'))
-        windows = [(w.get('used_percent'), w.get('reset_at')) for key in ('primary_window', 'secondary_window') if (w := obj(limits.get(key)))]
+        windows = []
+        for name, fallback in (('primary_window', 'primary'), ('secondary_window', 'secondary')):
+            if w := obj(limits.get(name)):
+                length = seconds(w.get('limit_window_seconds'))
+                windows.append(window(duration_key(length) or fallback, w.get('used_percent'), w.get('reset_at'), length, now))
     elif provider == 'meta':
         current = credential_cooldown(data, now, observed)
         if current:
             return current
         subs = obj(data.get('subs_usage'))
-        windows = [(w.get('used_percent'), w.get('resets_at')) for key in ('window', 'weekly') if (w := obj(subs.get(key)))]
+        windows = []
+        if w := obj(subs.get('window')):
+            length = seconds((number(w.get('window_duration_mins')) or 0) * 60)
+            windows.append(window(duration_key(length) or 'window', w.get('used_percent'), w.get('resets_at'), length, now))
+        if w := obj(subs.get('weekly')):
+            windows.append(window('7d', w.get('used_percent'), w.get('resets_at'), WEEK, now))
         if not windows and data.get('status_mode') == 'active':
-            return quota('ok', None, None, observed)
+            return {**quota('ok', None, None, observed), 'windows': []}
     elif provider == 'xai':
-        windows = [(data.get('credit_usage_percent'), obj(data.get('current_period')).get('end'))]
+        period = obj(data.get('current_period'))
+        key, length = XAI_PERIODS.get(period.get('type'), (None, None))
+        length = span(period.get('start'), period.get('end')) or length
+        windows = [window(key or duration_key(length) or 'period', data.get('credit_usage_percent'), period.get('end'), length, now)]
     else:
-        windows = cursor_windows(data)
-    return limiting(windows, now, observed)
+        windows = cursor_windows(data, now)
+    return limiting(windows, now, observed, extra)
 
 
 def antigravity_group(group, now, observed):
     current = cooldown(group.get('cooldown_until'), now, observed)
-    if current:
-        return current
     windows = []
     for bucket in rows(group.get('buckets')):
-        current = cooldown(bucket.get('cooldown_until'), now, observed)
-        if current:
-            return current
+        name = bucket.get('window')
+        key, length = BUCKET_WINDOWS.get(name, (str(name or 'window'), None))
+        until = parse_time(bucket.get('cooldown_until'))
+        if until and until > now:
+            current = current or cooldown(until, now, observed)
+            windows.append(cooldown_window(key, until, length))
+            continue
         fraction = number(bucket.get('remaining_fraction'))
         remaining = fraction * 100 if fraction is not None else number(bucket.get('remaining_percent'))
         used = 100 - remaining if remaining is not None else bucket.get('used_percent')
-        windows.append((used, bucket.get('resets_at')))
-    return limiting(windows, now, observed)
+        windows.append(window(key, used, bucket.get('resets_at'), length, now))
+    if current is None:
+        return limiting(windows, now, observed)
+    if not any(entry['status'] == 'cooldown' for entry in windows):
+        windows.extend(current['windows'])
+    return {**current, 'windows': unique(windows)}
 
 
 def account_row(identity, label, value):
-    return {'id': identity, 'label': label, **value}
+    eligible, reason = ELIGIBILITY.get(value['status'], (None, 'unknown'))
+    return {'id': identity, 'label': label, **value, 'windows': stamped(value.get('windows', []), value['observed_at']),
+            'eligible': eligible, 'eligibility': reason}
 
 
 def provider_quota(provider, snapshot, now):
@@ -179,13 +298,16 @@ def provider_quota(provider, snapshot, now):
             if entry.get('ok') and observed and 0 <= (now - observed).total_seconds() <= MAX_AGE:
                 if provider == 'antigravity':
                     account_groups = []
+                    group_windows = []
                     for group in rows(data.get('groups')):
                         key = group.get('key')
                         if isinstance(key, str) and key:
                             projected = antigravity_group(group, now, observed)
+                            projected['windows'] = stamped(projected['windows'], iso(observed))
                             groups.setdefault(key, []).append(projected)
                             account_groups.append(projected)
-                    value = aggregate(account_groups)
+                            group_windows.extend(qualified(key, projected['windows']))
+                    value = {**aggregate(account_groups), 'windows': unique(group_windows)}
                 else:
                     value = account_quota(provider, data, now, observed)
                     if provider == 'codex' and entry.get('source') in (None, 'direct'):
@@ -205,9 +327,11 @@ def provider_quota(provider, snapshot, now):
             label = entry.get('label')
             accounts.append(account_row(identity, label if isinstance(label, str) else f'{provider} account {len(accounts) + 1}', value))
 
-    result = {**aggregate(accounts), 'accounts': accounts}
+    result = {**aggregate(accounts), 'windows': aggregate_windows(accounts), 'accounts': accounts}
     if provider == 'antigravity':
-        result['groups'] = {key: aggregate(entries) for key, entries in groups.items()}
+        result['groups'] = {key: {**aggregate(entries), 'windows': aggregate_windows(entries)} for key, entries in groups.items()}
+        # Group windows are never combined across groups: each keeps a group-qualified key.
+        result['windows'] = unique([entry for key, group in result['groups'].items() for entry in qualified(key, group['windows'])])
     if provider == 'cursor':
         result['on_demand'] = on_demand
     if has_reset_details:
