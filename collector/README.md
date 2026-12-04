@@ -313,6 +313,34 @@ with per-provider freshness, account observations, and Antigravity groups.
 Missing or expired evidence has status `unknown`. Cursor on-demand spending
 is separate from included usage.
 
+The scalar fields (`remaining_fraction`, `status`, `reset_at`, `observed_at`)
+keep their meaning: per account the limiting window, per provider or group the
+best usable account. Every provider, Antigravity group and account entry also
+carries `windows[]`, one element per quota window:
+
+| Field | Meaning |
+|---|---|
+| `key` | Stable window key: the duration when the source defines it (`5h`, `7d`, `1d`), otherwise the source's name (`primary`, `secondary`, `window`, `billing_cycle`, `month`, `period`). `cooldown` is a credential or group cooldown. Claude per-model weekly allowances use `7d:<model>` with `scope: "model"` and `model`. |
+| `remaining_fraction` | 0..1, or `null` when unknown (out-of-range value, or a reset that has passed: a reset is not a renewal). |
+| `resets_at` | When this window resets, or a cooldown's retry time; `null` if not reported. |
+| `window_seconds` | Window duration (reported, or implied by a fixed window such as Claude's 5h/7d or Antigravity's weekly bucket); `null` if unknown. |
+| `status` | `ok`, `exhausted`, `cooldown` or `unknown`. |
+| `observed_at` | When the window was observed. |
+
+Account entries add `eligible` (`true`, `false` or `null` when unknown) and
+`eligibility` (`usable`, `exhausted`, `cooldown`, `unknown`), derived from
+the account's own evidence. Proxy credential membership is not part of it.
+
+Aggregation of provider and group `windows[]`: per key, the window of the
+least available usable account, because a request can land on any of them
+(ties go to the later reset). If any usable account's window with that key is
+unknown, the aggregate is unknown. An account that does not report a key does
+not take part in that key. If every account is blocked, the windows are those
+of the account that recovers first (the one behind the scalar `reset_at`).
+Different keys are never combined. Antigravity groups aggregate their own
+windows; the provider entry lists each group's windows under a group-qualified
+key (`gemini/7d`, with `group`), and so does each account.
+
 `ai-bill-collect.sh --provider <name>` refreshes only that provider's entry.
 The targeted run does not send a snapshot or collect billing data. Cursor
 reads an optional `AI_BILLS_CURSOR_USAGE_FILE` containing account-keyed
