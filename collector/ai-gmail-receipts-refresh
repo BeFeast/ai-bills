@@ -23,7 +23,12 @@ def refresh(config, output, run=subprocess.run):
     for account in accounts:
         args = ['node', str(READER), str(account.get('endpoint', '')), str(account.get('account_index', 0)), str(account.get('query', '')),
                 str(account.get('max_threads', 50))] + ([str(account['profile_id'])] if account.get('profile_id') else [])
-        result = run(args, capture_output=True, text=True, timeout=300)
+        try:
+            result = run(args, capture_output=True, text=True, timeout=300)
+        except Exception:
+            # The command line names the endpoint, profile and query: never print it.
+            print('Gmail receipts refresh failed; previous file kept', file=sys.stderr)
+            return 1
         if result.returncode != 0:
             print('Gmail receipts refresh failed; previous file kept', file=sys.stderr)
             return 1

@@ -277,8 +277,9 @@ class RoundTwoTests(unittest.TestCase):
         def paid(id, source, day, amount):
             return {'id': id, 'subscription_id': 'a', 'status': 'paid', 'evidence': source, 'date': day, 'amount': amount, 'currency': 'USD'}
         rows = [paid('r1', 'receipt', '2026-11-01', 100), paid('r2', 'receipt', '2026-11-06', 101), paid('s1', 'statement', '2026-11-03', 101), paid('s2', 'statement', '2026-11-07', 102)]
+        # Only near-identical amounts are the same payment: the $101 twins pair up, $100 and $102 stand alone.
         for order in (rows, list(reversed(rows))):
-            self.assertEqual(sorted(r['amount'] for r in alerts.dedupe_paid(order)), [100, 101])
+            self.assertEqual(sorted(r['amount'] for r in alerts.dedupe_paid(order)), [100, 101, 102])
 
 
 class RoundFourTests(unittest.TestCase):
@@ -319,6 +320,35 @@ class MatchingTests(unittest.TestCase):
                 if costs:
                     best = (size, min(costs)); break
             self.assertEqual((len(pairs), sum(edges[p] for p in pairs)), best)
+
+
+class RoundFiveTests(unittest.TestCase):
+    def test_statement_lines_are_never_merged(self):
+        rows = [{'id': i, 'source': 'card-a', 'subscription_id': 's', 'status': 'paid', 'date': d, 'at': None, 'amount': a, 'currency': 'USD', 'evidence': 'statement'}
+                for i, d, a in (('a', '2026-11-10', 60.0), ('b', '2026-11-11', 65.0))]
+        self.assertEqual(sorted(r['amount'] for r in evidence.merge_parts(rows)), [60.0, 65.0])
+
+    def test_label_and_amount_in_separate_fields_and_trailing_codes(self):
+        self.assertEqual(evidence.receipt_amount('Amount paid|$0.00\nTotal $60.00'), (None, None))
+        self.assertEqual(evidence.receipt_amount('Total paid $60.00 CAD'), (60.0, 'CAD'))
+        self.assertEqual(evidence.classify('Billing', 'Your payment could not be completed.'), 'failed')
+
+    def test_refresh_never_prints_the_command_line_on_a_timeout(self):
+        import io, contextlib, subprocess as sp
+        refresh = load('ai-gmail-receipts-refresh')
+        def boom(args, **kwargs):
+            raise sp.TimeoutExpired(args, 300)
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(err):
+            code = refresh.refresh({'gmail': [{'endpoint': 'http://cdp.example:1', 'account_index': 0, 'query': 'to:owner@example.invalid'}]}, str(Path(directory) / 'r.jsonl'), run=boom)
+        self.assertEqual(code, 1)
+        self.assertNotIn('owner@', err.getvalue())
+
+    def test_alerts_rank_by_amount_closeness_only_for_near_identical_amounts(self):
+        def paid(id, source, day, amount):
+            return {'id': id, 'subscription_id': 'a', 'status': 'paid', 'evidence': source, 'date': day, 'amount': amount, 'currency': 'USD'}
+        rows = [paid('r1', 'receipt', '2026-11-10', 1000), paid('r2', 'receipt', '2026-11-14', 1019), paid('s1', 'statement', '2026-11-09', 981), paid('s2', 'statement', '2026-11-12', 1000)]
+        self.assertEqual(sum(r['amount'] for r in alerts.dedupe_paid(rows)), 3000)
 
 
 if __name__ == '__main__':

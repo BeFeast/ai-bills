@@ -39,11 +39,13 @@ export type SubscriptionCondition =
 export type BillingEvidence = { id: string; subscriptionId: string; status: 'paid' | 'failed'; date: string; at: string | null; paidThrough: string | null; amount: number | null; currency: string | null; evidence: 'receipt' | 'statement'; paymentMethod: string | null; merchant: string };
 /** A paid row from a receipt or statement that matches no merchant rule: shown to the operator, never counted. */
 export type UnknownCharge = { date: string; amount: number; currency: string; merchant: string; evidence: 'receipt' | 'statement' };
-/** Within this many days, a charge from another source with the same amount (±2%) and currency is the same payment. */
+/** Within this many days, a charge from another source with the same amount (±0.5%) and currency is the same payment. */
 const SAME_PAYMENT_DAYS = 3;
+/** The same payment seen twice has the same amount; 0.5% only absorbs rounding. A different amount is a different payment. */
+const SAME_PAYMENT_GAP = 0.005;
 /** A cancelled plan charged within this many days without a recorded end date still raises the condition. */
 const CANCELLED_LOOKBACK_DAYS = 45;
-export type LastCharge = { at: string; amount: number | null; currency: string | null; source: 'declared' | 'journal'; paymentMethod: string | null };
+export type LastCharge = { at: string; amount: number | null; currency: string | null; source: 'declared' | 'journal' | 'receipt' | 'statement'; paymentMethod: string | null };
 
 type Plan = { id: string; kind: SubscriptionKind; status: string; amount: number | null; currency: string; period: 'month' | 'year' | 'unknown'; renewsAt: string | null };
 
@@ -142,7 +144,9 @@ export function evidenceCharges(evidence: BillingEvidence[], today: string): Fin
 }
 /** One payment seen in several places (journal, receipt, statement) counts once; the journal wins, then the receipt. */
 export function dedupeCharges(charges: FinancialRecord[]): FinancialRecord[] {
-  const rank = (row: FinancialRecord) => row.sourceId === 'collector-statement' ? 2 : row.sourceId === 'collector-receipt' ? 1 : 0;
+  // Rank by where the row came from: only charges derived from the snapshot evidence carry the `evidence-` id prefix
+  // (journal ids are hashes), so a journal record that merely names a collector source id still ranks as journal.
+  const rank = (row: FinancialRecord) => !row.id.startsWith('evidence-') ? 0 : row.sourceId === 'collector-statement' ? 2 : 1;
   // Source by source (receipts, then statements) against what is kept: pairs form a maximum one-to-one matching of
   // least total difference (closest amounts, then closest dates). Rows are sorted by date and id first, so the result
   // does not depend on row order. The collector's alerts use the same rule (ai-bills-alerts `dedupe_paid`).
@@ -154,7 +158,7 @@ export function dedupeCharges(charges: FinancialRecord[]): FinancialRecord[] {
     const edges = new Map<string, number>();
     rows.forEach((row, i) => kept.forEach((other, j) => {
       const days = Math.abs(daysBetween(other.row.date, row.date)); const gap = gapOf(other.row, row);
-      if (other.row.currency === row.currency && days <= SAME_PAYMENT_DAYS && gap <= PRICE_CHANGE_THRESHOLD + 1e-9) edges.set(`${i},${j}`, gap * 1e6 + days);
+      if (other.row.currency === row.currency && days <= SAME_PAYMENT_DAYS && gap <= SAME_PAYMENT_GAP + 1e-9) edges.set(`${i},${j}`, gap * 1e6 + days);
     }));
     const pairs = minCostMatching(rows.length, kept.length, edges);
     const matched = new Set(pairs.map(([i]) => i));
@@ -225,18 +229,25 @@ const addDays = (value: string, days: number) => new Date(day(value) + days * 86
 /** The latest charge decides: once the recorded price is updated, an older differing charge no longer raises anything. */
 export function priceConditions(plan: Plan, charges: FinancialRecord[]): SubscriptionCondition[] {
   if (plan.kind !== 'subscription' || plan.amount === null || plan.amount <= 0) return [];
-  const latest = charges.filter(charge => charge.amount > 0).at(-1);
+  const paid = charges.filter(charge => charge.amount > 0);
+  const latest = paid.at(-1);
   if (!latest || latest.currency !== plan.currency) return [];
-  const change = (latest.amount - plan.amount) / plan.amount;
+  // A charge split into parts (a card statement shows each part) is compared as a whole: the latest charge plus the
+  // charges from the same source in the same currency within the days before it.
+  const parts = paid.filter(charge => charge.sourceId === latest.sourceId && charge.currency === latest.currency && charge.date <= latest.date && daysBetween(charge.date, latest.date) <= SAME_PAYMENT_DAYS);
+  const total = Math.round(parts.reduce((sum, charge) => sum + charge.amount, 0) * 1e6) / 1e6;
+  const amount = Math.abs(total - plan.amount) < Math.abs(latest.amount - plan.amount) ? total : latest.amount;
+  const change = (amount - plan.amount) / plan.amount;
   // A small tolerance keeps exactly 2% (1.02 against 1.00, float 0.0200000001) from being flagged, at any currency precision.
   if (Math.abs(change) <= PRICE_CHANGE_THRESHOLD + 1e-9) return [];
-  return [{ kind: 'price_change', chargeId: latest.id, chargeDate: latest.date, chargeAmount: latest.amount, expectedAmount: plan.amount, currency: plan.currency, changePercent: Math.round(change * 1000) / 10 }];
+  return [{ kind: 'price_change', chargeId: latest.id, chargeDate: latest.date, chargeAmount: amount, expectedAmount: plan.amount, currency: plan.currency, changePercent: Math.round(change * 1000) / 10 }];
 }
 
 /** The newer of the declared last charge and the latest journal charge. */
 export function lastCharge(declared: { at: string | null; amount: number | null; currency: string | null }, charges: FinancialRecord[]): LastCharge | null {
   const journal = charges.at(-1);
-  const fromJournal: LastCharge | null = journal ? { at: journal.date, amount: journal.amount, currency: journal.currency, source: 'journal', paymentMethod: journal.paymentMethod ?? null } : null;
+  const origin: LastCharge['source'] = !journal?.id.startsWith('evidence-') ? 'journal' : journal.sourceId === 'collector-statement' ? 'statement' : 'receipt';
+  const fromJournal: LastCharge | null = journal ? { at: journal.date, amount: journal.amount, currency: journal.currency, source: origin, paymentMethod: journal.paymentMethod ?? null } : null;
   const fromDeclared: LastCharge | null = declared.at ? { at: declared.at.slice(0, 10), amount: declared.amount, currency: declared.currency, source: 'declared', paymentMethod: null } : null;
   if (!fromJournal) return fromDeclared;
   if (!fromDeclared) return fromJournal;

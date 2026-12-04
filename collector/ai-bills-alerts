@@ -257,7 +257,7 @@ def min_cost_matching(n, m, edges):
 
 def dedupe_paid(rows):
     """Same rule as the app (src/lib/renewals.ts dedupeCharges, without the journal): statement lines that are the same
-    payment as a receipt (same currency, amount within 2%, dates within 3 days) are dropped. Pairs form a maximum
+    payment as a receipt (same currency, amount within 0.5%, dates within 3 days) are dropped. Pairs form a maximum
     one-to-one matching of least total difference (closest amounts, then closest dates); rows are sorted by date and
     id first, so the result does not depend on the order rows arrive in."""
     key = lambda r: (r["date"][:10], str(r.get("id", "")), r["amount"])
@@ -268,7 +268,7 @@ def dedupe_paid(rows):
     def days(a, b):
         return abs((date.fromisoformat(a["date"][:10]) - date.fromisoformat(b["date"][:10])).days)
     edges = {(i, j): gap(s, r) * 1e6 + days(s, r) for i, s in enumerate(statements) for j, r in enumerate(receipts)
-             if s.get("currency") == r.get("currency") and days(s, r) <= 3 and gap(s, r) <= 0.02 + 1e-9}
+             if s.get("currency") == r.get("currency") and days(s, r) <= 3 and gap(s, r) <= 0.005 + 1e-9}
     owner = {j: i for i, j in min_cost_matching(len(statements), len(receipts), edges)}
     matched = set(owner.values())
     return receipts + [s for i, s in enumerate(statements) if i not in matched]

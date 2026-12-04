@@ -107,6 +107,8 @@ async function readReceipts(endpoint, accountIndex, query, maxThreads) {
       // Every result row must carry a readable thread id: a row without one means the page changed, and a partial
       // list would replace the previous receipts file with fewer messages. Fail instead.
       const rows = [...document.querySelectorAll('tr.zA')];
+      // The list redrew between the two reads: what was seen is not what is read now.
+      if (rows.length !== ${ready.rows}) throw new Error('result list changed');
       const ids = rows.map(row => row.querySelector('[data-legacy-thread-id]')?.getAttribute('data-legacy-thread-id') || '');
       if (ids.some(id => !/^[0-9a-f]{8,24}$/.test(id))) throw new Error('thread ids unreadable');
       ids.splice(${limit});

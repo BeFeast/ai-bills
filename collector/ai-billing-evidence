@@ -25,7 +25,7 @@ from pathlib import Path
 import yaml
 
 # Failure wording, read per sentence; a conditional sentence ("if your payment failed ...") is not a failure.
-FAILED = re.compile(r"payment (?:has )?failed|payment (?:was )?unsuccessful|unsuccessful payment|could not (?:be )?process|couldn.t process|"
+FAILED = re.compile(r"payment (?:has )?failed|payment (?:was )?unsuccessful|unsuccessful payment|could not (?:be )?(?:process|complet)|couldn.t (?:process|complete)|"
                     r"(?:payment|card|charge) (?:was |has been )?declined|unable to (?:charge|process)|we were unable to collect", re.I)
 CONDITIONAL = re.compile(r"\b(?:if|in case|should)\b", re.I)
 # A paid row needs an explicit success phrase; an invoice that is merely due is not a payment.
@@ -38,7 +38,7 @@ SYMBOLS = {'$': 'USD', '₪': 'ILS', '€': 'EUR', '£': 'GBP', '¥': 'JPY'}
 CODES = {'USD', 'ILS', 'EUR', 'GBP', 'CAD', 'AUD', 'CHF', 'JPY', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK', 'INR', 'BRL', 'MXN', 'SGD', 'HKD', 'NZD', 'KWD', 'AED', 'NIS'}
 NUMBER = r"\d{1,3}(?:[ \u00a0]\d{3})+(?:[.,]\d{1,3})?|\d[\d.,]*\d|\d"
 MONEY = re.compile(
-    r"(?P<neg>[-−(])?\s*(?:(?P<pcode>[A-Z]{3})\s?)?(?P<psym>[$₪€£¥])\s?(?P<a>" + NUMBER + r")"
+    r"(?P<neg>[-−(])?\s*(?:(?P<pcode>[A-Z]{3})\s?)?(?P<psym>[$₪€£¥])\s?(?P<a>" + NUMBER + r")(?:\s?(?P<tcode>[A-Z]{3})\b)?"
     r"|(?P<neg2>[-−(])?\s*(?P<ccode>[A-Z]{3})\s?(?P<b>" + NUMBER + r")"
     r"|(?P<neg3>[-−(])?\s*(?P<c>" + NUMBER + r")\s?(?:(?P<ssym>[$₪€£¥])|(?P<scode>[A-Z]{3})\b)")
 MERGE_DAYS = 3
@@ -85,7 +85,7 @@ def amounts(text):
     out = []
     for m in MONEY.finditer(text or ''):
         raw = m.group('a') or m.group('b') or m.group('c')
-        code = to_code(m.group('pcode') or '') or to_code(m.group('psym') or '') if m.group('a') else \
+        code = to_code(m.group('pcode') or '') or to_code(m.group('tcode') or '') or to_code(m.group('psym') or '') if m.group('a') else \
             to_code(m.group('ccode')) if m.group('b') else to_code(m.group('ssym') or m.group('scode') or '')
         value = parse_number(raw)
         if code is None or value is None:
@@ -103,7 +103,14 @@ def receipt_amount(text):
     'total' line counts only when no amount is still due."""
     # Receipts often put several labelled amounts on one line ("Amount paid $60.00 | Amount due $0.00"): each field
     # between separators is read on its own, so one label never claims another field's amount.
-    lines = [field.strip() for line in (text or '').splitlines() for field in re.split(r'[|\u00a6\t]', line)]
+    fields = [field.strip() for line in (text or '').splitlines() for field in re.split(r'[|\u00a6\t]', line)]
+    # A label whose amount sits in the next field ('Amount paid|$0.00') is read together with that field.
+    lines = []
+    for field in fields:
+        if lines and not amounts(lines[-1]) and (PAID_LINE.search(lines[-1]) or TOTAL.search(lines[-1]) or DUE.search(lines[-1])) and amounts(field) and not re.search(r'[A-Za-z]{3,}', re.sub(r'[A-Z]{3}', '', field)):
+            lines[-1] = lines[-1] + ' ' + field
+        else:
+            lines.append(field)
     for line in reversed(lines):
         if PAID_LINE.search(line) and not DUE.search(line):
             found = amounts(line)
@@ -280,9 +287,10 @@ def recurring(rows):
 def merge_parts(rows):
     """Paid parts of one subscription from one source in one currency, within MERGE_DAYS of the first part, are one
     charge: a plan change or a split charge bills in parts."""
-    # Parts merge only within one source (the receipts, or one statement): two cards charged the same day are two payments.
-    group = lambda r: (r['subscription_id'], r['evidence'], r.get('source', ''), r['currency'] or '')
-    paid = sorted((r for r in rows if r['status'] == 'paid' and r['amount'] is not None), key=lambda r: (*group(r), r['date'], r['id']))
+    # Only receipts merge: a plan change bills in parts by email. Statement lines are never merged, since separate
+    # payments on one card are indistinguishable from parts there; the app compares split charges as a whole instead.
+    group = lambda r: (r['subscription_id'], r['evidence'], r['currency'] or '')
+    paid = sorted((r for r in rows if r['status'] == 'paid' and r['amount'] is not None and r['evidence'] == 'receipt'), key=lambda r: (*group(r), r['date'], r['id']))
     merged, current = [], None
     for row in paid:
         same = current is not None and group(current) == group(row) \
@@ -297,7 +305,7 @@ def merge_parts(rows):
             merged.append(current)
     for row in merged:
         row.pop('first')
-    return merged + [r for r in rows if not (r['status'] == 'paid' and r['amount'] is not None)]
+    return merged + [r for r in rows if not (r['status'] == 'paid' and r['amount'] is not None and r['evidence'] == 'receipt')]
 
 
 def with_state(fresh, state_path, today):

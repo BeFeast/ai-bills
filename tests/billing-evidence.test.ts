@@ -138,8 +138,8 @@ describe('round 2 regressions', () => {
     const { dedupeCharges } = await import('../src/lib/renewals');
     const journal = (id: string, date: string, amount: number) => validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount, currency: 'USD', date, evidence: 'billing_page' });
     const receipt = (id: string, date: string, amount: number) => ({ ...journal(id, date, amount), id: `evidence-${id}`, sourceId: 'collector-receipt' });
-    const rows = [journal('j1', '2026-12-02', 100), journal('j2', '2026-12-03', 103), receipt('r1', '2026-12-01', 101.5), receipt('r2', '2026-12-05', 99.5)];
-    for (const order of [rows, [...rows].reverse()]) expect(dedupeCharges(order).map(row => row.amount)).toEqual([100, 103]);
+    const rows = [journal('j1', '2026-12-02', 100), journal('j2', '2026-12-03', 100), receipt('r1', '2026-12-01', 100.2), receipt('r2', '2026-12-05', 99.8)];
+    for (const order of [rows, [...rows].reverse()]) expect(dedupeCharges(order).map(row => row.amount)).toEqual([100, 100]);
   });
 
   it('closes a failure with a merged payment whose last part came after it', () => {
@@ -158,9 +158,10 @@ describe('round 2 regressions', () => {
 describe('round 3 regressions', () => {
   it('finds a maximum one-to-one matching independent of order', async () => {
     const { dedupeCharges } = await import('../src/lib/renewals');
-    const row = (id: string, source: string, date: string, amount: number) => ({ ...validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount, currency: 'USD', date, evidence: 'billing_page' }), id, sourceId: source });
+    const row = (id: string, source: string, date: string, amount: number) => ({ ...validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount, currency: 'USD', date, evidence: 'billing_page' }), id: `evidence-${id}`, sourceId: source });
+    // Only near-identical amounts are the same payment: $101 twins pair up, $100 and $102 are payments of their own.
     const rows = [row('r1', 'collector-receipt', '2026-11-01', 100), row('r2', 'collector-receipt', '2026-11-06', 101), row('s1', 'collector-statement', '2026-11-03', 101), row('s2', 'collector-statement', '2026-11-07', 102)];
-    for (const order of [rows, [...rows].reverse()]) expect(dedupeCharges(order).map(value => value.amount).sort()).toEqual([100, 101]);
+    for (const order of [rows, [...rows].reverse()]) expect(dedupeCharges(order).map(value => value.amount).sort()).toEqual([100, 101, 102]);
   });
 
   it('orders a merged payment by the time of its last part', () => {
@@ -177,7 +178,7 @@ describe('round 3 regressions', () => {
 describe('round 4 regressions', () => {
   it('matches an exact twin before a close amount', async () => {
     const { dedupeCharges } = await import('../src/lib/renewals');
-    const row = (id: string, source: string, date: string, amount: number) => ({ ...validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount, currency: 'USD', date, evidence: 'billing_page' }), id, sourceId: source });
+    const row = (id: string, source: string, date: string, amount: number) => ({ ...validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount, currency: 'USD', date, evidence: 'billing_page' }), id: source === 'manual' ? id : `evidence-${id}`, sourceId: source });
     const rows = [row('r1', 'collector-receipt', '2026-11-13', 1019), row('s0', 'collector-statement', '2026-11-10', 1000), row('s1', 'collector-statement', '2026-11-14', 1019), row('j', 'manual', '2026-11-10', 1000)];
     for (const order of [rows, [...rows].reverse()]) expect(dedupeCharges(order).map(value => value.amount).sort()).toEqual([1000, 1019]);
   });
@@ -209,5 +210,27 @@ describe('minCostMatching', () => {
       const expected = brute(n, m, edges);
       expect([pairs.length, pairs.reduce((total, [i, j]) => total + edges.get(`${i},${j}`)!, 0)]).toEqual([expected.size, expected.cost]);
     }
+  });
+});
+
+describe('round 5 regressions', () => {
+  it('ranks a journal record by where it came from, not by the source id it names', async () => {
+    const { dedupeCharges } = await import('../src/lib/renewals');
+    const record = (id: string, sourceId: string) => validateRecord({ sourceId, sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount: 60, currency: 'USD', date: '2026-11-10', evidence: 'statement' });
+    expect(dedupeCharges([record('a', 'manual'), record('b', 'collector-statement')])).toHaveLength(2);
+  });
+
+  it('keeps an exact pair together instead of two approximate ones', async () => {
+    const { dedupeCharges } = await import('../src/lib/renewals');
+    const row = (id: string, source: string, date: string, amount: number) => ({ ...validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount, currency: 'USD', date, evidence: 'billing_page' }), id: `evidence-${id}`, sourceId: source });
+    const rows = [row('r1', 'collector-receipt', '2026-11-10', 1000), row('r2', 'collector-receipt', '2026-11-14', 1019), row('s1', 'collector-statement', '2026-11-09', 981), row('s2', 'collector-statement', '2026-11-12', 1000)];
+    expect(dedupeCharges(rows).reduce((total, value) => total + value.amount, 0)).toBe(3000);
+  });
+
+  it('compares a charge split into statement parts with the price as a whole', () => {
+    const parts = { evidence: [ev('p1', 'chat-plus', 'paid', '2026-11-07', 23.34, 'ILS', 'statement'), ev('p2', 'chat-plus', 'paid', '2026-11-08', 23.33, 'ILS', 'statement'), ev('p3', 'chat-plus', 'paid', '2026-11-09', 23.33, 'ILS', 'statement')] };
+    const row = byId(build(parts))['chat-plus'];
+    expect(row.conditions).toEqual([]);
+    expect(row.lastCharge?.source).toBe('statement');
   });
 });
