@@ -801,13 +801,23 @@ class RoundThirtyTwoTests(unittest.TestCase):
         self.assertTrue(evidence.is_failure('Billing update', 'From: Example Store\nYour payment failed.', first=False))
 
     def test_a_refund_that_could_not_be_processed_is_not_a_failed_payment(self):
-        for text in ('We were unable to process your refund.', 'Your refund payment failed.', 'We were unable to process the credit.'):
+        for text in ('We were unable to process your refund.', 'Your refund payment failed.', 'We were unable to process the account credit.'):
             self.assertFalse(evidence.is_failure('Billing', text, first=False), text)
         for text in ('We were unable to process your payment.', 'We were unable to charge your card.', 'Your credit card was declined.', 'We were unable to charge your credit card.'):
             self.assertTrue(evidence.is_failure('Billing', text, first=False), text)
 
     def test_an_unsaved_state_is_named(self):
         self.assertIn('state could not be saved', alerts.incomplete_reason({'complete': False, 'state_unsaved': True}))
+
+
+class RoundThirtyThreeTests(unittest.TestCase):
+    def test_new_text_starting_with_on_is_kept(self):
+        self.assertTrue(evidence.is_failure('Billing update', "On December 4, your credit card was declined. We'll retry tomorrow.On Fri, Nov 27, Billing wrote:Your receipt.", first=False))
+        self.assertFalse(evidence.is_failure('Billing update', 'Your payment went through. On Fri, 27.11.2026 at 10.30, Billing wrote: Your payment failed.', first=False))
+
+    def test_a_reason_naming_credit_keeps_the_failure(self):
+        self.assertTrue(evidence.is_failure('Billing update', "Your card was declined because you exceeded your credit limit. We'll retry tomorrow.", first=False))
+        self.assertFalse(evidence.is_failure('Billing update', 'We were unable to process the store credit.', first=False))
 
 
 if __name__ == '__main__':

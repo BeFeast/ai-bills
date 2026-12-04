@@ -36,7 +36,8 @@ import yaml
 FAILED = re.compile(r"payment (?:has )?failed|(?:bank|card issuer) (?:has )?(?:rejected|declined) (?:the |your )?payment|payment (?:was |has been )?rejected|payment (?:was )?unsuccessful|unsuccessful payment|payment (?:could not|couldn.t) be (?:processed|completed)|(?:could not|couldn.t) (?:process|complete|collect) (?:your |the )?payment|card (?:could not|couldn.t) be charged|"
                     r"(?:payment|card|charge) (?:was |has been )?declined|unable to (?:charge (?:your |the )?(?:[\w-]+ )?(?:card|account|payment method)|process (?:your |the )?(?:[\w-]+ )?(?:payment|card|charge))|we were unable to collect", re.I)
 # A sentence about a refund or a credit is never a failed payment ('we were unable to process your refund').
-NOT_A_CHARGE = re.compile(r"\b(?:refund|payout|withdrawal)s?\b|\bcredit(?:s|ed)?\b(?!\s*card)", re.I)
+# Only money coming back counts here: "credit limit" or "credit card" in a declined-payment sentence is still a failure.
+NOT_A_CHARGE = re.compile(r"\b(?:refund|payout|withdrawal)s?\b|\b(?:store|account) credit\b|\bcredit note\b|\bcredited\b", re.I)
 CONDITIONAL = re.compile(r"\b(?:if|in case|should)\b", re.I)
 # A paid row needs an explicit success phrase; an invoice that is merely due is not a payment.
 SYMBOLS = {'$': 'USD', '₪': 'ILS', '€': 'EUR', '£': 'GBP', '¥': 'JPY'}
@@ -127,7 +128,9 @@ def stated_failure(sentence):
 
 # Anywhere in the text, not only at a line start: a print view flattens HTML blocks, so a reply attribution can follow
 # the new text on the same line. A bare 'From:' is no quote marker (a store's own 'From: Example Store' header line).
-QUOTE_START = re.compile(r'\bOn\b[^\n]{0,200}?\bwrote:|-{2,}\s*(?:Original|Forwarded) Message\s*-{2,}', re.I)
+# The attribution never crosses a sentence end ('On December 4, your card was declined. … On Fri, Nov 27, X wrote:'
+# starts at the second 'On'); a dot inside a time or a date ('10.30', '27.11') is allowed.
+QUOTE_START = re.compile(r'\bOn\s(?:[^\n.!?]|\.(?=\d)){0,200}?\bwrote:|-{2,}\s*(?:Original|Forwarded) Message\s*-{2,}', re.I)
 
 
 def own_text(text):
