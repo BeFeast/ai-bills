@@ -50,7 +50,11 @@ export async function POST(request: Request) {
   const withQuota = await Promise.all(result.cards.map(async card => {
     const subscription = overview.subscriptions.find(value => value.id === card.subscriptionId);
     if (!subscription) return card;
-    const quota = await readQuotaUse(db, tenantId, subscription, card.period, accounts).catch(() => null);
+    // A failed read leaves the quota line «unknown» on the card, and is logged so a broken query does not go unnoticed.
+    const quota = await readQuotaUse(db, tenantId, subscription, card.period, accounts).catch(error => {
+      console.error('renewal plan: quota history read failed', card.subscriptionId, error instanceof Error ? error.message : error);
+      return null;
+    });
     return { ...card, lines: cardLines(subscription, overview, card.period, quota) };
   }));
   // A dry run sends nothing, so it gets no links.

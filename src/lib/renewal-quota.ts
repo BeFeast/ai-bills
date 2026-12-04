@@ -34,7 +34,7 @@ export function periodStart(subscription: Pick<ProductSubscription, 'period' | '
  * never mixed. A key with no configured account (another tenant's own snapshot rows) matches any provider.
  */
 export function quotaKeys(subscription: Pick<ProductSubscription, 'accountKeys'>, accounts: Pick<AccountConfig, 'key' | 'provider' | 'email'>[]): QuotaKey[] {
-  return subscription.accountKeys.flatMap(accountKey => {
+  return subscription.accountKeys.flatMap((accountKey): QuotaKey[] => {
     const account = accounts.find(value => value.key === accountKey);
     if (!account) return [{ provider: null, key: accountKey }];
     const email = account.email?.trim();
