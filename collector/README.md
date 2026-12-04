@@ -338,7 +338,9 @@ lifecycle lease) and prints one JSON line per message.
 `AI_BILLS_RECEIPTS_FILE`, `AI_BILLS_EVIDENCE_STATE` in the collector; the state defaults to
 `~/.local/state/ai-bills/billing-evidence-state.json`, so a payment failure survives a missing receipts file) produces
 `snapshot.billing_evidence`. It reports `complete: false` when a configured statement or the receipts file could not be
-read; alerts then raise but never clear (an open one is held and stays listed), and the dashboard shows a notice. The config is
+read; alerts then raise but never clear (an open one is held and stays listed), and the dashboard shows a notice.
+A card that cannot be read falls back to its last complete read (kept in the state file), and a failed evidence run
+falls back to the last good output marked `error`/`stale`, so a known payment or failure never vanishes for one run. The config is
 operator data and stays outside the repo:
 
 ```yaml

@@ -225,9 +225,10 @@ def billing_conditions(snapshot, today):
                      "Billing evidence incomplete" if failed_read else "Billing evidence read",
                      "A statement or the receipts file could not be read: payment alerts can raise but not clear until it is"
                      if failed_read else "No unreadable statement or receipts file", billing.get("unreadable_statements") or 0)
-    if not isinstance(billing.get("evidence"), list) or billing.get("error"):
-        # Nothing was read: no payment condition is evaluated, and their stored states stay as they are.
+    if not isinstance(billing.get("evidence"), list):
         return [held]
+    # A failed run still carries evidence (the last good output, or an empty list): every payment condition is evaluated
+    # and held, so an open one stays listed in alerts.json and the summary.
     evidence = billing["evidence"]
     by_sub = {}
     for row in evidence:

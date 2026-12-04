@@ -273,7 +273,7 @@ def statement_rows(config, today):
             failed.append(Path(path).name); broken.add(source)
             continue
         rows.update(found)
-    return [row[:3] for row in rows.values() if row is not None and row[0] is not None and row[3] not in broken], failed
+    return [row[:4] for row in rows.values() if row is not None and row[0] is not None and row[3] not in broken], failed, broken
 
 
 def read_statement(path, spec, today):
@@ -335,16 +335,27 @@ def read_statement(path, spec, today):
     return rows
 
 
-def from_statements(config, merchants, today):
-    evidence, unmatched = [], []
-    lines, failed = statement_rows(config, today)
-    for spec, row, descriptor in lines:
-        rule = statement_match(merchants, descriptor, str(spec.get('id') or spec.get('path', '')))
+def from_statements(config, merchants, today, saved=None):
+    """Payments and unmatched lines of every card. A card that cannot be read now gives its last complete read instead
+    (`saved`, by card): a payment never disappears because a file is briefly missing or broken, which would reopen a
+    paid failure. Returns the cards read now too, to be saved as their last complete read."""
+    lines, failed, broken = statement_rows(config, today)
+    cards = {str(spec.get('id') or spec.get('path', '')): {'evidence': [], 'unmatched': []} for spec in config.get('statements') or [] if isinstance(spec, dict)}
+    for spec, row, descriptor, source in lines:
+        rule = statement_match(merchants, descriptor, source)
+        card = cards.setdefault(source, {'evidence': [], 'unmatched': []})
         if rule:
-            evidence.append({**row, 'subscription_id': rule['subscription_id'], 'payment_method': safe_method(rule.get('payment_method') or spec.get('payment_method'))})
+            card['evidence'].append({**row, 'subscription_id': rule['subscription_id'], 'payment_method': safe_method(rule.get('payment_method') or spec.get('payment_method'))})
         else:
-            unmatched.append(row)
-    return evidence, recurring(unmatched), failed
+            card['unmatched'].append(row)
+    read_now = {source: card for source, card in cards.items() if source not in broken}
+    for source in broken & set(cards):
+        last = (saved or {}).get(source)
+        if isinstance(last, dict):
+            cards[source] = {key: [r for r in last.get(key) or [] if isinstance(r, dict) and isinstance(r.get('id'), str) and isinstance(r.get('date'), str)] for key in ('evidence', 'unmatched')}
+    evidence = [row for card in cards.values() for row in card['evidence']]
+    unmatched = [row for card in cards.values() for row in card['unmatched']]
+    return evidence, recurring(unmatched), failed, read_now
 
 
 def recurring(rows):
@@ -360,16 +371,28 @@ def recurring(rows):
     return out
 
 
-def with_state(fresh, state_path, today):
-    """Union of this run and the kept state by id, pruned to KEEP_DAYS; written back atomically."""
-    kept = {}
+def read_state(state_path):
+    """The kept state: failures by id, and the last complete read of each card."""
+    kept, cards = {}, {}
     if state_path and Path(state_path).exists():
         try:
-            for row in json.loads(Path(state_path).read_text(encoding='utf-8')).get('evidence', []):
+            doc = json.loads(Path(state_path).read_text(encoding='utf-8'))
+            for row in doc.get('evidence', []):
                 if isinstance(row, dict) and isinstance(row.get('id'), str):
                     kept[row['id']] = row
-        except (ValueError, AttributeError):
-            kept = {}
+            cards = doc.get('statements') if isinstance(doc.get('statements'), dict) else {}
+        except (ValueError, AttributeError, UnicodeDecodeError):
+            kept, cards = {}, {}
+    return kept, cards
+
+
+def with_state(fresh, state_path, today, kept=None, cards=None):
+    """Union of this run and the kept failures by id, pruned to KEEP_DAYS; written back atomically with the last
+    complete read of each card (`cards`)."""
+    if kept is None:
+        kept, saved = read_state(state_path)
+        cards = cards if cards is not None else saved
+    kept = dict(kept)
     for row in fresh:
         kept[row['id']] = row
     kept = {key: row for key, row in kept.items() if row.get('status') == 'failed'}  # only failures are kept
@@ -378,7 +401,7 @@ def with_state(fresh, state_path, today):
     if state_path:
         handle, temporary = tempfile.mkstemp(dir=str(Path(state_path).parent), prefix='.evidence-')
         with os.fdopen(handle, 'w', encoding='utf-8') as out:
-            json.dump({'evidence': rows}, out)
+            json.dump({'evidence': rows, 'statements': cards or {}}, out)
         os.replace(temporary, state_path)
     return rows
 
@@ -387,10 +410,14 @@ def collect(config, receipts_text='', today=None, state_path=None, receipts_read
     today = today or datetime.now(timezone.utc).date()
     rules = [r for r in config.get('merchants') or [] if rule_source(r)]
     failures = from_receipts(receipts_text.splitlines(), [r for r in rules if rule_source(r) == 'receipt'], today)
-    payments, unknown, unreadable = from_statements(config, [r for r in rules if rule_source(r) == 'statement'], today)
-    # Only failures are kept between runs (emails fall out of the bounded mailbox search). Payments are read fresh from the
-    # statement files every run, so a corrected statement or a removed rule never leaves an old line counting.
-    kept = [r for r in with_state(failures, state_path, today) if r.get('status') == 'failed']
+    kept_failures, saved_cards = read_state(state_path)
+    payments, unknown, unreadable, read_now = from_statements(config, [r for r in rules if rule_source(r) == 'statement'], today, saved_cards)
+    # Failures are kept between runs (emails fall out of the bounded mailbox search). Payments are read fresh from the
+    # statement files every run, so a corrected statement or a removed rule never leaves an old line counting; only a card
+    # that cannot be read now falls back to its last complete read. Cards no longer configured are dropped.
+    configured = {str(s.get('id') or s.get('path', '')) for s in config.get('statements') or [] if isinstance(s, dict)}
+    cards = {source: card for source, card in {**saved_cards, **read_now}.items() if source in configured}
+    kept = [r for r in with_state(failures, state_path, today, kept_failures, cards) if r.get('status') == 'failed']
     rows = sorted(kept + payments, key=lambda r: (r['date'], r['id']))
     # Subscriptions whose payments come from a statement: the app takes their charges from the statement alone, even when
     # it currently holds no line for them (never from older journal entries).

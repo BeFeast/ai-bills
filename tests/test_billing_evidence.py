@@ -545,7 +545,9 @@ class RoundTwentyTwoTests(unittest.TestCase):
 
     def test_an_unavailable_evidence_read_clears_nothing(self):
         snapshot = {'subscriptions': [{'id': 'plan-a', 'status': 'cancelled', 'ends_at': '2026-11-10'}], 'billing_evidence': {'error': 'unavailable', 'evidence': []}}
-        self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}, {'billing-evidence:incomplete': 'warn'})
+        conditions = alerts.billing_conditions(snapshot, TODAY)
+        self.assertEqual({c['key']: c['state'] for c in conditions}, {'billing-evidence:incomplete': 'warn', 'charged-cancelled:plan-a': 'ok'})
+        self.assertTrue(all(c.get('hold') for c in conditions if c['key'] != 'billing-evidence:incomplete'))
 
 
 class RoundTwentyThreeTests(unittest.TestCase):
@@ -590,7 +592,7 @@ class RoundTwentyThreeTests(unittest.TestCase):
 
     def test_an_incomplete_read_still_raises(self):
         late = {'id': 'x', 'subscription_id': 'plan-a', 'status': 'paid', 'date': '2026-11-12', 'amount': 5.0, 'evidence': 'statement'}
-        self.assertEqual(self.states({'subscriptions': [self.CANCELLED], 'billing_evidence': {'complete': True, 'evidence': [late], 'complete': False}}), {'billing-evidence:incomplete': 'warn', 'charged-cancelled:plan-a': 'bad'})
+        self.assertEqual(self.states({'subscriptions': [self.CANCELLED], 'billing_evidence': {'evidence': [late], 'complete': False}}), {'billing-evidence:incomplete': 'warn', 'charged-cancelled:plan-a': 'bad'})
 
     def test_a_vanished_card_file_is_an_incomplete_read(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -598,6 +600,46 @@ class RoundTwentyThreeTests(unittest.TestCase):
             specs = [{'path': str(Path(directory) / f'{card}-*.csv'), 'id': card, 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD'} for card in ('card-a', 'card-b')]
             billing = evidence.collect({'merchants': [{'subscription_id': 'plan-a', 'descriptor': 'MUSICAPP', 'statement': 'card-b'}], 'statements': specs}, '', TODAY)
         self.assertEqual((billing['complete'], billing['unreadable_statements']), (False, 1))
+
+
+class RoundTwentySixTests(unittest.TestCase):
+    SPEC = {'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD'}
+    MERCHANTS = [{'subscription_id': 'plan', 'descriptor': 'MUSICAPP'}, {'subscription_id': 'plan', 'from': r'@billing\.example'}]
+    FAILED = mail('f:0', '2026-11-20', 'Billing <a@billing.example>', 'Your payment failed', 'We could not process your payment.')
+
+    def run_twice(self, second):
+        with tempfile.TemporaryDirectory() as directory:
+            state = str(Path(directory, 'state.json'))
+            statement = Path(directory, 'card-a-2026-11.csv')
+            statement.write_text('date,merchant,amount\n2026-11-21,MUSICAPP,20.00\n')
+            config = {'merchants': self.MERCHANTS, 'statements': [{**self.SPEC, 'path': str(Path(directory) / 'card-a-*.csv')}]}
+            first = evidence.collect(config, self.FAILED, TODAY, state)
+            second(statement)
+            return first, evidence.collect(config, self.FAILED, TODAY, state)
+
+    def paid(self, result):
+        return [(r['date'], r['amount']) for r in result['evidence'] if r['status'] == 'paid']
+
+    def test_a_missing_card_file_keeps_its_last_complete_read(self):
+        first, second = self.run_twice(lambda statement: statement.unlink())
+        self.assertEqual(self.paid(first), [('2026-11-21', 20.0)])
+        self.assertEqual((self.paid(second), second['complete']), ([('2026-11-21', 20.0)], False))
+        snapshot = {'subscriptions': [{'id': 'plan', 'status': 'active'}], 'billing_evidence': second}
+        self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}, {'billing-evidence:incomplete': 'warn', 'dunning:plan': 'ok'})
+
+    def test_a_readable_file_again_replaces_the_saved_read(self):
+        first, second = self.run_twice(lambda statement: statement.write_text('date,merchant,amount\n2026-11-22,MUSICAPP,25.00\n'))
+        self.assertEqual((self.paid(second), second['complete']), ([('2026-11-22', 25.0)], True))
+
+    def test_a_failed_run_keeps_open_payment_alerts_listed(self):
+        from datetime import datetime, timezone
+        snapshot = {'subscriptions': [{'id': 'plan', 'status': 'active'}], 'billing_evidence': {'error': 'unavailable', 'evidence': [], 'unknown': []}}
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'dunning_plan.state').write_text(json.dumps({'state': 'bad', 'severity': 'P4', 'since': None}))
+            conditions = alerts.billing_conditions(snapshot, TODAY)
+            events = alerts.apply_edges(conditions, directory, datetime(2026, 11, 29, tzinfo=timezone.utc))
+        self.assertEqual([e['key'] for e in events], ['billing-evidence:incomplete'])
+        self.assertEqual({c['key']: c['state'] for c in conditions}, {'billing-evidence:incomplete': 'warn', 'dunning:plan': 'bad'})
 
 
 if __name__ == '__main__':
