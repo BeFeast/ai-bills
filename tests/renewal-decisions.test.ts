@@ -80,6 +80,11 @@ describe('planning cards, reminders, defaults and actions', () => {
     expect(card.lines.join('\n')).toContain('$200.00 per month');
     expect(plan(overview(), [], TODAY, link, { decisionDays: 7 }).cards.map(value => value.subscriptionId)).toEqual(['pro-a', 'pro-b', 'later']);
   });
+  it('sends no first card on the charge day itself, still cards from one to five days before', () => {
+    const onTheDay = plan(overview('2026-12-07'), [], '2026-12-07', link);
+    expect(onTheDay.cards.some(card => card.subscriptionId === 'pro-a' && card.kind === 'card')).toBe(false);
+    expect(plan(overview('2026-12-06'), [], '2026-12-06', link).cards.find(card => card.subscriptionId === 'pro-a')).toMatchObject({ kind: 'card', daysLeft: 1 });
+  });
   it('offers a reserved but undelivered card again with the same nonce, never a second one', () => {
     const again = plan(overview(), [reserved()], TODAY, link, { now: Date.parse('2026-12-31T00:00:00Z') }).cards.find(card => card.subscriptionId === 'pro-a');
     expect(again).toMatchObject({ kind: 'card', resend: true, attempt: 1, nonce: NONCE });

@@ -281,7 +281,8 @@ export function plan(overview: ProductOverview, events: RenewalEvent[], today: s
       return now - last >= RESEND_AFTER_MS ? attempts.length + 1 : null;
     };
     let kind: Card['kind'] | null = null; let attempt = 0;
-    if (!card) kind = 'card';
+    // A first card on the charge day itself comes too late to decide anything: it is not sent (the default Keep applies).
+    if (!card) kind = left >= 1 ? 'card' : null;
     else if (!versioned(subscription.id, period, 'card_delivered', anchor).length) { const next = retry(card, 'card'); if (next) { kind = 'card'; attempt = next; } }
     else if (left <= 1 && !reminder) kind = 'reminder';
     else if (left <= 1 && !versioned(subscription.id, period, 'reminder_delivered', anchor).length) { const next = retry(reminder, 'reminder'); if (next) { kind = 'reminder'; attempt = next; } }
