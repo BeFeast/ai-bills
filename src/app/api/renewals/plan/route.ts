@@ -1,8 +1,9 @@
 import { NextResponse } from 'next/server';
 import { loadConfig } from '@/lib/config';
 import { defaultTenantSlug, getDb } from '@/lib/db';
-import { DEFAULT_DECISION_DAYS, dbDecisionStore, decisionSecret, linkExpiry, plan, signLink } from '@/lib/decisions';
+import { DEFAULT_DECISION_DAYS, cardLines, dbDecisionStore, decisionSecret, linkExpiry, plan, signLink } from '@/lib/decisions';
 import { productOverview } from '@/lib/overview';
+import { readQuotaUse } from '@/lib/renewal-quota';
 import { localDate } from '@/lib/renewals';
 import { requireTenant } from '@/lib/tenant';
 export const runtime = 'nodejs';
@@ -43,7 +44,16 @@ export async function POST(request: Request) {
   if (!dryRun) for (const event of first.defaults) await store.add(event);
   // Plan again so the defaults just recorded are acknowledged and visible to the executor in this same answer.
   const result = first.defaults.length && !dryRun ? plan(overview, await store.read(), today, link, options) : first;
+  // Quota use over the billing period comes from the stored quota history, read only for the cards of this pass. The
+  // instance configuration's accounts name the stored keys for its owner only, as in the overview.
+  const accounts = options.includeConfigured ? config.accounts ?? [] : [];
+  const withQuota = await Promise.all(result.cards.map(async card => {
+    const subscription = overview.subscriptions.find(value => value.id === card.subscriptionId);
+    if (!subscription) return card;
+    const quota = await readQuotaUse(db, tenantId, subscription, card.period, accounts).catch(() => null);
+    return { ...card, lines: cardLines(subscription, overview, card.period, quota) };
+  }));
   // A dry run sends nothing, so it gets no links.
-  const cards = dryRun ? result.cards.map(card => ({ ...card, buttons: card.buttons.map(button => ({ choice: button.choice, url: '' })) })) : result.cards;
+  const cards = dryRun ? withQuota.map(card => ({ ...card, buttons: card.buttons.map(button => ({ choice: button.choice, url: '' })) })) : withQuota;
   return NextResponse.json({ today, cards, acknowledgements: result.acknowledgements, actions: result.actions, lapsed: result.lapsed, defaults: first.defaults.length }, { headers });
 }

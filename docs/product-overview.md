@@ -136,9 +136,11 @@ evidence only (it does not read the journal).
 ## Renewals: decision loop — 2026-12-04
 
 Five days before a charge (`[renewal] decision_days`, default 5) the collector sends one Telegram card per billable
-fixed-price subscription with an explicit `id`: price and payment method, charge date, last charge, this month's
-tokens and API-equivalent value (an estimate, never added to the price), price or payment conditions, and four URL
-buttons: Keep, Downgrade, Cancel, Move. A reminder follows the day before when there is no answer; once the charge
+fixed-price subscription with an explicit `id`: price, payment card (last four digits at most), charge date, last
+charge (date and amount), quota use over the billing period (peak and latest weekly-window utilisation from the stored
+quota history, `quota_observations`, of the subscription's accounts), this month's API-equivalent value with its tokens
+(an estimate, never added to the price or a payment), price or payment conditions, and four URL buttons: Keep,
+Downgrade, Cancel, Move. Each figure has its own line; one that is not recorded reads «unknown», never left out. A reminder follows the day before when there is no answer; once the charge
 date passes unanswered, Zecori records Keep by default.
 
 - Buttons are signed links `/r/<link>` (HMAC-SHA256 with `AI_BILLS_DECISION_SECRET`, at least 32
