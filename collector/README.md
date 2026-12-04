@@ -348,6 +348,7 @@ merchants:            # first matching rule wins; every given pattern must match
     descriptor: 'EXAMPLE CLOUD'         # card statement merchant text (regex)
 statements:
   - path: /path/to/statements/*.csv
+    id: card-a                          # stable per card: line ids derive from it
     date_column: date
     merchant_column: merchant
     amount_column: amount

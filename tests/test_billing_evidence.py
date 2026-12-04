@@ -55,7 +55,7 @@ def run():
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'statement.csv'
         path.write_text(STATEMENT)
-        config = {'merchants': MERCHANTS, 'statements': [{'path': str(path), 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount',
+        config = {'merchants': MERCHANTS, 'statements': [{'path': str(path), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount',
                                                           'currency': 'ILS', 'date_format': 'dmy', 'payment_method': 'Visa 1234'}]}
         return evidence.collect(config, RECEIPTS, TODAY)
 
@@ -235,11 +235,50 @@ class RoundTwoTests(unittest.TestCase):
         self.assertEqual([(r['date'], r['paid_through'], r['amount']) for r in merged], [('2026-11-05', '2026-11-07', 20.0)])
 
     def test_reader_refuses_to_bypass_a_configured_lifecycle(self):
-        import os, subprocess
-        reader = Path(__file__).parents[1] / 'collector' / 'ai-gmail-receipts.mjs'
-        env = {**os.environ, 'AI_BILLS_BROWSER_LIFECYCLE_URL': 'http://127.0.0.1:9', 'AI_BILLS_BROWSER_LIFECYCLE_TOKEN': 'x'}
-        result = subprocess.run(['node', str(reader), 'http://127.0.0.1:9/', '0', 'receipt'], env=env, capture_output=True, text=True, timeout=30)
-        self.assertEqual((result.returncode, result.stdout), (1, ''))
+        import os, subprocess, threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        hits = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path); self.send_response(500); self.end_headers()
+            do_POST = do_GET
+            def log_message(self, *args):
+                pass
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            reader = Path(__file__).parents[1] / 'collector' / 'ai-gmail-receipts.mjs'
+            endpoint = f'http://127.0.0.1:{server.server_port}/'
+            env = {**os.environ, 'AI_BILLS_BROWSER_LIFECYCLE_URL': endpoint, 'AI_BILLS_BROWSER_LIFECYCLE_TOKEN': 'x'}
+            result = subprocess.run(['node', str(reader), endpoint, '0', 'receipt'], env=env, capture_output=True, text=True, timeout=30)
+            # Refused before any request: neither the lifecycle owner nor the CDP endpoint was contacted.
+            self.assertEqual((result.returncode, result.stdout, hits), (1, '', []))
+        finally:
+            server.shutdown()
+
+    def test_fields_on_one_line_are_read_separately(self):
+        self.assertEqual(evidence.receipt_amount('Total $60.00\nAmount paid $60.00 | Amount due $0.00'), (60.0, 'USD'))
+        self.assertEqual(evidence.receipt_amount('Amount paid $0.00 | Total $60.00\nBalance due $60.00'), (None, None))
+
+    def test_unicode_separators_in_card_numbers_are_scrubbed(self):
+        self.assertEqual(evidence.scrub('PAY 4111\u20111111\u20111111\u20111111 STREAM'), 'PAY STREAM')
+
+    def test_statement_ids_do_not_depend_on_the_card_display_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 's.csv'; state = str(Path(directory) / 'state.json')
+            path.write_text('date,merchant,amount\n2026-10-08,MUSICAPP,60.00\n')
+            spec = {'path': str(path), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD'}
+            merchants = [{'subscription_id': 'music-app', 'descriptor': 'MUSICAPP'}]
+            evidence.collect({'merchants': merchants, 'statements': [{**spec, 'payment_method': 'Visa 1234'}]}, '', TODAY, state)
+            later = evidence.collect({'merchants': merchants, 'statements': [{**spec, 'payment_method': 'Business Visa 1234'}]}, '', TODAY, state)
+            self.assertEqual([r['amount'] for r in later['evidence']], [60.0])
+
+    def test_alerts_match_statements_to_receipts_as_a_maximum_matching(self):
+        def paid(id, source, day, amount):
+            return {'id': id, 'subscription_id': 'a', 'status': 'paid', 'evidence': source, 'date': day, 'amount': amount, 'currency': 'USD'}
+        rows = [paid('r1', 'receipt', '2026-11-01', 100), paid('r2', 'receipt', '2026-11-06', 101), paid('s1', 'statement', '2026-11-03', 101), paid('s2', 'statement', '2026-11-07', 102)]
+        for order in (rows, list(reversed(rows))):
+            self.assertEqual(sorted(r['amount'] for r in alerts.dedupe_paid(order)), [100, 101])
 
 
 if __name__ == '__main__':

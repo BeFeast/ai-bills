@@ -106,7 +106,7 @@ const isDay = (value: unknown): value is string => typeof value === 'string' && 
 /** Merchant labels as the collector scrubs them, checked again here: no address, no long number, 40 characters. */
 const label = (value: unknown): string => {
   if (typeof value !== 'string') return 'unknown';
-  const clean = value.replace(/\S+@\S+/g, '').replace(/\p{Nd}(?:[\s.\-/_]*\p{Nd}){4,}/gu, '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  const clean = value.replace(/\S+@\S+/g, '').replace(/\p{Nd}(?:[^\p{L}\p{Nd}]{0,3}\p{Nd}){4,}/gu, '').replace(/\s+/g, ' ').trim().slice(0, 40);
   return clean || 'unknown';
 };
 export function parseEvidence(input: unknown, safeMethod: (value: unknown) => string | null): { evidence: BillingEvidence[]; unknown: UnknownCharge[] } {
@@ -119,8 +119,9 @@ export function parseEvidence(input: unknown, safeMethod: (value: unknown) => st
     if (typeof row.id !== 'string' || !/^[\w-]{1,64}$/.test(row.id) || typeof row.subscription_id !== 'string' || !row.subscription_id || row.subscription_id.length > 200 || !isDay(row.date)) return [];
     const status = row.status === 'failed' ? 'failed' : row.status === 'paid' ? 'paid' : null;
     if (!status || (status === 'paid' && (money(row.amount) === null || code(row.currency) === null))) return [];
-    const at = typeof row.at === 'string' && row.at.slice(0, 10) === row.date && Number.isFinite(Date.parse(row.at)) ? new Date(row.at).toISOString() : null;
     const paidThrough = isDay(row.paid_through) && row.paid_through >= row.date ? row.paid_through : null;
+    // The time of the last part: on a day between the first part and the last one.
+    const at = typeof row.at === 'string' && row.at.slice(0, 10) >= row.date && row.at.slice(0, 10) <= (paidThrough ?? row.date) && Number.isFinite(Date.parse(row.at)) ? new Date(row.at).toISOString() : null;
     return [{ id: row.id, subscriptionId: row.subscription_id, status, date: row.date, at, paidThrough, amount: money(row.amount), currency: code(row.currency), evidence: source(row.evidence),
       paymentMethod: safeMethod(row.payment_method), merchant: label(row.merchant) }];
   });
@@ -140,22 +141,30 @@ export function evidenceCharges(evidence: BillingEvidence[], today: string): Fin
 /** One payment seen in several places (journal, receipt, statement) counts once; the journal wins, then the receipt. */
 export function dedupeCharges(charges: FinancialRecord[]): FinancialRecord[] {
   const rank = (row: FinancialRecord) => row.sourceId === 'collector-statement' ? 2 : row.sourceId === 'collector-receipt' ? 1 : 0;
-  // Source by source (receipts, then statements) against what is kept: candidate pairs are matched one-to-one, the
-  // closest amounts first (then the closest dates), so the result does not depend on row order. The collector's
-  // alerts use the same rule (ai-bills-alerts `dedupe_paid`).
-  const kept: { row: FinancialRecord; absorbed: Set<number> }[] = charges.filter(row => rank(row) === 0).map(row => ({ row, absorbed: new Set<number>() }));
+  // Source by source (receipts, then statements) against what is kept: pairs form a maximum one-to-one matching
+  // (augmenting paths), candidates tried closest first with ties broken by date and id, never by position, so the
+  // result does not depend on row order. The collector's alerts use the same rule (ai-bills-alerts `dedupe_paid`).
+  const order = (a: FinancialRecord, b: FinancialRecord) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id) || a.amount - b.amount;
+  const kept: { row: FinancialRecord; absorbed: Set<number> }[] = charges.filter(row => rank(row) === 0).sort(order).map(row => ({ row, absorbed: new Set<number>() }));
+  const gapOf = (a: FinancialRecord, b: FinancialRecord) => Math.abs(a.amount - b.amount) / Math.max(Math.abs(a.amount), Math.abs(b.amount));
   for (const level of [1, 2]) {
-    const rows = charges.filter(row => rank(row) === level);
-    const pairs = rows.flatMap((row, index) => kept.flatMap((other, keptIndex) => {
-      if (other.absorbed.has(level) || other.row.currency !== row.currency) return [];
-      const days = Math.abs(daysBetween(other.row.date, row.date)); const gap = Math.abs(other.row.amount - row.amount) / Math.max(Math.abs(other.row.amount), Math.abs(row.amount));
-      return days <= SAME_PAYMENT_DAYS && gap <= PRICE_CHANGE_THRESHOLD + 1e-9 ? [{ index, keptIndex, gap, days }] : [];
-    })).sort((a, b) => a.gap - b.gap || a.days - b.days || a.index - b.index || a.keptIndex - b.keptIndex);
-    const matched = new Set<number>();
-    for (const pair of pairs) {
-      if (matched.has(pair.index) || kept[pair.keptIndex].absorbed.has(level)) continue;
-      matched.add(pair.index); kept[pair.keptIndex].absorbed.add(level);
-    }
+    const rows = charges.filter(row => rank(row) === level).sort(order);
+    const options = rows.map(row => kept.map((other, index) => ({ other, index })).filter(({ other }) => other.row.currency === row.currency
+      && Math.abs(daysBetween(other.row.date, row.date)) <= SAME_PAYMENT_DAYS && gapOf(other.row, row) <= PRICE_CHANGE_THRESHOLD + 1e-9)
+      .sort((a, b) => gapOf(a.other.row, row) - gapOf(b.other.row, row) || Math.abs(daysBetween(a.other.row.date, row.date)) - Math.abs(daysBetween(b.other.row.date, row.date)) || order(a.other.row, b.other.row))
+      .map(({ index }) => index));
+    const owner = new Map<number, number>();
+    const augment = (row: number, seen: Set<number>): boolean => {
+      for (const target of options[row]) {
+        if (seen.has(target)) continue;
+        seen.add(target);
+        if (!owner.has(target) || augment(owner.get(target)!, seen)) { owner.set(target, row); return true; }
+      }
+      return false;
+    };
+    rows.forEach((_, index) => augment(index, new Set()));
+    const matched = new Set(owner.values());
+    for (const target of owner.keys()) kept[target].absorbed.add(level);
     kept.push(...rows.filter((_, index) => !matched.has(index)).map(row => ({ row, absorbed: new Set<number>() })));
   }
   return kept.map(entry => entry.row).sort((a, b) => a.date.localeCompare(b.date) || a.observedAt.localeCompare(b.observedAt));

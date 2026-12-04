@@ -154,3 +154,22 @@ describe('round 2 regressions', () => {
     expect(byId(build(method))['chat-plus'].lastCharge?.paymentMethod).toBeNull();
   });
 });
+
+describe('round 3 regressions', () => {
+  it('finds a maximum one-to-one matching independent of order', async () => {
+    const { dedupeCharges } = await import('../src/lib/renewals');
+    const row = (id: string, source: string, date: string, amount: number) => ({ ...validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount, currency: 'USD', date, evidence: 'billing_page' }), id, sourceId: source });
+    const rows = [row('r1', 'collector-receipt', '2026-11-01', 100), row('r2', 'collector-receipt', '2026-11-06', 101), row('s1', 'collector-statement', '2026-11-03', 101), row('s2', 'collector-statement', '2026-11-07', 102)];
+    for (const order of [rows, [...rows].reverse()]) expect(dedupeCharges(order).map(value => value.amount).sort()).toEqual([100, 101]);
+  });
+
+  it('orders a merged payment by the time of its last part', () => {
+    const merged = { evidence: [{ ...ev('m', 'chat-plus', 'paid', '2026-11-05', 70, 'ILS'), paid_through: '2026-11-07', at: '2026-11-07T08:00:00Z' }, { ...ev('f', 'chat-plus', 'failed', '2026-11-07', null, null), at: '2026-11-07T18:00:00Z' }] };
+    expect(byId(build(merged))['chat-plus'].status).toBe('past_due');
+  });
+
+  it('scrubs card numbers joined by non-ASCII dashes', () => {
+    const odd = { evidence: [{ ...ev('a', 'removed', 'paid', '2026-11-10', 9, 'USD'), merchant: 'PAY 4111‑1111‑1111‑1111 STREAM' }] };
+    expect(build(odd).unknownCharges?.[0].merchant).toBe('PAY STREAM');
+  });
+});

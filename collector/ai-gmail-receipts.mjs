@@ -106,6 +106,8 @@ async function readReceipts(endpoint, accountIndex, query, maxThreads) {
     const { result } = await evaluate(sessionId, `(async () => {
       const ids = [...document.querySelectorAll('tr.zA [data-legacy-thread-id]')].map(node => node.getAttribute('data-legacy-thread-id'))
         .filter(id => /^[0-9a-f]{8,24}$/.test(id || '')).slice(0, ${limit});
+      // Result rows without a readable thread id mean the page changed: fail rather than report an empty mailbox.
+      if (${ready.rows} > 0 && !ids.length) throw new Error('thread ids unreadable');
       const out = [];
       for (const id of [...new Set(ids)]) {
         const url = '/mail/u/${accountIndex}/?ik=' + ${JSON.stringify(ready.ik)} + '&view=pt&search=all&th=' + id;

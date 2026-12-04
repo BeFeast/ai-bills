@@ -5,7 +5,7 @@ Inputs are local files only; this never reads a mailbox or a bank itself.
 - `--receipts FILE`: JSON lines {id, date, at?, from, subject, text} (written by ai-gmail-receipts-refresh).
 - `--config FILE`: operator YAML/JSON, kept outside the repo:
     merchants:   [{subscription_id, from?: regex, subject?: regex, descriptor?: regex, payment_method?}]
-    statements:  [{path: glob, id?, date_column, merchant_column, amount_column, currency_column?, currency?,
+    statements:  [{path: glob, id (stable, one per card), date_column, merchant_column, amount_column, currency_column?, currency?,
                    date_format: iso|dmy|mdy, payment_method?}]
 - `--state FILE`: evidence kept between runs (append by id, pruned after KEEP_DAYS), so a payment failure does
   not vanish when it falls out of the bounded mailbox search. Only the collector reads and writes it.
@@ -32,7 +32,7 @@ CONDITIONAL = re.compile(r"\b(?:if|in case|should)\b", re.I)
 PAID = re.compile(r"amount paid|payment (?:received|confirmed|confirmation|successful)|successfully (?:paid|charged|processed)|"
                   r"you(?:'ve| have)? (?:been charged|paid)|thank(?:s| you) for your (?:payment|purchase)|receipt (?:for|from)|your receipt|paid on|"
                   r"we(?:'ve| have) charged|has been charged|was charged", re.I)
-DUE = re.compile(r"amount due|total due|payment due|due (?:on|by|date)|upcoming (?:payment|charge|invoice)|will be charged|pay now|unpaid", re.I)
+DUE = re.compile(r"amount due|total due|balance due|payment due|\bdue\b|outstanding|upcoming (?:payment|charge|invoice)|will be charged|pay now|unpaid", re.I)
 TOTAL = re.compile(r"amount paid|total(?: charged| paid)?|amount charged|you(?:'ve| have)? paid|been charged|payment of", re.I)
 SYMBOLS = {'$': 'USD', '₪': 'ILS', '€': 'EUR', '£': 'GBP', '¥': 'JPY'}
 CODES = {'USD', 'ILS', 'EUR', 'GBP', 'CAD', 'AUD', 'CHF', 'JPY', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK', 'INR', 'BRL', 'MXN', 'SGD', 'HKD', 'NZD', 'KWD', 'AED', 'NIS'}
@@ -101,7 +101,9 @@ PAID_LINE = re.compile(r"amount paid|you(?:'ve| have)? paid|been charged|amount 
 def receipt_amount(text):
     """The charged amount. A line that says what was paid decides (a zero there means nothing was paid); otherwise a
     'total' line counts only when no amount is still due."""
-    lines = (text or '').splitlines()
+    # Receipts often put several labelled amounts on one line ("Amount paid $60.00 | Amount due $0.00"): each field
+    # between separators is read on its own, so one label never claims another field's amount.
+    lines = [field.strip() for line in (text or '').splitlines() for field in re.split(r'\s[|\u00a6\t]\s|\t', line)]
     for line in reversed(lines):
         if PAID_LINE.search(line) and not DUE.search(line):
             found = amounts(line)
@@ -160,7 +162,7 @@ def scrub(label):
     """A merchant label safe for the snapshot: no address, no long number, at most 40 characters."""
     label = re.sub(r'\S+@\S+', '', str(label or ''))
     # Any run of more than four digits, whatever separates them (spaces, dots, dashes, slashes).
-    label = re.sub(r'\d(?:[\s.\-/_]*\d){4,}', '', label)
+    label = re.sub(r'\d(?:[\W_]{0,3}\d){4,}', '', label)
     return re.sub(r'\s+', ' ', label).strip()[:40] or 'unknown'
 
 
@@ -241,8 +243,9 @@ def statement_rows(config, today):
                         continue
                     fact = (day.isoformat(), descriptor, amount, code)
                     occurrences[fact] = occurrences.get(fact, 0) + 1
-                    # Namespaced by the card (or an explicit statement id), not the file path: the same card's lines keep their ids.
-                    rows.append((spec, {'id': digest('statement', spec.get('id') or spec.get('payment_method') or '', *fact, occurrences[fact]), 'status': 'paid', 'date': day.isoformat(), 'at': None,
+                    # Namespaced by the statement source: its `id`, else its path glob (a later export into the same glob keeps
+                    # its ids; give each card its own `id` to rename paths freely). Never the display name of the card.
+                    rows.append((spec, {'id': digest('statement', spec.get('id') or spec.get('path', ''), *fact, occurrences[fact]), 'status': 'paid', 'date': day.isoformat(), 'at': None,
                                         'amount': amount, 'currency': code, 'evidence': 'statement', 'merchant': scrub(descriptor)}, descriptor))
     return rows
 

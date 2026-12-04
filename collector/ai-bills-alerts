@@ -212,22 +212,33 @@ def evaluate(snapshot, rules, now):
     return out
 
 def dedupe_paid(rows):
-    """Same rule as the app (src/lib/renewals.ts dedupeCharges, without the journal): a statement line that is the same
-    payment as a receipt (same currency, amount within 2%, dates within 3 days) is dropped, matched one-to-one with the
-    closest amounts first."""
-    receipts = [r for r in rows if r.get("evidence") != "statement"]
-    statements = [r for r in rows if r.get("evidence") == "statement"]
+    """Same rule as the app (src/lib/renewals.ts dedupeCharges, without the journal): statement lines that are the same
+    payment as a receipt (same currency, amount within 2%, dates within 3 days) are dropped. Pairs form a maximum
+    one-to-one matching (augmenting paths); candidates are tried closest first, ties broken by date and id, never by
+    row position, so the result does not depend on the order rows arrive in."""
+    key = lambda r: (r["date"][:10], str(r.get("id", "")), r["amount"])
+    receipts = sorted((r for r in rows if r.get("evidence") != "statement"), key=key)
+    statements = sorted((r for r in rows if r.get("evidence") == "statement"), key=key)
     def gap(a, b):
         return abs(a["amount"] - b["amount"]) / max(abs(a["amount"]), abs(b["amount"]))
     def days(a, b):
         return abs((date.fromisoformat(a["date"][:10]) - date.fromisoformat(b["date"][:10])).days)
-    pairs = sorted((gap(s, r), days(s, r), i, j) for i, s in enumerate(statements) for j, r in enumerate(receipts)
-                   if s.get("currency") == r.get("currency") and days(s, r) <= 3 and gap(s, r) <= 0.02 + 1e-9)
-    used_s, used_r = set(), set()
-    for _, _, i, j in pairs:
-        if i not in used_s and j not in used_r:
-            used_s.add(i); used_r.add(j)
-    return receipts + [s for i, s in enumerate(statements) if i not in used_s]
+    options = [sorted((j for j, r in enumerate(receipts) if s.get("currency") == r.get("currency") and days(s, r) <= 3 and gap(s, r) <= 0.02 + 1e-9),
+                      key=lambda j: (gap(s, receipts[j]), days(s, receipts[j]), key(receipts[j]))) for s in statements]
+    owner = {}
+    def augment(i, seen):
+        for j in options[i]:
+            if j in seen:
+                continue
+            seen.add(j)
+            if j not in owner or augment(owner[j], seen):
+                owner[j] = i
+                return True
+        return False
+    for i in range(len(statements)):
+        augment(i, set())
+    matched = set(owner.values())
+    return receipts + [s for i, s in enumerate(statements) if i not in matched]
 
 
 def billing_conditions(snapshot, today):
