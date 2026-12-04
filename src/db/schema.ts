@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { boolean, check, doublePrecision, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
+import { bigint, boolean, check, doublePrecision, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 
 /**
  * Tenancy schema (spec: Dev/Areas/ai-bills/specs/2026-09-21-multi-tenancy.md). Every table that
@@ -121,6 +121,48 @@ export const historyPoints = pgTable('history_points', {
   estUsdToday: doublePrecision('est_usd_today'),
 }, table => [index('history_points_tenant_at_idx').on(table.tenantId, table.at)]);
 
+/**
+ * Renewal decision loop (Renewals PR 3), append-only: the app role may only SELECT and INSERT (drizzle/0008).
+ * - `card_sent` / `reminder_sent`: a Telegram card is reserved for (subscription, period) before it is sent (its link nonce in
+ *   `detail`); `card_delivered` / `reminder_delivered`: Telegram accepted it (`detail` holds the message ref).
+ * - `resend`: attempt n of sending an undelivered card or reminder again (`nonce` = `resend:<of>:<card nonce>:<n>`, drizzle/0009),
+ *   reserved before sending so two collector passes never both send it.
+ * - `decision`: keep / downgrade / cancel / move, from a one-tap link (`nonce` = the card's single-use nonce), the
+ *   dashboard, or the default Keep when the charge date passed without an answer. The latest decision of a period wins.
+ * - `acknowledged`: one message (card or reminder) was edited to show one decision. `execution`: `started` is the check
+ *   before acting (collector and agent), `task_created` hands the decision to an agent, `done` after it was carried out
+ *   (pools disabled by the collector, the provider change by the agent).
+ * Ordered by `seq` (insertion), drizzle/0010.
+ */
+export const renewalEvents = pgTable('renewal_events', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  subscriptionId: text('subscription_id').notNull(),
+  period: text('period').notNull(),
+  kind: text('kind', { enum: ['card_sent', 'card_delivered', 'reminder_sent', 'reminder_delivered', 'resend', 'decision', 'acknowledged', 'execution'] }).notNull(),
+  choice: text('choice', { enum: ['keep', 'downgrade', 'cancel', 'move'] }),
+  source: text('source', { enum: ['link', 'dashboard', 'default', 'collector', 'executor'] }).notNull(),
+  actor: text('actor').notNull().default(''),
+  nonce: text('nonce'),
+  detail: jsonb('detail').notNull().default({}),
+  // Wall-clock time of the insert (drizzle/0010), not the transaction start.
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  // Insertion order (drizzle/0010). Writes about one subscription are serialised by its lock, so this is the order they
+  // happened in; `created_at` of an earlier-started transaction can be older than the row inserted before it.
+  seq: bigint('seq', { mode: 'number' }).notNull().generatedAlwaysAsIdentity(),
+}, table => [
+  index('renewal_events_tenant_subscription_idx').on(table.tenantId, table.subscriptionId, table.period),
+  // A card's link works once: whichever button is pressed first uses the card's nonce.
+  uniqueIndex('renewal_events_nonce_idx').on(table.tenantId, table.nonce).where(sql`${table.nonce} IS NOT NULL`),
+  // One card and one reminder per period (reserved before sending, then marked delivered). Acknowledgements are once per
+  // decision and message, executions once per decision and state, both through their nonce (`ack:`, `exec:`, `done:`).
+  // Per schedule version (`detail->>'anchor'`): after a date change the new card is a new reservation.
+  uniqueIndex('renewal_events_once_idx').on(table.tenantId, table.subscriptionId, table.period, table.kind, sql`coalesce(${table.detail}->>'anchor', '')`).where(sql`${table.kind} IN ('card_sent', 'card_delivered', 'reminder_sent', 'reminder_delivered')`),
+  check('renewal_events_kind_check', sql`${table.kind} IN ('card_sent', 'card_delivered', 'reminder_sent', 'reminder_delivered', 'resend', 'decision', 'acknowledged', 'execution')`),
+  check('renewal_events_choice_check', sql`${table.choice} IS NULL OR ${table.choice} IN ('keep', 'downgrade', 'cancel', 'move')`),
+  check('renewal_events_decision_choice_check', sql`${table.kind} <> 'decision' OR ${table.choice} IS NOT NULL`),
+]);
+
 /** Shared desktop-bar selection; null means automatic, [] means the glyph only. */
 export const widgetPreferences = pgTable('widget_preferences', {
   tenantId: uuid('tenant_id').primaryKey().references(() => tenants.id, { onDelete: 'cascade' }),
@@ -128,4 +170,4 @@ export const widgetPreferences = pgTable('widget_preferences', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
-export const schema = { widgetPreferences, tenants, memberships, ingestTokens, deviceTokens, snapshots, quotaObservations, journalRecords, subscriptionOverrides, historyPoints };
+export const schema = { renewalEvents, widgetPreferences, tenants, memberships, ingestTokens, deviceTokens, snapshots, quotaObservations, journalRecords, subscriptionOverrides, historyPoints };

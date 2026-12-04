@@ -288,8 +288,16 @@ if [ -n "${AI_BILLS_SNAPSHOT_URL:-}" ]; then
   INGEST_TOKEN=$(curl -fsS -G "${INFISICAL_API_URL}/v3/secrets/raw/${AI_BILLS_SNAPSHOT_TOKEN_SECRET}" -H "Authorization: Bearer $TOKEN" \
     --data-urlencode "workspaceId=${AI_BILLS_SNAPSHOT_TOKEN_WORKSPACE:-$INFISICAL_PROJECT_ID}" --data-urlencode "environment=prod" --data-urlencode "secretPath=${AI_BILLS_SNAPSHOT_TOKEN_PATH:-/ai-bills}" | jq -r '.secret.secretValue') || INGEST_TOKEN=''
   if [ -n "$INGEST_TOKEN" ]; then
-    curl -fsS -m 60 -X PUT "$AI_BILLS_SNAPSHOT_URL" -H "Authorization: Bearer $INGEST_TOKEN" -H 'Content-Type: application/json' --data-binary "@$OUT" >/dev/null \
-      || echo "hosted snapshot delivery failed: $AI_BILLS_SNAPSHOT_URL" >&2
+    DELIVERED=0
+    # Delivered means a 2xx answer: curl -f lets a redirect through, which is not a stored snapshot.
+    STATUS=$(curl -sS -m 60 -o /dev/null -w '%{http_code}' -X PUT "$AI_BILLS_SNAPSHOT_URL" -H "Authorization: Bearer $INGEST_TOKEN" -H 'Content-Type: application/json' --data-binary "@$OUT") || STATUS=000
+    case "$STATUS" in 2??) DELIVERED=1 ;; *) echo "hosted snapshot delivery failed: $AI_BILLS_SNAPSHOT_URL ($STATUS)" >&2 ;; esac
+    # Renewal decision loop on the same tenant token, only right after fresh data arrived: on stale data a corrected
+    # renewal date may not be visible yet.
+    if [ -n "${AI_BILLS_RENEWAL_LOOP:-}" ] && [ "$DELIVERED" = 1 ]; then
+      AI_BILLS_RENEWAL_URL="${AI_BILLS_SNAPSHOT_URL%/api/snapshot}" AI_BILLS_RENEWAL_TOKEN="$INGEST_TOKEN" \
+        timeout 300 uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-renewal-loop" >/dev/null || echo "renewal loop failed" >&2
+    fi
   else
     echo "hosted snapshot delivery skipped: ingest token unavailable" >&2
   fi

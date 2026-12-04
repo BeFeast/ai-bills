@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Renewal decision loop, collector side (Renewals PR 3). One pass:
+
+1. POST {AI_BILLS_RENEWAL_URL}/api/renewals/plan with the tenant's ingest token: Zecori records default Keeps and
+   answers the cards and reminders due, cards to acknowledge and decisions to execute.
+2. Sends each card to Telegram (sendMessage only, never getUpdates: the bot's updates belong to another consumer)
+   with four URL buttons, the signed one-tap links. Reserves card_sent / reminder_sent before sending and reports
+   card_delivered / reminder_delivered with the message ref after (through a local spool, AI_BILLS_RENEWAL_SPOOL).
+   Sending an undelivered message again is reserved too (`resend`, attempt n): of two passes only one sends it.
+   Telegram has no idempotency key, so a send that may have reached it (a timeout or a dropped connection after the
+   request went out, or a crash of this process mid-send) is reported delivered with `unknown: true` and no message
+   ref: Zecori never offers it again, so no second copy with live buttons goes out. The copy that may exist keeps its
+   buttons, which share the card's single-use nonce: after any answer they open «already answered». The reminder the
+   day before still goes out (a new message), so a card that was in fact lost is still answered in time. Only a send
+   Telegram refused (an error answer, a rate limit) or that never left (connection refused, no DNS) is retried.
+3. Edits each answered card to show the decision and drops its buttons; reports acknowledged.
+4. Executes decisions, Cancel and Downgrade at once, Move once the paid period has ended:
+   - Move with Launch pools recorded on the decision (`targetPools`, from the operator's subscription → pools table):
+     `launch pools --disable <pool> --reason 'zecori decision <id>' --hours N` for each (AI_BILLS_LAUNCH_CMD, default
+     `launch`; N = AI_BILLS_MOVE_HOURS, default 8760, since a move is not a cooldown). Each pool is reported as it is
+     disabled (`pool_disabled`, one append-only event per pool), and a resumed Move skips the pools already reported
+     (by Zecori in `poolsDisabled`, or still in the spool); `done` (`pools_disabled`) follows the last one.
+   - Everything else becomes a task for an agent through AI_BILLS_DECISION_TASK_CMD (operator command that opens the task,
+     the action JSON on stdin; it must be idempotent on `decisionId`), reported as `task_created`. That is not `done`: the
+     agent re-asks right before it acts on the provider (`execution` / `started` with the decision id and anchor, stopping
+     on a 409), then reports `done` with its result. This loop never clicks a provider button.
+   Every attempt starts with `started` carrying the action's `anchor` (the schedule version it was decided on), refused
+   (409) when the decision was changed or the subscription edited since the plan.
+
+Environment (operator, outside the repo): AI_BILLS_RENEWAL_URL, AI_BILLS_RENEWAL_TOKEN, AI_BILLS_TELEGRAM_BOT_TOKEN,
+AI_BILLS_TELEGRAM_CHAT_ID, AI_BILLS_DECISION_TASK_CMD, AI_BILLS_RENEWAL_SPOOL, AI_BILLS_LAUNCH_CMD, AI_BILLS_MOVE_HOURS.
+`--dry-run` prints what it would do and changes nothing. A step that fails is retried on the next pass: an event is
+reported only after its action succeeded.
+"""
+import argparse, json, os, re, shlex, socket, subprocess, sys, urllib.error, urllib.parse, urllib.request
+
+LABELS = {'keep': 'Keep', 'downgrade': 'Downgrade', 'cancel': 'Cancel', 'move': 'Move'}
+# As Zecori validates it: a pool name is never an option and has no spaces.
+POOL_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,99}$')
+MOVE_HOURS = 8760
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class RateLimited(Exception):
+    """Telegram asked to slow down: stop this pass, the next one continues."""
+
+
+class DeliveryUnknown(Exception):
+    """The request may have reached Telegram (a timeout or a dropped connection after it went out): sending it again
+    could make a second message."""
+
+
+def telegram_json(url, body, opener=None):
+    """Telegram answers errors as HTTP 4xx with a JSON body; read it instead of raising, and never put the URL (it holds
+    the bot token) in an exception message. A connection that never opened raises RuntimeError (nothing was sent);
+    anything else without an answer raises DeliveryUnknown."""
+    try:
+        return http_json(url, body, opener=opener)
+    except urllib.error.HTTPError as error:
+        try:
+            return json.loads(error.read().decode() or '{}')
+        except ValueError:
+            return {'ok': False, 'error_code': error.code}
+    except urllib.error.URLError as error:
+        if isinstance(error.reason, (ConnectionRefusedError, socket.gaierror)):
+            raise RuntimeError('Telegram unreachable') from None
+        raise DeliveryUnknown() from None
+    except Exception:
+        raise DeliveryUnknown() from None
+
+
+def http_json(url, body=None, token=None, opener=None):
+    opener = opener or urllib.request.build_opener(NoRedirect)
+    headers = {'Accept': 'application/json', 'User-Agent': 'ai-bills-renewal-loop'}
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode(); headers['Content-Type'] = 'application/json'
+    with opener.open(urllib.request.Request(url, data=data, headers=headers, method='POST' if data is not None else 'GET'), timeout=30) as response:
+        return json.load(response)
+
+
+class Zecori:
+    def __init__(self, base, token, request=http_json):
+        parsed = urllib.parse.urlsplit(base)
+        if parsed.scheme != 'https' and parsed.hostname not in ('127.0.0.1', 'localhost'):
+            raise ValueError('Zecori URL must be https')
+        self.base, self.token, self.request = base.rstrip('/'), token, request
+
+    def plan(self, dry_run=False):
+        return self.request(self.base + '/api/renewals/plan' + ('?dry_run=1' if dry_run else ''), {}, self.token)
+
+    def event(self, kind, subscription_id, period, detail):
+        try:
+            return self.request(self.base + '/api/renewals/events', {'kind': kind, 'subscriptionId': subscription_id, 'period': period, 'detail': detail}, self.token)
+        except urllib.error.HTTPError as error:
+            if error.code == 409:
+                return {'recorded': False, 'allowed': False}
+            raise RuntimeError('Zecori refused the event') from None
+
+
+class Spool:
+    """Reports of actions that already happened (a message sent, an execution done), kept on disk until Zecori recorded
+    them. Replayed before the next plan, so a lost report never makes the planner offer the same card or action again."""
+    def __init__(self, path):
+        self.path, self.rows = path, []  # without a path (tests, dry runs) the spool lives in memory
+
+    def load(self):
+        if not self.path:
+            return list(self.rows)
+        try:
+            with open(self.path, encoding='utf-8') as handle:
+                return [row for row in json.load(handle) if isinstance(row, dict)]
+        except (OSError, ValueError):
+            return []
+
+    def save(self, rows):
+        if not self.path:
+            self.rows = list(rows); return
+        os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
+        temporary = self.path + '.tmp'
+        with open(temporary, 'w', encoding='utf-8') as handle:
+            json.dump(rows, handle)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, self.path)
+
+    def add(self, row):
+        self.save(self.load() + [row])
+
+    def remove(self, row):
+        self.save([r for r in self.load() if r != row])
+
+    def post(self, zecori, row):
+        """Post a spooled row; drop it once Zecori answered (recorded or already known)."""
+        try:
+            zecori.event(row['kind'], row['subscriptionId'], row['period'], row['detail'])
+        except Exception:
+            return False
+        self.remove(row)
+        return True
+
+    def report(self, zecori, kind, subscription_id, period, detail):
+        """Spool first, then post. Limit: a collector that misses the whole card window reserves nothing, so no default
+        Keep is recorded for that date."""
+        row = {'kind': kind, 'subscriptionId': subscription_id, 'period': period, 'detail': detail}
+        self.add(row)
+        return self.post(zecori, row)
+
+    def replay(self, zecori):
+        for row in self.load():
+            try:
+                zecori.event(row['kind'], row['subscriptionId'], row['period'], row['detail'])
+            except Exception:
+                continue
+            self.save([r for r in self.load() if r != row])
+
+
+class Telegram:
+    def __init__(self, token, chat_id, request=telegram_json):
+        self.base, self.chat_id, self.request = f'https://api.telegram.org/bot{token}', str(chat_id), request
+
+    def send(self, text, buttons):
+        keyboard = [[{'text': LABELS[b['choice']], 'url': b['url']} for b in buttons[i:i + 2]] for i in range(0, len(buttons), 2)]
+        answer = self.request(self.base + '/sendMessage', {'chat_id': self.chat_id, 'text': text, 'reply_markup': {'inline_keyboard': keyboard}, 'disable_web_page_preview': True})
+        if answer.get('error_code') == 429:
+            raise RateLimited()
+        if not answer.get('ok'):
+            raise RuntimeError('Telegram refused the card')
+        return {'chat_id': self.chat_id, 'message_id': answer['result']['message_id']}
+
+    def acknowledge(self, ref, text):
+        answer = self.request(self.base + '/editMessageText', {'chat_id': ref['chat_id'], 'message_id': ref['message_id'], 'text': text, 'reply_markup': {'inline_keyboard': []}})
+        if answer.get('error_code') == 429:
+            raise RateLimited()
+        # "message is not modified" (edited on an earlier pass) or a deleted message counts as handled; anything else is retried.
+        description = str(answer.get('description', ''))
+        if not answer.get('ok') and 'not modified' not in description and 'not found' not in description and "can't be edited" not in description:
+            raise RuntimeError('Telegram refused the edit')
+
+
+def card_text(card):
+    return '\n'.join([card['title'], *card['lines']])
+
+
+def move_pools(action):
+    return [pool for pool in action.get('targetPools') or [] if isinstance(pool, str) and POOL_NAME.match(pool)]
+
+
+def execute(action, task_cmd, run=subprocess.run, launch_cmd=('launch',), move_hours=MOVE_HOURS, on_pool=None):
+    """The execution detail to report, or None when nothing could be done (retried next pass).
+    - Move, once the paid period has ended, with pools recorded on the decision: each pool not yet disabled for this
+      decision (`poolsDisabled`) is disabled in Launch (argv, no shell) and handed to `on_pool` as it succeeds; `done`
+      once all are.
+    - Otherwise (Cancel, Downgrade, a Move without a mapped pool) a task for an agent (the action JSON on stdin; the
+      command must be idempotent on `decisionId`), reported `task_created`: the agent reports its own start and `done`.
+    Zecori never clicks provider buttons."""
+    if action['choice'] not in ('cancel', 'downgrade', 'move'):
+        return None
+    if action['choice'] == 'move' and not action.get('periodEnded'):
+        return None
+    pools = move_pools(action) if action['choice'] == 'move' else []
+    if pools:
+        already = set(action.get('poolsDisabled') or [])
+        for pool in pools:
+            if pool in already:
+                continue
+            command = [*launch_cmd, 'pools', '--disable', pool, '--reason', f"zecori decision {action['decisionId']}", '--hours', str(move_hours)]
+            try:
+                result = run(command, capture_output=True, text=True, timeout=120)
+            except Exception:
+                return None
+            if result.returncode != 0:
+                return None
+            if on_pool:
+                on_pool(pool)
+        return {'decisionId': action['decisionId'], 'state': 'done', 'result': 'pools_disabled', 'choice': 'move', 'pools': pools}
+    if not task_cmd:
+        return None
+    try:
+        result = run(task_cmd, shell=True, input=json.dumps(action), capture_output=True, text=True, timeout=120)
+    except Exception:
+        return None
+    return {'decisionId': action['decisionId'], 'state': 'task_created', 'choice': action['choice']} if result.returncode == 0 else None
+
+
+def run_pass(zecori, telegram, task_cmd, dry_run=False, run=subprocess.run, log=print, spool=None, launch_cmd=('launch',), move_hours=MOVE_HOURS):
+    """One pass. Every outside action is reserved in Zecori first and confirmed after, so a lost report never produces a
+    second, different card or a second task: a card is offered again with the same nonce until it is confirmed delivered,
+    and an execution marked started is re-run with the same decision id (the task command must be idempotent on it)."""
+    spool = spool or Spool(None)
+    if not dry_run:
+        spool.replay(zecori)
+    plan = zecori.plan(dry_run=dry_run)
+    done = {'cards': 0, 'acknowledged': 0, 'executed': 0}
+    try:
+        for card in plan.get('cards', []):
+            if dry_run:
+                log(f"would send {card['kind']} {card['subscriptionId']} {card['period']}"); continue
+            reserve, deliver = ('card_sent', 'card_delivered') if card['kind'] == 'card' else ('reminder_sent', 'reminder_delivered')
+            # A delivery still waiting in the spool means the message went out (or may have); Zecori has not recorded it yet.
+            if any(r['kind'] == deliver and r['subscriptionId'] == card['subscriptionId'] and r['period'] == card['period'] for r in spool.load()):
+                continue
+            # The reservation is the lock: when another pass reserved the card first, this one does not send it.
+            version = {'anchor': card.get('anchor')}  # the schedule version the card belongs to
+            if not card.get('resend'):
+                reservation = zecori.event(reserve, card['subscriptionId'], card['period'], {'nonce': card['nonce'], **version})
+            else:
+                # Sending again is reserved as well (attempt n is unique): a second pass offered the same resend skips it.
+                reservation = zecori.event('resend', card['subscriptionId'], card['period'], {'nonce': card['nonce'], 'of': card['kind'], 'attempt': card.get('attempt') or 1, **version})
+            if not reservation.get('recorded'):
+                continue
+            # Spooled before sending: if this process dies mid-send, the next pass reports the delivery as unknown instead
+            # of letting Zecori offer the card again.
+            unknown = {'kind': deliver, 'subscriptionId': card['subscriptionId'], 'period': card['period'], 'detail': {'unknown': True, **version}}
+            spool.add(unknown)
+            try:
+                ref = telegram.send(card_text(card), card['buttons'])
+            except RateLimited:
+                spool.remove(unknown); raise
+            except DeliveryUnknown:
+                # It may have arrived: never sent again automatically (see the module note).
+                log(f"card delivery unknown: {card['subscriptionId']}"); spool.post(zecori, unknown); continue
+            except Exception:
+                spool.remove(unknown); log(f"card not sent: {card['subscriptionId']}"); continue
+            spool.remove(unknown)
+            spool.report(zecori, deliver, card['subscriptionId'], card['period'], {**ref, **version})
+            done['cards'] += 1
+        for ack in plan.get('acknowledgements', []):
+            if dry_run:
+                continue
+            source = {'link': 'from Telegram', 'dashboard': 'in Zecori', 'default': 'by default (no answer)'}.get(ack['source'], '')
+            text = f"Decision for {ack['period']}: {LABELS[ack['choice']]} {source}".strip()
+            message = ack.get('message') or {}
+            if 'message_id' not in message:
+                continue
+            try:
+                telegram.acknowledge(message, text)
+            except RateLimited:
+                raise
+            except Exception:
+                continue
+            spool.report(zecori, 'acknowledged', ack['subscriptionId'], ack['period'], {'decisionId': ack['decisionId'], 'chat_id': message.get('chat_id'), 'message_id': message['message_id'], 'choice': ack['choice']})
+            done['acknowledged'] += 1
+    except RateLimited:
+        log('Telegram rate limit: the rest waits for the next pass')
+    # Decisions Zecori will not execute any more (charged before they were carried out, or replaced by a decision about a
+    # later charge): said here and on the dashboard, never run.
+    for lapsed in plan.get('lapsed', []):
+        log(f"not executed: {lapsed['choice']} for {lapsed['subscriptionId']} {lapsed['period']} ({lapsed['lapse']})")
+    for action in plan.get('actions', []):
+        if dry_run:
+            pools = move_pools(action) if action['choice'] == 'move' else []
+            log(f"would execute {action['choice']} for {action['subscriptionId']}" + (f" (disable {', '.join(pools)})" if pools else '')); continue
+        if action['choice'] == 'move' and not action.get('periodEnded'):
+            continue
+        if not task_cmd and not (action['choice'] == 'move' and move_pools(action)):
+            continue
+        # Carried out or handed to an agent already, its report still in the spool: nothing to run again.
+        if any(r['kind'] == 'execution' and r['detail'].get('decisionId') == action['decisionId'] and r['detail'].get('state') in ('done', 'task_created') for r in spool.load()):
+            continue
+        # Every attempt (a retry too) asks Zecori first: it refuses when the decision was changed or its date corrected.
+        start = zecori.event('execution', action['subscriptionId'], action['period'], {'decisionId': action['decisionId'], 'state': 'started', 'anchor': action.get('anchor')})
+        if not start.get('allowed', start.get('recorded')):
+            continue
+        # Pools already disabled for this decision: reported to Zecori, or still waiting in the spool.
+        spooled = [r['detail'].get('pool') for r in spool.load() if r['kind'] == 'execution' and r['detail'].get('decisionId') == action['decisionId'] and r['detail'].get('state') == 'pool_disabled']
+        action = {**action, 'poolsDisabled': [*(action.get('poolsDisabled') or []), *spooled]}
+        def on_pool(pool, action=action):
+            spool.report(zecori, 'execution', action['subscriptionId'], action['period'], {'decisionId': action['decisionId'], 'state': 'pool_disabled', 'pool': pool})
+        detail = execute(action, task_cmd, run, launch_cmd, move_hours, on_pool=on_pool)
+        if detail:
+            spool.report(zecori, 'execution', action['subscriptionId'], action['period'], detail)
+            done['executed'] += 1
+    return done
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args()
+    env = os.environ
+    zecori = Zecori(env['AI_BILLS_RENEWAL_URL'], env['AI_BILLS_RENEWAL_TOKEN'])
+    telegram = Telegram(env.get('AI_BILLS_TELEGRAM_BOT_TOKEN', ''), env.get('AI_BILLS_TELEGRAM_CHAT_ID', ''))
+    spool = Spool(env.get('AI_BILLS_RENEWAL_SPOOL') or os.path.expanduser('~/.local/state/ai-bills-renewal/spool.json'))
+    try:
+        launch_cmd = tuple(shlex.split(env.get('AI_BILLS_LAUNCH_CMD') or 'launch'))
+        try:
+            move_hours = float(env.get('AI_BILLS_MOVE_HOURS') or MOVE_HOURS)
+        except ValueError:
+            move_hours = MOVE_HOURS
+        print(json.dumps(run_pass(zecori, telegram, env.get('AI_BILLS_DECISION_TASK_CMD', ''), args.dry_run, spool=spool, launch_cmd=launch_cmd,
+                                  move_hours=move_hours if 0 < move_hours <= 87600 else MOVE_HOURS)))
+    except Exception:
+        # Tokens can appear in URLs and errors; report a fixed diagnostic only.
+        print('renewal loop failed', file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()

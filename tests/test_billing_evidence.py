@@ -842,5 +842,17 @@ class RoundThirtySevenTests(unittest.TestCase):
         self.assertFalse(evidence.is_failure('Your payment to Cursor was successful', 'Thanks.', first=True))
 
 
+class AmountRangeTests(unittest.TestCase):
+    def test_one_descriptor_two_plans_split_by_amount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 's-2026-11.csv'
+            path.write_text('date,merchant,charge\n05.11.26,CHAT SUBSCR,70.00\n03.11.26,CHAT SUBSCR,700.00\n')
+            config = {'merchants': [{'subscription_id': 'chat-plus', 'descriptor': 'CHAT SUBSCR', 'amount_max': 200},
+                                    {'subscription_id': 'chat-pro', 'descriptor': 'CHAT SUBSCR', 'amount_min': 200}],
+                      'statements': [{'path': str(path), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'charge', 'currency': 'ILS', 'date_format': 'dmy'}]}
+            rows = sorted((r['subscription_id'], r['date'], r['amount']) for r in evidence.collect(config, '', TODAY)['evidence'])
+            self.assertEqual(rows, [('chat-plus', '2026-11-05', 70.0), ('chat-pro', '2026-11-03', 700.0)])
+
+
 if __name__ == '__main__':
     unittest.main()

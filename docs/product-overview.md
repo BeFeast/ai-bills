@@ -132,3 +132,80 @@ Evidence attaches only to rows with an explicit `id`; paid evidence for an id th
 `unknownCharges`. Stored records and saved edits are read with today's rules: a payment method (or cancel page) an
 earlier version accepted is dropped from them instead of failing the read. The ntfy `dunning:<id>` alert uses collector
 evidence only (it does not read the journal).
+
+## Renewals: decision loop — 2026-12-04
+
+Five days before a charge (`[renewal] decision_days`, default 5) the collector sends one Telegram card per billable
+fixed-price subscription with an explicit `id`: price and payment method, charge date, last charge, this month's
+tokens and API-equivalent value (an estimate, never added to the price), price or payment conditions, and four URL
+buttons: Keep, Downgrade, Cancel, Move. A reminder follows the day before when there is no answer; once the charge
+date passes unanswered, Zecori records Keep by default.
+
+- Buttons are signed links `/r/<link>` (HMAC-SHA256 with `AI_BILLS_DECISION_SECRET`, at least 32
+  characters): bound to tenant, subscription, period and choice, valid until the end of the charge date in the
+  tenant's timezone (the same local day after which the default Keep is recorded), single use
+  per card (its nonce is unique in `renewal_events`). Two taps (decided 04.12): GET shows the choice and a Confirm
+  button and never submits by itself; only the Confirm POST records, so a link preview or a scanner that runs scripts
+  records nothing and does not use up the card. A link works only for a card the collector reserved (`card_sent` with
+  its nonce and schedule version); GET offers Confirm only then, says «already answered» for a used card, and sends an
+  expired, unreserved, outdated or forged link to the dashboard. The expiry is checked again under the lock, right
+  before the insert.
+- `renewal_events` (migrations 0008–0010) is append-only: the app role may only SELECT and INSERT. Events are ordered
+  by insertion (`seq`, 0010), not by `created_at`: writes about one subscription are serialised by its lock, so the
+  decision inserted last is the latest even when its transaction started first. Kinds: `card_sent` /
+  `reminder_sent` (reserved by the collector before sending, with the card's nonce), `card_delivered` /
+  `reminder_delivered` (Telegram accepted it), `resend`, `decision`, `acknowledged`, `execution` (`started`,
+  `task_created`, `done`). A reservation is checked under the subscription's lock: refused (409) when the card was
+  planned for a schedule version that is no longer current, and a resend when its message was reported delivered
+  meanwhile. An undelivered card is offered again with the same nonce, three minutes after its last attempt at the
+  earliest, as attempt n (`resend`, unique per card, message and n): the collector reserves it before sending, so two
+  passes never both send it. A default Keep is recorded only for the card of the current schedule version. The collector keeps reports of actions that happened (a message
+  sent, an execution done) in a local spool and replays them first, so a lost report does not resend; limits: a crash
+  between Telegram accepting a message and the spool write can send that card once more, and a collector that misses
+  the whole card window records no reservation and therefore no default Keep. The latest decision a person made
+  wins; a default Keep counts only when nobody decided. The dashboard decides only the next scheduled charge. The dashboard shows
+  the decision in force next to the renewal date, and the edit dialog records one (`POST /api/renewals`, signed-in
+  members and admins only; viewers get 403). The dialog sends the schedule version it shows (`anchor`, from the
+  overview); a missing one is refused (400) and one changed since (another tab, a new snapshot, a charge that moved
+  the date) gets 409, so the page reloads. The dialog offers the decision buttons only while its form matches the saved
+  subscription.
+- Collector API (ingest token only): `POST /api/renewals/plan` records default Keeps and answers cards, reminders,
+  acknowledgements and actions; `POST /api/renewals/events` records what the collector did. The plan answers signed
+  links only for the cards due in this pass (a dry run gets none); they work once the card is reserved. Remaining
+  exposure: whoever holds the ingest token can reserve a due card and use its links, as the collector does, within the
+  card window only.
+- A decision record names what it acts on: a Move the Launch pools mapped to the subscription in the operator
+  configuration (`[renewal.move_pools]`, subscription id → pool names; `[]` when none is mapped), a Downgrade its
+  target plan (the dashboard's `targetPlan`, else `[renewal.downgrade_plans]`, else null and the agent asks). Both
+  tables are operator data outside the repo, for example:
+
+  ```toml
+  [renewal.move_pools]
+  "example-plan" = ["example-pool"]
+  [renewal.downgrade_plans]
+  "example-plan" = "Plus"
+  ```
+- `collector/ai-renewal-loop` (run by `ai-bill-collect.sh` when `AI_BILLS_RENEWAL_LOOP` is set) sends the cards with
+  `sendMessage` only (it never reads the bot's updates), edits answered cards, and executes Cancel and Downgrade at once,
+  Move only after the charge date passed. A Move with pools runs `launch pools --disable <pool> --reason 'zecori
+  decision <id>' --hours N` for each (`AI_BILLS_LAUNCH_CMD`, default `launch`; `AI_BILLS_MOVE_HOURS`, default 8760:
+  a move is not a cooldown) and records `done` (`pools_disabled`). Everything else runs the operator's
+  `AI_BILLS_DECISION_TASK_CMD` (opens an agent task; the action JSON on stdin; idempotent on the decision id) and records
+  `task_created`, which is not `done`: the agent re-asks (`started` with the decision id and anchor) right before it acts
+  on the provider, stops on a 409, and records `done` with its result. Zecori never clicks provider buttons. Every start
+  names the schedule version of the action (`anchor`) and is checked under the subscription's lock: it refuses (409) a
+  decision that no longer holds, a schedule changed since the plan, or a decision already `done`.
+- Cards, reminders, deliveries and decisions carry the schedule version they belong to (`detail.anchor` = recorded
+  renewal date plus a digest of the billing period, price, currency, end date, whether the plan still bills (`active`
+  and `past_due` count as one), its kind, provider, plan, account keys and billing account, and the versions they came
+  from: the time of a saved edit of a schedule field and the inventory observation time). A plan that no longer bills
+  (cancelled, expired, unknown) holds no decision. Any of them changing, from an edit or a
+  snapshot, makes the next card a new one with a new nonce, and a decision made against the old version no longer holds
+  (shown as outdated in the history). A decision also holds only while the period is not past the renewal derived now:
+  a date that only a confirmed charge made reachable stops holding once that charge is corrected away. A tap on a link
+  reads the overview and its versions (saved edit, latest snapshot, journal), then records under the subscription's lock
+  only if all are unchanged; storing a snapshot or a journal record takes the tenant's schedule lock, so neither lands
+  between that check and the write. A decision of an earlier version (a default Keep included) is shown as outdated
+  unless it was carried out. Instance-configured subscriptions appear only in the default tenant's overview (another
+  tenant never sees their billing accounts, and its own rows of the same provider are not displaced), and only the
+  default tenant's overview resolves account keys through the instance configuration's accounts.

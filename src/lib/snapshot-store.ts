@@ -1,6 +1,7 @@
 import { and, desc, eq, notInArray, sql } from 'drizzle-orm';
 import { quotaObservations, snapshots } from '@/db/schema';
 import { withTenant, type Db } from './db';
+import { lockSchedules } from './decisions';
 
 /** Whole snapshot bodies kept per tenant: four hours at the five-minute collector cadence. Observations are kept forever. */
 export const SNAPSHOT_RETENTION = 48;
@@ -47,12 +48,16 @@ export type StoredSnapshot = { snapshotId: string; observations: number; pruned:
 /**
  * Record one received snapshot for a tenant: the body, its observations (deduplicated on the
  * observation time, since an unchanged observation rides along in every snapshot until the
- * collector observes again) and the retention prune. Runs under the tenant's RLS context.
+ * collector observes again) and the retention prune. Runs under the tenant's RLS context and the tenant's renewal
+ * schedule lock.
  */
 export async function storeSnapshot(db: Db, tenantId: string, raw: string, generated: string, now = new Date()): Promise<StoredSnapshot> {
   const body = JSON.parse(raw) as unknown;
   const generatedAt = parseTime(generated) ?? now;
   return withTenant(db, tenantId, async tx => {
+    // A snapshot can change any subscription's schedule: wait for renewal writes checked against the previous one, and
+    // hold them off until this one is committed (they compare the latest snapshot id under their lock).
+    await lockSchedules(tx, tenantId);
     const [inserted] = await tx.insert(snapshots).values({ tenantId, generatedAt, receivedAt: now, bytes: Buffer.byteLength(raw, 'utf8'), body }).returning({ id: snapshots.id });
     const rows = quotaObservationsFrom(body);
     let observations = 0;

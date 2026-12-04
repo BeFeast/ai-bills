@@ -56,6 +56,30 @@ export function addPeriods(anchor: string, period: 'month' | 'year', steps: numb
   const last = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
   return new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth(), Math.min(dayOfMonth, last))).toISOString().slice(0, 10);
 }
+/**
+ * The version of a subscription's renewal schedule that decisions bind to: the recorded renewal date, plus a digest of
+ * every other field that defines what renews (billing period, price, currency, end date), whether it still bills (an
+ * `active` or `past_due` status, a fixed-price kind), which account it bills (provider, plan, account keys, billing
+ * account) and the record versions they came from (a saved edit, the inventory row). Any of them changing, from
+ * whatever source, is a new schedule, so a decision made before never carries over: a plan cancelled or moved to
+ * another account on the same date and price does not keep an old Cancel or Move. Setting a value back is a new
+ * version too. Pure (also used by the browser).
+ */
+export type AnchorFacts = { renewsAt: string | null; period: string; amount: number | null; currency: string; endsAt: string | null; scheduleVersion?: string | null;
+  status: string; kind: string; provider: string; plan: string; accountKeys: string[]; billingAccount: string | null };
+export function scheduleAnchor(plan: AnchorFacts): string | null {
+  if (!plan.renewsAt) return null;
+  // `active` and `past_due` are one state here: a failed payment the provider retries does not change what renews.
+  const billing = BILLABLE_STATUSES.has(plan.status) ? 'billable' : plan.status;
+  const facts = JSON.stringify([plan.period, plan.amount, plan.currency, plan.endsAt?.slice(0, 10) ?? null, plan.scheduleVersion ?? '',
+    billing, plan.kind, plan.provider, plan.plan, [...plan.accountKeys].sort(), plan.billingAccount ?? null]);
+  // cyrb53: a 53-bit digest. Not a secret (the links carrying it are signed); it only has to change when the facts do.
+  let h1 = 0xdeadbeef; let h2 = 0x41c6ce57;
+  for (let i = 0; i < facts.length; i++) { const ch = facts.charCodeAt(i); h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677); }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${plan.renewsAt.slice(0, 10)}@${(4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36)}`;
+}
 /** Calendar date in `timezone`, as YYYY-MM-DD. */
 export function localDate(timezone = 'Asia/Jerusalem', now = new Date()): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
