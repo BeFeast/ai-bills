@@ -25,7 +25,8 @@ from pathlib import Path
 import yaml
 
 # Failure wording, read per sentence; a conditional sentence ("if your payment failed ...") is not a failure.
-FAILED = re.compile(r"payment (?:has )?failed|payment (?:was )?unsuccessful|unsuccessful payment|could not (?:be )?(?:process|complet)|couldn.t (?:process|complete)|"
+# Every phrase names the payment or the charge: 'your download could not be completed' is not a failed payment.
+FAILED = re.compile(r"payment (?:has )?failed|payment (?:was )?unsuccessful|unsuccessful payment|payment (?:could not|couldn.t) be (?:processed|completed)|(?:could not|couldn.t) (?:process|complete|collect) (?:your |the )?payment|"
                     r"(?:payment|card|charge) (?:was |has been )?declined|unable to (?:charge|process)|we were unable to collect", re.I)
 CONDITIONAL = re.compile(r"\b(?:if|in case|should)\b", re.I)
 # A paid row needs an explicit success phrase; an invoice that is merely due is not a payment.
@@ -38,9 +39,11 @@ SYMBOLS = {'$': 'USD', '₪': 'ILS', '€': 'EUR', '£': 'GBP', '¥': 'JPY'}
 CODES = {'USD', 'ILS', 'EUR', 'GBP', 'CAD', 'AUD', 'CHF', 'JPY', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK', 'INR', 'BRL', 'MXN', 'SGD', 'HKD', 'NZD', 'KWD', 'AED', 'NIS'}
 NUMBER = r"\d{1,3}(?:[ \u00a0]\d{3})+(?:[.,]\d{1,3})?|\d[\d.,]*\d|\d"
 MONEY = re.compile(
-    r"(?P<neg>[-−(])?\s*(?:(?P<pcode>[A-Z]{3})\s?)?(?P<psym>[$₪€£¥])\s?(?P<a>" + NUMBER + r")(?:\s?(?P<tcode>[A-Z]{3})\b)?"
+    r"(?P<neg>[-−(])?\s*(?:(?P<pcode>[A-Z]{3})\s?)?(?P<psym>[$₪€£¥])\s?(?P<a>" + NUMBER + r")(?:\s*(?P<tcode>[A-Z]{3})\b)?"
     r"|(?P<neg2>[-−(])?\s*(?P<ccode>[A-Z]{3})\s?(?P<b>" + NUMBER + r")"
     r"|(?P<neg3>[-−(])?\s*(?P<c>" + NUMBER + r")\s?(?:(?P<ssym>[$₪€£¥])|(?P<scode>[A-Z]{3})\b)")
+# A field that is only an amount: optional sign or parenthesis, an ISO code or a symbol, the number, a trailing code.
+BARE_AMOUNT = re.compile(r"[-−(]?\s*(?:(?:" + '|'.join(sorted(CODES)) + r")\s*)?[$₪€£¥]?\s*[\d.,\u00a0 ]*\d\s*(?:[$₪€£¥]|" + '|'.join(sorted(CODES)) + r")?\s*\)?")
 MERGE_DAYS = 3
 KEEP_DAYS = 400
 
@@ -107,7 +110,7 @@ def receipt_amount(text):
     # A label whose amount sits in the next field ('Amount paid|$0.00') is read together with that field.
     lines = []
     for field in fields:
-        if lines and not amounts(lines[-1]) and (PAID_LINE.search(lines[-1]) or TOTAL.search(lines[-1]) or DUE.search(lines[-1])) and amounts(field) and not re.search(r'[A-Za-z]{3,}', re.sub(r'[A-Z]{3}', '', field)):
+        if lines and not amounts(lines[-1]) and (PAID_LINE.search(lines[-1]) or TOTAL.search(lines[-1]) or DUE.search(lines[-1])) and BARE_AMOUNT.fullmatch(field) and amounts(field):
             lines[-1] = lines[-1] + ' ' + field
         else:
             lines.append(field)
@@ -188,6 +191,23 @@ def rule_matches(rule, sender='', subject='', descriptor=''):
     return bool(used) and all(re.search(pattern, value or '', re.I) for pattern, value in used)
 
 
+def rule_source(rule):
+    """A rule reads one source: receipts (`from` / `subject`) or a card statement (`descriptor`), never both. A
+    subscription's paid evidence therefore comes from one place and is never counted twice across sources."""
+    if not isinstance(rule, dict) or not rule.get('subscription_id'):
+        return None
+    email, card = bool(rule.get('from') or rule.get('subject')), bool(rule.get('descriptor'))
+    return 'receipt' if email and not card else 'statement' if card and not email else None
+
+
+def usable_rules(merchants):
+    """Rules by source. When receipt rules and statement rules name the same subscription, the receipts win; the
+    statement rules for it still recognise its lines, which are then dropped instead of listed as unknown."""
+    rules = [r for r in merchants or [] if rule_source(r)]
+    by_receipt = {r['subscription_id'] for r in rules if rule_source(r) == 'receipt'}
+    return [r for r in rules if rule_source(r) == 'receipt'], [r for r in rules if rule_source(r) == 'statement'], by_receipt
+
+
 def match(merchants, **fields):
     for rule in merchants:
         if isinstance(rule, dict) and rule.get('subscription_id') and rule_matches(rule, **fields):
@@ -260,10 +280,12 @@ def statement_rows(config, today):
     return rows
 
 
-def from_statements(config, merchants, today):
+def from_statements(config, merchants, today, receipt_subscriptions=frozenset()):
     evidence, unmatched = [], []
     for spec, row, descriptor in statement_rows(config, today):
         rule = match(merchants, descriptor=descriptor)
+        if rule and rule['subscription_id'] in receipt_subscriptions:
+            continue  # counted from its receipts
         if rule:
             evidence.append({**row, 'subscription_id': rule['subscription_id'], 'payment_method': safe_method(rule.get('payment_method') or spec.get('payment_method'))})
         else:
@@ -332,9 +354,9 @@ def with_state(fresh, state_path, today):
 
 def collect(config, receipts_text='', today=None, state_path=None):
     today = today or datetime.now(timezone.utc).date()
-    merchants = config.get('merchants') or []
-    receipts, unknown = from_receipts(receipts_text.splitlines(), merchants, today)
-    statements, other = from_statements(config, merchants, today)
+    receipt_rules, statement_rules, by_receipt = usable_rules(config.get('merchants'))
+    receipts, unknown = from_receipts(receipts_text.splitlines(), receipt_rules, today)
+    statements, other = from_statements(config, statement_rules, today, by_receipt)
     # The state keeps the raw rows; parts are merged after the union, so a part seen in an earlier run and its
     # sibling seen now still become one charge.
     rows = merge_parts(with_state(receipts + statements, state_path, today))
@@ -348,9 +370,14 @@ def main():
     parser.add_argument('--state')
     parser.add_argument('--today')
     args = parser.parse_args()
-    config = yaml.safe_load(Path(args.config).read_text(encoding='utf-8')) or {}
-    receipts = Path(args.receipts).read_text(encoding='utf-8') if args.receipts and Path(args.receipts).exists() else ''
-    print(json.dumps(collect(config, receipts, date.fromisoformat(args.today) if args.today else None, args.state)))
+    try:
+        config = yaml.safe_load(Path(args.config).read_text(encoding='utf-8')) or {}
+        receipts = Path(args.receipts).read_text(encoding='utf-8') if args.receipts and Path(args.receipts).exists() else ''
+        print(json.dumps(collect(config, receipts, date.fromisoformat(args.today) if args.today else None, args.state)))
+    except Exception:
+        # Config and mailbox text can hold addresses and queries: a fixed diagnostic only, never a traceback.
+        print('billing evidence unavailable', file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == '__main__':

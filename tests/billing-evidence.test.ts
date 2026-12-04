@@ -108,12 +108,12 @@ describe('review regressions', () => {
     expect(byId(build(untimed))['chat-plus'].status).toBe('active');
   });
 
-  it('does not collapse separate similar payments into one journal charge', () => {
+  it('lets a journal charge take precedence over nearby evidence', () => {
     const manual = validateRecord({ sourceId: 'manual', sourceRecordId: 'm', accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 'chat-plus', amount: 70, currency: 'ILS', date: '2026-11-07', evidence: 'billing_page' });
     const two = { evidence: [ev('r1', 'chat-plus', 'paid', '2026-11-06', 70, 'ILS'), ev('r2', 'chat-plus', 'paid', '2026-11-08', 70, 'ILS')] };
     const row = byId(build(two, { charges: [manual] }))['chat-plus'];
-    // The journal charge absorbs one receipt; the other receipt is a separate payment and stays.
-    expect(row.lastCharge).toMatchObject({ at: '2026-11-08' });
+    // The journal is the operator's record: evidence within three days of it is that payment and is dropped.
+    expect(row.lastCharge).toMatchObject({ at: '2026-11-07', source: 'journal' });
   });
 
   it('lists evidence for a subscription that no longer exists instead of dropping it, and scrubs merchant labels', () => {
@@ -133,104 +133,52 @@ describe('review regressions', () => {
   });
 });
 
-describe('round 2 regressions', () => {
-  it('matches payments across sources one-to-one regardless of row order', async () => {
-    const { dedupeCharges } = await import('../src/lib/renewals');
-    const journal = (id: string, date: string, amount: number) => validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount, currency: 'USD', date, evidence: 'billing_page' });
-    const receipt = (id: string, date: string, amount: number) => ({ ...journal(id, date, amount), id: `evidence-${id}`, sourceId: 'collector-receipt' });
-    const rows = [journal('j1', '2026-12-02', 100), journal('j2', '2026-12-03', 100), receipt('r1', '2026-12-01', 100.2), receipt('r2', '2026-12-05', 99.8)];
-    for (const order of [rows, [...rows].reverse()]) expect(dedupeCharges(order).map(row => row.amount)).toEqual([100, 100]);
+describe('one evidence source per subscription, the journal first', () => {
+  const record = (id: string, date: string, amount: number, sourceId = 'manual') => validateRecord({ sourceId, sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 'chat-plus', amount, currency: 'ILS', date, evidence: 'billing_page' });
+
+  it('drops evidence within three days of a journal charge, whatever its amount, and keeps the rest', () => {
+    const evidence = { evidence: [ev('a', 'chat-plus', 'paid', '2026-11-06', 71, 'ILS'), ev('b', 'chat-plus', 'paid', '2026-10-07', 70, 'ILS')] };
+    const row = byId(build(evidence, { charges: [record('m', '2026-11-07', 70)] }))['chat-plus'];
+    expect(row.lastCharge).toMatchObject({ at: '2026-11-07', amount: 70, source: 'journal' });
+    expect(row.renewal).toMatchObject({ state: 'scheduled', nextRenewsAt: '2026-12-07' });
   });
 
-  it('closes a failure with a merged payment whose last part came after it', () => {
-    const merged = { evidence: [{ ...ev('m', 'chat-plus', 'paid', '2026-11-05', 70, 'ILS'), paid_through: '2026-11-07' }, ev('f', 'chat-plus', 'failed', '2026-11-06', null, null)] };
-    expect(byId(build(merged))['chat-plus'].status).toBe('active');
+  it('ranks a journal record by where it came from, not the source id it names', () => {
+    const journal = record('b', '2026-11-07', 70, 'collector-statement');
+    const row = byId(build({ evidence: [ev('e', 'chat-plus', 'paid', '2026-11-08', 70, 'ILS')] }, { charges: [journal] }))['chat-plus'];
+    // A journal record that names a collector source is still the operator's: it wins over the nearby evidence.
+    expect(row.lastCharge).toMatchObject({ at: '2026-11-07', source: 'journal' });
   });
 
-  it('refuses addresses as payment methods and scrubs dotted card numbers from merchant labels', () => {
-    const odd = { evidence: [{ ...ev('a', 'removed', 'paid', '2026-11-10', 9, 'USD'), payment_method: 'PayPal owner@example.invalid', merchant: 'PAY 4111.1111.1111.1111 STREAM' }] };
-    expect(build(odd).unknownCharges).toEqual([{ date: '2026-11-10', amount: 9, currency: 'USD', merchant: 'PAY STREAM', evidence: 'receipt' }]);
-    const method = { evidence: [{ ...ev('b', 'chat-plus', 'paid', '2026-11-07', 70, 'ILS'), payment_method: 'PayPal owner@example.invalid' }] };
-    expect(byId(build(method))['chat-plus'].lastCharge?.paymentMethod).toBeNull();
-  });
-});
-
-describe('round 3 regressions', () => {
-  it('finds a maximum one-to-one matching independent of order', async () => {
-    const { dedupeCharges } = await import('../src/lib/renewals');
-    const row = (id: string, source: string, date: string, amount: number) => ({ ...validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount, currency: 'USD', date, evidence: 'billing_page' }), id: `evidence-${id}`, sourceId: source });
-    // Only near-identical amounts are the same payment: $101 twins pair up, $100 and $102 are payments of their own.
-    const rows = [row('r1', 'collector-receipt', '2026-11-01', 100), row('r2', 'collector-receipt', '2026-11-06', 101), row('s1', 'collector-statement', '2026-11-03', 101), row('s2', 'collector-statement', '2026-11-07', 102)];
-    for (const order of [rows, [...rows].reverse()]) expect(dedupeCharges(order).map(value => value.amount).sort()).toEqual([100, 101, 102]);
+  it('compares a charge split into statement parts as a whole, per statement', () => {
+    const parts = { evidence: [{ ...ev('p1', 'chat-plus', 'paid', '2026-11-07', 23.34, 'ILS', 'statement'), source: 'card-a' }, { ...ev('p2', 'chat-plus', 'paid', '2026-11-08', 23.33, 'ILS', 'statement'), source: 'card-a' }, { ...ev('p3', 'chat-plus', 'paid', '2026-11-09', 23.33, 'ILS', 'statement'), source: 'card-a' }] };
+    const row = byId(build(parts))['chat-plus'];
+    expect(row.conditions).toEqual([]);
+    expect(row.lastCharge?.source).toBe('statement');
+    // A price doubled by two full charges is flagged, never hidden by picking the part closest to the old price.
+    const doubled = { evidence: [{ ...ev('d1', 'chat-plus', 'paid', '2026-11-07', 70, 'ILS', 'statement'), source: 'card-a' }, { ...ev('d2', 'chat-plus', 'paid', '2026-11-08', 70, 'ILS', 'statement'), source: 'card-a' }] };
+    expect(byId(build(doubled))['chat-plus'].conditions).toContainEqual(expect.objectContaining({ kind: 'price_change', chargeAmount: 140 }));
   });
 
   it('orders a merged payment by the time of its last part', () => {
     const merged = { evidence: [{ ...ev('m', 'chat-plus', 'paid', '2026-11-05', 70, 'ILS'), paid_through: '2026-11-07', at: '2026-11-07T08:00:00Z' }, { ...ev('f', 'chat-plus', 'failed', '2026-11-07', null, null), at: '2026-11-07T18:00:00Z' }] };
     expect(byId(build(merged))['chat-plus'].status).toBe('past_due');
+    const later = { evidence: [{ ...ev('m', 'chat-plus', 'paid', '2026-11-05', 70, 'ILS'), paid_through: '2026-11-07' }, ev('f', 'chat-plus', 'failed', '2026-11-06', null, null)] };
+    expect(byId(build(later))['chat-plus'].status).toBe('active');
   });
 
-  it('scrubs card numbers joined by non-ASCII dashes', () => {
-    const odd = { evidence: [{ ...ev('a', 'removed', 'paid', '2026-11-10', 9, 'USD'), merchant: 'PAY 4111‑1111‑1111‑1111 STREAM' }] };
-    expect(build(odd).unknownCharges?.[0].merchant).toBe('PAY STREAM');
-  });
-});
-
-describe('round 4 regressions', () => {
-  it('matches an exact twin before a close amount', async () => {
-    const { dedupeCharges } = await import('../src/lib/renewals');
-    const row = (id: string, source: string, date: string, amount: number) => ({ ...validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount, currency: 'USD', date, evidence: 'billing_page' }), id: source === 'manual' ? id : `evidence-${id}`, sourceId: source });
-    const rows = [row('r1', 'collector-receipt', '2026-11-13', 1019), row('s0', 'collector-statement', '2026-11-10', 1000), row('s1', 'collector-statement', '2026-11-14', 1019), row('j', 'manual', '2026-11-10', 1000)];
-    for (const order of [rows, [...rows].reverse()]) expect(dedupeCharges(order).map(value => value.amount).sort()).toEqual([1000, 1019]);
+  it('a journal charge orders by its date, not when it was recorded, even if it names a collector source', () => {
+    const failure = { evidence: [{ ...ev('f', 'chat-plus', 'failed', '2026-11-20', null, null), at: '2026-11-20T15:00:00Z' }] };
+    const row = byId(build(failure, { charges: [record('m', '2026-11-20', 70, 'collector-statement')] }))['chat-plus'];
+    expect(row.status).toBe('active');
   });
 
-  it('drops every digit from a merchant label with more than four', () => {
-    const odd = { evidence: [{ ...ev('a', 'removed', 'paid', '2026-11-10', 9, 'USD'), merchant: 'PAY 4111    1111    1111    1111 STREAM' }] };
-    expect(build(odd).unknownCharges?.[0].merchant).toBe('PAY STREAM');
-  });
-});
-
-describe('minCostMatching', () => {
-  it('equals a brute-force maximum matching of least cost on random small cases', async () => {
-    const { minCostMatching } = await import('../src/lib/renewals');
-    let seed = 7; const random = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
-    const brute = (n: number, m: number, edges: Map<string, number>) => {
-      let best = { size: 0, cost: 0 };
-      const walk = (i: number, used: Set<number>, size: number, cost: number) => {
-        if (i === n) { if (size > best.size || (size === best.size && cost < best.cost - 1e-9)) best = { size, cost }; return; }
-        walk(i + 1, used, size, cost);
-        for (let j = 0; j < m; j++) if (!used.has(j) && edges.has(`${i},${j}`)) { used.add(j); walk(i + 1, used, size + 1, cost + edges.get(`${i},${j}`)!); used.delete(j); }
-      };
-      walk(0, new Set(), 0, 0); return best;
-    };
-    for (let round = 0; round < 300; round++) {
-      const n = 1 + Math.floor(random() * 5); const m = 1 + Math.floor(random() * 5); const edges = new Map<string, number>();
-      for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) if (random() < 0.5) edges.set(`${i},${j}`, Math.floor(random() * 20));
-      const pairs = minCostMatching(n, m, edges);
-      expect(new Set(pairs.map(([, j]) => j)).size).toBe(pairs.length);
-      const expected = brute(n, m, edges);
-      expect([pairs.length, pairs.reduce((total, [i, j]) => total + edges.get(`${i},${j}`)!, 0)]).toEqual([expected.size, expected.cost]);
+  it('scrubs card numbers in any layout from merchant labels and refuses addresses as payment methods', () => {
+    for (const merchant of ['PAY 4111.1111.1111.1111 STREAM', 'PAY 4111\u20111111\u20111111\u20111111 STREAM', 'PAY 4111    1111    1111    1111 STREAM']) {
+      const odd = { evidence: [{ ...ev('a', 'removed', 'paid', '2026-11-10', 9, 'USD'), merchant }] };
+      expect(build(odd).unknownCharges?.[0].merchant).toBe('PAY STREAM');
     }
-  });
-});
-
-describe('round 5 regressions', () => {
-  it('ranks a journal record by where it came from, not by the source id it names', async () => {
-    const { dedupeCharges } = await import('../src/lib/renewals');
-    const record = (id: string, sourceId: string) => validateRecord({ sourceId, sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount: 60, currency: 'USD', date: '2026-11-10', evidence: 'statement' });
-    expect(dedupeCharges([record('a', 'manual'), record('b', 'collector-statement')])).toHaveLength(2);
-  });
-
-  it('keeps an exact pair together instead of two approximate ones', async () => {
-    const { dedupeCharges } = await import('../src/lib/renewals');
-    const row = (id: string, source: string, date: string, amount: number) => ({ ...validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount, currency: 'USD', date, evidence: 'billing_page' }), id: `evidence-${id}`, sourceId: source });
-    const rows = [row('r1', 'collector-receipt', '2026-11-10', 1000), row('r2', 'collector-receipt', '2026-11-14', 1019), row('s1', 'collector-statement', '2026-11-09', 981), row('s2', 'collector-statement', '2026-11-12', 1000)];
-    expect(dedupeCharges(rows).reduce((total, value) => total + value.amount, 0)).toBe(3000);
-  });
-
-  it('compares a charge split into statement parts with the price as a whole', () => {
-    const parts = { evidence: [ev('p1', 'chat-plus', 'paid', '2026-11-07', 23.34, 'ILS', 'statement'), ev('p2', 'chat-plus', 'paid', '2026-11-08', 23.33, 'ILS', 'statement'), ev('p3', 'chat-plus', 'paid', '2026-11-09', 23.33, 'ILS', 'statement')] };
-    const row = byId(build(parts))['chat-plus'];
-    expect(row.conditions).toEqual([]);
-    expect(row.lastCharge?.source).toBe('statement');
+    const method = { evidence: [{ ...ev('b', 'chat-plus', 'paid', '2026-11-07', 70, 'ILS'), payment_method: 'PayPal owner@example.invalid' }] };
+    expect(byId(build(method))['chat-plus'].lastCharge?.paymentMethod).toBeNull();
   });
 });

@@ -1,6 +1,6 @@
 import { loadConfig, type AppConfig } from './config';
 import { currentMonth, journalRecordsFromRows, safePaymentMethod, type FinancialRecord } from './accounting';
-import { BILLABLE_STATUSES, SUBSCRIPTION_BILLING_FIELDS, chargedWhileCancelled, dedupeCharges, evidenceCharges, parseEvidence, paymentFailure, type UnknownCharge, SUBSCRIPTION_CATEGORIES, SUBSCRIPTION_KINDS, chargesBySubscription, deriveRenewal, lastCharge, localDate, monthToDate, priceConditions, type LastCharge, type Renewal, type SubscriptionCategory, type SubscriptionCondition, type SubscriptionKind } from './renewals';
+import { BILLABLE_STATUSES, SUBSCRIPTION_BILLING_FIELDS, chargedWhileCancelled, evidenceCharges, mergeWithJournal, parseEvidence, paymentFailure, type UnknownCharge, SUBSCRIPTION_CATEGORIES, SUBSCRIPTION_KINDS, chargesBySubscription, deriveRenewal, lastCharge, localDate, monthToDate, priceConditions, type LastCharge, type Renewal, type SubscriptionCategory, type SubscriptionCondition, type SubscriptionKind } from './renewals';
 import { readSubscriptionOverrides, type SubscriptionOverride } from './subscription-overrides';
 import { journalStoreFor, overridesStoreFor, readSnapshot, type Scope } from './storage';
 import { credentialSafeName } from './redact';
@@ -176,7 +176,7 @@ export function buildProductOverview(config: AppConfig, input: unknown, month = 
   const fromEvidence = chargesBySubscription(evidenceCharges(billing.evidence, today), today);
   for (const value of unique) {
     // Charges link by id; a position-derived id is not stable enough to carry them.
-    const own = value.stableId ? dedupeCharges([...charges.get(value.id) ?? [], ...fromEvidence.get(value.id) ?? []]) : [];
+    const own = value.stableId ? mergeWithJournal([...charges.get(value.id) ?? [], ...fromEvidence.get(value.id) ?? []]) : [];
     const failures = value.stableId ? billing.evidence.filter(row => row.subscriptionId === value.id && row.status === 'failed') : [];
     const dunning = paymentFailure(failures, own, today);
     // A failed payment with no later success makes an active plan past due (the provider is retrying).

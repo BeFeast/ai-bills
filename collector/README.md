@@ -339,7 +339,8 @@ charges. `ai-bill-collect.sh` runs it when `AI_BILLS_RENEWALS_CONFIG` is set. Th
 stays outside the repo:
 
 ```yaml
-merchants:            # first matching rule wins; every given pattern must match
+merchants:            # first matching rule wins; every given pattern must match. A rule reads receipts
+                      # (from/subject) or a statement (descriptor), never both; receipts win for a subscription
   - subscription_id: example-pro
     from: '@billing\.example\.com'      # receipt sender (regex)
     subject: 'receipt|invoice'          # optional

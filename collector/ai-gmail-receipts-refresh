@@ -46,7 +46,13 @@ def main():
     parser.add_argument('--config', required=True)
     parser.add_argument('--output', required=True)
     args = parser.parse_args()
-    sys.exit(refresh(yaml.safe_load(Path(args.config).read_text(encoding='utf-8')) or {}, args.output))
+    try:
+        config = yaml.safe_load(Path(args.config).read_text(encoding='utf-8')) or {}
+    except Exception:
+        # A YAML error quotes the offending text, which can be a private query: a fixed diagnostic only.
+        print('Gmail receipts config unreadable; previous file kept', file=sys.stderr)
+        sys.exit(1)
+    sys.exit(refresh(config, args.output))
 
 
 if __name__ == '__main__':

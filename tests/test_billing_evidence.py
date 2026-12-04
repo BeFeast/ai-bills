@@ -220,10 +220,9 @@ class RoundTwoTests(unittest.TestCase):
             path.write_text('date,merchant,amount\n2026-11-01,COFFEE,3.00\n2026-10-08,MUSICAPP,60.00\n')
             self.assertEqual([r['amount'] for r in evidence.collect(config, '', TODAY, state)['evidence']], [60.0])
 
-    def test_alerts_drop_a_statement_twin_of_a_receipt_and_use_the_last_part_day(self):
+    def test_alerts_order_by_time_and_use_the_last_part_day(self):
         rows = [{'subscription_id': 'a', 'status': 'paid', 'evidence': 'receipt', 'date': '2026-11-20', 'at': '2026-11-20T08:00:00Z', 'amount': 60, 'currency': 'USD'},
                 {'subscription_id': 'a', 'status': 'failed', 'evidence': 'receipt', 'date': '2026-11-20', 'at': '2026-11-20T18:00:00Z'},
-                {'subscription_id': 'a', 'status': 'paid', 'evidence': 'statement', 'date': '2026-11-20', 'amount': 60, 'currency': 'USD'},
                 {'subscription_id': 'b', 'status': 'paid', 'evidence': 'receipt', 'date': '2026-11-05', 'paid_through': '2026-11-07', 'amount': 60, 'currency': 'USD'},
                 {'subscription_id': 'b', 'status': 'failed', 'evidence': 'receipt', 'date': '2026-11-06'}]
         snapshot = {'billing_evidence': {'evidence': rows}, 'subscriptions': [{'id': 'a', 'status': 'active'}, {'id': 'b', 'status': 'active'}]}
@@ -273,15 +272,6 @@ class RoundTwoTests(unittest.TestCase):
             later = evidence.collect({'merchants': merchants, 'statements': [{**spec, 'payment_method': 'Business Visa 1234'}]}, '', TODAY, state)
             self.assertEqual([r['amount'] for r in later['evidence']], [60.0])
 
-    def test_alerts_match_statements_to_receipts_as_a_maximum_matching(self):
-        def paid(id, source, day, amount):
-            return {'id': id, 'subscription_id': 'a', 'status': 'paid', 'evidence': source, 'date': day, 'amount': amount, 'currency': 'USD'}
-        rows = [paid('r1', 'receipt', '2026-11-01', 100), paid('r2', 'receipt', '2026-11-06', 101), paid('s1', 'statement', '2026-11-03', 101), paid('s2', 'statement', '2026-11-07', 102)]
-        # Only near-identical amounts are the same payment: the $101 twins pair up, $100 and $102 stand alone.
-        for order in (rows, list(reversed(rows))):
-            self.assertEqual(sorted(r['amount'] for r in alerts.dedupe_paid(order)), [100, 101, 102])
-
-
 class RoundFourTests(unittest.TestCase):
     def test_any_label_with_more_than_four_digits_loses_all_digits(self):
         self.assertEqual(evidence.scrub('PAY 4111    1111    1111    1111 STREAM'), 'PAY STREAM')
@@ -295,32 +285,6 @@ class RoundFourTests(unittest.TestCase):
         rows = [{'id': i, 'source': src, 'subscription_id': 's', 'status': 'paid', 'date': '2026-11-10', 'at': None, 'amount': 60.0, 'currency': 'USD', 'evidence': 'statement'}
                 for i, src in (('a', 'card-a'), ('b', 'card-b'))]
         self.assertEqual(sorted(r['amount'] for r in evidence.merge_parts(rows)), [60.0, 60.0])
-
-    def test_exact_twins_are_matched_before_close_amounts(self):
-        def paid(id, source, day, amount):
-            return {'id': id, 'subscription_id': 'a', 'status': 'paid', 'evidence': source, 'date': day, 'amount': amount, 'currency': 'USD'}
-        rows = [paid('s1', 'statement', '2026-11-10', 1000), paid('r1', 'receipt', '2026-11-13', 1019), paid('s2', 'statement', '2026-11-14', 1019)]
-        for order in (rows, list(reversed(rows))):
-            self.assertEqual(sorted(r['amount'] for r in alerts.dedupe_paid(order)), [1000, 1019])
-
-
-class MatchingTests(unittest.TestCase):
-    def test_min_cost_matching_equals_brute_force(self):
-        import itertools, random
-        rng = random.Random(7)
-        for _ in range(300):
-            n, m = rng.randint(1, 5), rng.randint(1, 5)
-            edges = {(i, j): rng.randint(0, 19) for i in range(n) for j in range(m) if rng.random() < 0.5}
-            pairs = alerts.min_cost_matching(n, m, edges)
-            self.assertEqual(len({j for _, j in pairs}), len(pairs))
-            best = (0, 0)
-            for size in range(min(n, m), 0, -1):
-                costs = [sum(edges[(i, j)] for i, j in zip(left, right)) for left in itertools.combinations(range(n), size)
-                         for right in itertools.permutations(range(m), size) if all((i, j) in edges for i, j in zip(left, right))]
-                if costs:
-                    best = (size, min(costs)); break
-            self.assertEqual((len(pairs), sum(edges[p] for p in pairs)), best)
-
 
 class RoundFiveTests(unittest.TestCase):
     def test_statement_lines_are_never_merged(self):
@@ -344,11 +308,34 @@ class RoundFiveTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn('owner@', err.getvalue())
 
-    def test_alerts_rank_by_amount_closeness_only_for_near_identical_amounts(self):
-        def paid(id, source, day, amount):
-            return {'id': id, 'subscription_id': 'a', 'status': 'paid', 'evidence': source, 'date': day, 'amount': amount, 'currency': 'USD'}
-        rows = [paid('r1', 'receipt', '2026-11-10', 1000), paid('r2', 'receipt', '2026-11-14', 1019), paid('s1', 'statement', '2026-11-09', 981), paid('s2', 'statement', '2026-11-12', 1000)]
-        self.assertEqual(sum(r['amount'] for r in alerts.dedupe_paid(rows)), 3000)
+
+class OneSourceTests(unittest.TestCase):
+    def test_receipt_rules_win_and_their_statement_lines_are_dropped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 's.csv'
+            path.write_text('date,merchant,amount\n2026-11-07,CHAT SUBSCR,70.00\n2026-10-07,CHAT SUBSCR,70.00\n')
+            config = {'merchants': [{'subscription_id': 'chat-plus', 'from': r'@chat\.example'}, {'subscription_id': 'chat-plus', 'descriptor': 'CHAT SUBSCR'},
+                                    {'subscription_id': 'both', 'from': 'x', 'descriptor': 'y'}],
+                      'statements': [{'path': str(path), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'ILS'}]}
+            result = evidence.collect(config, mail('c:0', '2026-11-07', 'Chat <noreply@chat.example>', 'Your receipt', 'Amount paid ₪70.00'), TODAY)
+            self.assertEqual([(r['evidence'], r['date']) for r in result['evidence']], [('receipt', '2026-11-07')])
+            self.assertEqual(result['unknown'], [])
+            self.assertIsNone(evidence.rule_source({'subscription_id': 'both', 'from': 'x', 'descriptor': 'y'}))
+
+    def test_amount_fields_and_phrases(self):
+        self.assertEqual(evidence.receipt_amount('Amount paid | FEE $60.00 | Total $0.00'), (None, None))
+        self.assertEqual(evidence.receipt_amount('Total paid $60.00  CAD'), (60.0, 'CAD'))
+        self.assertEqual(evidence.classify('Your receipt', 'Payment successful. Total $60.00. Your download could not be completed.'), 'paid')
+
+    def test_unreadable_config_prints_a_fixed_diagnostic(self):
+        import subprocess, sys as system
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / 'c.yaml'
+            config.write_text('gmail:\n  - query: "to:owner@example.invalid\n  [broken\n')
+            for script, extra in (('ai-billing-evidence', []), ('ai-gmail-receipts-refresh', ['--output', str(Path(directory) / 'r.jsonl')])):
+                result = subprocess.run([system.executable, str(Path(__file__).parents[1] / 'collector' / script), '--config', str(config), *extra], capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn('owner@', result.stderr + result.stdout)
 
 
 if __name__ == '__main__':

@@ -211,69 +211,6 @@ def evaluate(snapshot, rules, now):
         out.append(condition("balance:openrouter", "P4", "warn" if balance < floor else "ok", f"OpenRouter balance ${balance:.2f}", f"Prepaid credits {'below' if balance < floor else 'above'} ${floor:g}", round(balance, 2)))
     return out
 
-def min_cost_matching(n, m, edges):
-    """Maximum-cardinality matching of minimum total cost between n left and m right nodes; `edges` maps (i, j) to a
-    cost. Successive shortest augmenting paths (Bellman-Ford over the residual graph); sizes here are a handful of
-    payments per subscription. Mirrors src/lib/renewals.ts minCostMatching."""
-    match_left, match_right = [-1] * n, [-1] * m
-    adjacency = [sorted(j for (a, j) in edges if a == i) for i in range(n)]
-    while True:
-        # Distances over left nodes; a free left node starts at 0.
-        best = [0.0 if match_left[i] == -1 else float("inf") for i in range(n)]
-        via = [None] * n
-        for _ in range(n + 1):
-            changed = False
-            for i in range(n):
-                if best[i] == float("inf"):
-                    continue
-                for j in adjacency[i]:
-                    if match_left[i] == j:
-                        continue
-                    k = match_right[j]
-                    if k == -1:
-                        continue
-                    cost = best[i] + edges[(i, j)] - edges[(k, j)]
-                    if cost < best[k] - 1e-9:
-                        best[k], via[k] = cost, (i, j); changed = True
-            if not changed:
-                break
-        end, end_cost = None, float("inf")
-        for i in range(n):
-            if best[i] == float("inf"):
-                continue
-            for j in adjacency[i]:
-                if match_right[j] == -1 and match_left[i] != j and best[i] + edges[(i, j)] < end_cost - 1e-9:
-                    end, end_cost = (i, j), best[i] + edges[(i, j)]
-        if end is None:
-            return [(i, match_left[i]) for i in range(n) if match_left[i] != -1]
-        i, j = end
-        while True:
-            previous = match_left[i]
-            match_left[i], match_right[j] = j, i
-            if via[i] is None or previous == -1:
-                break
-            i, j = via[i]
-
-
-def dedupe_paid(rows):
-    """Same rule as the app (src/lib/renewals.ts dedupeCharges, without the journal): statement lines that are the same
-    payment as a receipt (same currency, amount within 0.5%, dates within 3 days) are dropped. Pairs form a maximum
-    one-to-one matching of least total difference (closest amounts, then closest dates); rows are sorted by date and
-    id first, so the result does not depend on the order rows arrive in."""
-    key = lambda r: (r["date"][:10], str(r.get("id", "")), r["amount"])
-    receipts = sorted((r for r in rows if r.get("evidence") != "statement"), key=key)
-    statements = sorted((r for r in rows if r.get("evidence") == "statement"), key=key)
-    def gap(a, b):
-        return abs(a["amount"] - b["amount"]) / max(abs(a["amount"]), abs(b["amount"]))
-    def days(a, b):
-        return abs((date.fromisoformat(a["date"][:10]) - date.fromisoformat(b["date"][:10])).days)
-    edges = {(i, j): gap(s, r) * 1e6 + days(s, r) for i, s in enumerate(statements) for j, r in enumerate(receipts)
-             if s.get("currency") == r.get("currency") and days(s, r) <= 3 and gap(s, r) <= 0.005 + 1e-9}
-    owner = {j: i for i, j in min_cost_matching(len(statements), len(receipts), edges)}
-    matched = set(owner.values())
-    return receipts + [s for i, s in enumerate(statements) if i not in matched]
-
-
 def billing_conditions(snapshot, today):
     evidence = (snapshot.get("billing_evidence") or {}).get("evidence") or []
     by_sub = {}
@@ -291,7 +228,8 @@ def billing_conditions(snapshot, today):
             day = str(r.get("paid_through") or r["date"])[:10] if paid_row else r["date"][:10]
             at = r.get("at")
             return at[:19] if isinstance(at, str) and at[:10] >= r["date"][:10] and (not paid_row or at[:10] == day) else day + ("T23:59:59" if paid_row else "T00:00:00")
-        paid_rows = dedupe_paid([r for r in rows if r.get("status") == "paid" and isinstance(r.get("amount"), (int, float)) and r["amount"] > 0])
+        # Each subscription's paid evidence comes from one source (receipts or a statement), so nothing is deduplicated here.
+        paid_rows = [r for r in rows if r.get("status") == "paid" and isinstance(r.get("amount"), (int, float)) and r["amount"] > 0]
         paid = sorted(r["date"][:10] for r in paid_rows)
         last_paid = max((moment(r, True) for r in paid_rows), default="")
         failed = sorted(r["date"][:10] for r in rows if r.get("status") == "failed" and moment(r, False) > last_paid)

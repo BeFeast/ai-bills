@@ -100,8 +100,10 @@ Each subscription gets derived fields that are never written back:
 `status` `paid|failed`, `date`, `amount`, `currency`, `evidence` `receipt|statement`, `payment_method`) and
 `unknown` rows (paid, matched to no subscription). The overview derives on read, nothing is written to the journal:
 
-- paid rows become charges for renewal roll-forward, last charge and price change; a payment seen in the journal,
-  a receipt and a statement (same currency, amount within 2%, dates within 3 days) counts once, the journal first;
+- paid rows become charges for renewal roll-forward, last charge and price change. Each merchant rule reads one
+  source (receipts by `from`/`subject`, or a card statement by `descriptor`), so a subscription's evidence comes from
+  one place; when both kinds of rule name a subscription, its receipts count and its statement lines are dropped.
+  A journal charge is the operator's record and wins: evidence in the same currency within 3 days of it is dropped;
 - a failed payment with no successful charge on or after it sets `payment_failed` and turns an `active` plan
   into `past_due` (`statusDerived: true`);
 - a charge after `ends_at` of a cancelled or expired plan (without `ends_at`: within 45 days) sets
@@ -114,7 +116,8 @@ Evidence attaches only to rows with an explicit `id`; paid evidence for an id th
 
 Classification needs an explicit success phrase for a payment (an invoice that is only due is not one); failure
 wording is read per sentence and ignores conditional sentences. A payment and a failure on the same day are ordered by
-time when the receipt carries one, otherwise the payment counts as later. One payment seen in several sources is
-matched one-to-one, so separate payments of a similar amount are never collapsed. The ntfy `dunning:<id>` alert uses
+time when the receipt carries one, otherwise the payment counts as later. Receipts of one subscription within 3 days
+merge into one charge (a plan change bills in parts); statement lines never merge, and the price check compares the
+latest charge together with the same statement's charges of the 3 days before it. The ntfy `dunning:<id>` alert uses
 collector evidence only (it does not read the journal), so a payment recorded only by hand clears the dashboard state
 but not the alert until a receipt or statement shows it.
