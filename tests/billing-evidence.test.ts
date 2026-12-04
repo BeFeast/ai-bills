@@ -206,3 +206,12 @@ describe('round 9 regressions', () => {
     expect(record.paymentMethod).toBeUndefined();
   });
 });
+
+describe('round 10 regressions', () => {
+  it('counts each part of a charge billed across a month boundary in its own month', () => {
+    const rows = [{ id: 'metered', provider: 'Fixture API', plan: 'Usage', status: 'active', kind: 'payg' }];
+    const evidence = { evidence: [{ ...ev('m', 'metered', 'paid', '2026-11-30', 60, 'USD'), paid_through: '2026-12-01', parts: [{ date: '2026-11-30', amount: 30 }, { date: '2026-12-01', amount: 30 }] }] };
+    const december = buildProductOverview(config, { subscriptions: rows, billing_evidence: evidence }, '2026-12', {}, { routing: false }, { today: '2026-12-02' });
+    expect(december.subscriptions[0].monthToDate).toEqual([{ currency: 'USD', amount: 30 }]);
+  });
+});

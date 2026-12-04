@@ -36,7 +36,7 @@ export type SubscriptionCondition =
   /** A cancelled or expired plan was charged after it ended. */
   | { kind: 'charged_while_cancelled'; chargeId: string; chargeDate: string; chargeAmount: number; currency: string };
 /** Collector billing evidence (snapshot `billing_evidence`): paid rows become charges, failed rows are dunning events. */
-export type BillingEvidence = { id: string; subscriptionId: string; status: 'paid' | 'failed'; date: string; at: string | null; paidThrough: string | null; source: string | null; amount: number | null; currency: string | null; evidence: 'receipt' | 'statement'; paymentMethod: string | null; merchant: string };
+export type BillingEvidence = { id: string; subscriptionId: string; status: 'paid' | 'failed'; date: string; at: string | null; paidThrough: string | null; source: string | null; parts: { date: string; amount: number }[] | null; amount: number | null; currency: string | null; evidence: 'receipt' | 'statement'; paymentMethod: string | null; merchant: string };
 /** A paid row from a receipt or statement that matches no merchant rule: shown to the operator, never counted. */
 export type UnknownCharge = { date: string; amount: number; currency: string; merchant: string; evidence: 'receipt' | 'statement' };
 /** Statement lines of one statement within this many days are compared with the price as a whole. */
@@ -125,7 +125,8 @@ export function parseEvidence(input: unknown, safeMethod: (value: unknown) => st
     // The time of the last part: on a day between the first part and the last one.
     const at = typeof row.at === 'string' && row.at.slice(0, 10) >= row.date && row.at.slice(0, 10) <= (paidThrough ?? row.date) && Number.isFinite(Date.parse(row.at)) ? new Date(row.at).toISOString() : null;
     const sourceTag = typeof row.source === 'string' && /^[\w-]{1,32}$/.test(row.source) ? row.source : null;
-    return [{ id: row.id, subscriptionId: row.subscription_id, status, date: row.date, at, paidThrough, source: sourceTag, amount: money(row.amount), currency: code(row.currency), evidence: source(row.evidence),
+    const parts = Array.isArray(row.parts) ? row.parts.filter((part): part is { date: string; amount: number } => Boolean(part) && typeof part === 'object' && isDay((part as Record<string, unknown>).date) && money((part as Record<string, unknown>).amount) !== null) : null;
+    return [{ id: row.id, subscriptionId: row.subscription_id, status, date: row.date, at, paidThrough, source: sourceTag, parts: parts && parts.length > 1 ? parts : null, amount: money(row.amount), currency: code(row.currency), evidence: source(row.evidence),
       paymentMethod: safeMethod(row.payment_method), merchant: label(row.merchant) }];
   });
   const unknown = list(root.unknown).flatMap((row): UnknownCharge[] => isDay(row.date) && money(row.amount) !== null && code(row.currency) && label(row.merchant) !== 'unknown'
@@ -140,6 +141,7 @@ export function evidenceCharges(evidence: BillingEvidence[], today: string): Fin
     // `observedAt` orders a payment against a failure: its time when known, else the end of its last part's day.
     amount: row.amount!, currency: row.currency!, date: row.date, observedAt: row.at && row.at.slice(0, 10) === (row.paidThrough ?? row.date) ? row.at : `${row.paidThrough ?? row.date}T23:59:59.999Z`, subscriptionId: row.subscriptionId, evidence: row.evidence,
     ...(row.paymentMethod ? { paymentMethod: row.paymentMethod } : {}),
+    ...(row.parts ? { parts: row.parts } : {}),
   }));
 }
 /**
@@ -203,7 +205,9 @@ export function lastCharge(declared: { at: string | null; amount: number | null;
 /** Month-to-date charges per currency for metered and prepaid rows; currencies are never added together. */
 export function monthToDate(charges: FinancialRecord[], month: string): { currency: string; amount: number }[] {
   const totals = new Map<string, number>();
-  for (const charge of charges) if (charge.date.startsWith(`${month}-`)) totals.set(charge.currency, (totals.get(charge.currency) ?? 0) + charge.amount);
+  // A charge billed in parts counts each part in its own month.
+  for (const charge of charges) for (const part of charge.parts ?? [{ date: charge.date, amount: charge.amount }])
+    if (part.date.startsWith(`${month}-`)) totals.set(charge.currency, (totals.get(charge.currency) ?? 0) + part.amount);
   // Rounded only to drop float noise; three-decimal currencies keep their precision.
   return [...totals].map(([currency, amount]) => ({ currency, amount: Math.round(amount * 1e6) / 1e6 }));
 }

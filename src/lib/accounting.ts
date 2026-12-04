@@ -12,7 +12,9 @@ export type ChargeEvidence = 'receipt' | 'statement' | 'billing_page';
  * a correction is a new charge whose `supersedes` names the charge it replaces; the replaced record stays stored.
  */
 export type FinancialRecord = { id: string; sourceId: string; sourceRecordId: string; accountId: string; provider: string; kind: FinancialKind; amount: number; currency: string; date: string; observedAt: string; note?: string;
-  subscriptionId?: string; paymentMethod?: string; evidence?: ChargeEvidence; supersedes?: string };
+  subscriptionId?: string; paymentMethod?: string; evidence?: ChargeEvidence; supersedes?: string;
+  /** Collector evidence only (never stored): the dated parts of a charge billed in parts. */
+  parts?: { date: string; amount: number }[] };
 export type FinancialInput = Omit<FinancialRecord, 'id' | 'observedAt'>;
 export type DeclaredAccount = { id: string; provider: string; label: string; website_url?: string; operator_note?: string; billing_mode?: 'included' | 'metered' | 'unknown'; origin?: 'external' | 'declared'; source_ids?: string[] };
 export type FinancialSource = {

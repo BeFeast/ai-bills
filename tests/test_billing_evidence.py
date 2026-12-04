@@ -33,10 +33,10 @@ RECEIPTS = '\n'.join([
     mail('t2:0', '2026-11-18', 'Code Tool <invoices@billing.codetool.example>', 'Action required: payment unsuccessful', 'Your card was declined. Amount due $60.00'),
     mail('t0:0', '2026-10-18', 'Code Tool <invoices@billing.codetool.example>', 'Your receipt from Code Tool', 'Pro+ plan\nAmount paid $60.00'),
     # Plan change on one day: the cheap plan, then the upgrade with its proration credit.
-    mail('t3:0', '2026-11-07', 'Chat <noreply@chat.example>', 'Your receipt', 'Go plan\nTotal ₪25.00'),
+    mail('t3:0', '2026-11-07', 'Chat <noreply@chat.example>', 'Your receipt', 'Go plan\nAmount paid ₪25.00'),
     mail('t4:0', '2026-11-07', 'Chat <noreply@chat.example>', 'Your receipt', 'Plus plan ₪70.00\nUnused time on Go -₪24.96\nAmount paid ₪45.04'),
     # A receipt nobody mapped.
-    mail('t5:0', '2026-11-20', 'Someone <billing@unmapped.example>', 'Receipt for your subscription', 'Total $9.00'),
+    mail('t5:0', '2026-11-20', 'Someone <billing@unmapped.example>', 'Receipt for your subscription', 'Amount paid $9.00'),
     # Not a billing email at all.
     mail('t6:0', '2026-11-21', 'Friend <a@example.com>', 'Lunch?', 'See you at 12'),
 ])
@@ -359,8 +359,8 @@ class RoundSevenTests(unittest.TestCase):
 
     def test_an_unreadable_paid_amount_never_falls_back_to_the_total(self):
         self.assertEqual(evidence.receipt_amount('Amount paid | 0.00 | Total $60.00'), (None, None))
-        # A label without any number says nothing about the amount: the receipt's total stands.
-        self.assertEqual(evidence.receipt_amount('You paid with PayPal.\nTotal $60.00'), (60.0, 'USD'))
+        # No paid line with an amount: no charge (a total alone may be an unpaid invoice).
+        self.assertEqual(evidence.receipt_amount('You paid with PayPal.\nTotal $60.00'), (None, None))
         self.assertEqual(evidence.receipt_amount('Amount paid | 0.00 | Total $60.00\nA payment of $60.00 is required.'), (None, None))
         self.assertEqual(evidence.classify('Billing', 'Your card could not be charged.'), 'failed')
 
@@ -382,14 +382,28 @@ class RoundNineTests(unittest.TestCase):
         self.assertEqual(evidence.receipt_amount('Amount paid\n$0.00 (USD)\nTotal $60.00'), (None, None))
         self.assertEqual(evidence.receipt_amount('Amount paid\n$60.00 (USD)'), (60.0, 'USD'))
 
-    def test_receipts_never_merge_across_a_month(self):
-        rows = [{'id': d, 'subscription_id': 's', 'status': 'paid', 'date': d, 'at': None, 'amount': 20.0, 'currency': 'USD', 'evidence': 'receipt'} for d in ('2026-11-30', '2026-12-01')]
-        self.assertEqual(sorted((r['date'], r['amount']) for r in evidence.merge_parts(rows)), [('2026-11-30', 20.0), ('2026-12-01', 20.0)])
+    def test_parts_keep_their_dates_and_one_payment_in_two_emails_counts_once(self):
+        parts = [{'id': d, 'subscription_id': 's', 'status': 'paid', 'date': d, 'at': None, 'amount': a, 'currency': 'USD', 'evidence': 'receipt', 'ref': None} for d, a in (('2026-11-30', 30.0), ('2026-12-01', 30.5))]
+        merged = evidence.merge_parts(parts)
+        self.assertEqual([(r['amount'], r['parts']) for r in merged], [(60.5, [{'date': '2026-11-30', 'amount': 30.0}, {'date': '2026-12-01', 'amount': 30.5}])])
+        twice = [{'id': i, 'subscription_id': 's', 'status': 'paid', 'date': '2026-11-10', 'at': None, 'amount': 60.0, 'currency': 'USD', 'evidence': 'receipt', 'ref': 'inv-1'} for i in ('a', 'b')]
+        self.assertEqual([r['amount'] for r in evidence.merge_parts(twice)], [60.0])
+        separate = [{**twice[0], 'ref': 'inv-1'}, {**twice[1], 'ref': 'inv-2'}]
+        self.assertEqual([r['amount'] for r in evidence.merge_parts(separate)], [120.0])
 
     def test_prefixed_dollars_and_apostrophe_thousands(self):
         self.assertEqual(evidence.receipt_amount('Amount paid CA$60.00'), (60.0, 'CAD'))
         self.assertEqual(evidence.receipt_amount('Amount paid CHF 1’234.56'), (1234.56, 'CHF'))
         self.assertEqual(evidence.receipt_amount('Amount paid XX$60.00'), (None, None))
+
+
+class RoundTenTests(unittest.TestCase):
+    def test_unambiguous_paid_amounts_only(self):
+        self.assertEqual(evidence.receipt_amount('Amount paid\nCA$0.00\nTotal CA$60.00'), (None, None))
+        self.assertEqual(evidence.receipt_amount('Amount paid COP$60,000'), (None, None))
+        self.assertEqual(evidence.receipt_amount('Amount paid CHF 1\u202f234.56'), (1234.56, 'CHF'))
+        self.assertEqual(evidence.receipt_amount('Amount paid $60.00\nYou paid $50.00'), (None, None))
+        self.assertEqual(evidence.receipt_amount('Total $60.00'), (None, None))
 
 
 if __name__ == '__main__':

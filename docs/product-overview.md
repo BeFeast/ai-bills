@@ -121,8 +121,10 @@ wording is read per sentence and ignores conditional sentences. A payment and a 
 time when the receipt carries one, otherwise the payment counts as later. Receipts of one subscription within 3 days
 merge into one charge (a plan change bills in parts); statement lines never merge, and the price check compares the
 latest statement line together with the same statement's lines of the 3 days before it (journal entries and receipts
-are compared one by one). A receipt whose 'amount paid' carries a number that cannot be read yields no charge, never
-the invoice total. A stored charge or saved edit whose payment method (or cancel page) an earlier version accepted is
+are compared one by one). A receipt yields a charge only when its 'paid' lines state one positive amount in a known
+currency and nothing is still due; anything ambiguous yields no charge (never the invoice total), since a missed payment
+is the safe direction. Two receipts of the same amount within a day are one payment unless they name different invoice
+numbers; a charge billed in parts keeps the dated parts, so month-to-date spend counts each in its month. A stored charge or saved edit whose payment method (or cancel page) an earlier version accepted is
 read without that field. The ntfy `dunning:<id>` alert uses
 collector evidence only (it does not read the journal), so a payment recorded only by hand clears the dashboard state
 but not the alert until a receipt or statement shows it.
