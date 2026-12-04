@@ -14,6 +14,8 @@ export async function GET() {
   if (tenant.role === 'viewer' && overview.links) overview.links.proxyManagementUrl = null;
   // A cancel page can be a signed provider link: account actions stay with members.
   if (tenant.role === 'viewer') for (const subscription of overview.subscriptions) subscription.cancelUrl = null;
+  // Unmatched statement and receipt lines are the operator's to map; a viewer gets none of them.
+  if (tenant.role === 'viewer') delete overview.unknownCharges;
   return NextResponse.json(overview, { headers });
 }
 export async function PATCH(request: Request) {

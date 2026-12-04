@@ -326,11 +326,14 @@ permissions and times out after eight seconds.
 
 ## Billing evidence (Renewals)
 
-`ai-gmail-receipts.mjs <cdp-endpoint> <account-index> <gmail-query> [max-threads]` reads billing emails from a
+`ai-gmail-receipts-refresh --config FILE --output FILE` runs the reader for every `gmail:` account of the
+renewals config (`{endpoint, account_index, query, max_threads, profile_id}`) and replaces the receipts file only
+when all accounts were read. `ai-gmail-receipts.mjs <cdp-endpoint> <account-index> <gmail-query> [max-threads] [profile-id]` reads billing emails from a
 signed-in Gmail tab of a resident CDP profile (search plus print view, read-only) and prints one JSON line per
 message. Run it on its own schedule and write the lines to the file named by `AI_BILLS_RECEIPTS_FILE`.
 
-`ai-billing-evidence --config FILE [--receipts FILE]` turns receipts and card statement CSVs into
+`ai-billing-evidence --config FILE [--receipts FILE] [--state FILE]` (`AI_BILLS_EVIDENCE_STATE` in the collector)
+keeps evidence between runs and turns receipts and card statement CSVs into
 `snapshot.billing_evidence`: paid charges and payment failures per subscription, plus unmatched recurring
 charges. `ai-bill-collect.sh` runs it when `AI_BILLS_RENEWALS_CONFIG` is set. The config is operator data and
 stays outside the repo:

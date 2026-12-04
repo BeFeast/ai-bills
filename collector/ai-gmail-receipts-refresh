@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Refresh the receipts file from every configured Gmail account (Renewals PR 2).
+
+Reads `gmail:` from the operator renewals config (outside the repo):
+    gmail: [{endpoint, account_index, query, max_threads?, profile_id?}]
+runs ai-gmail-receipts.mjs for each, one account at a time, and replaces `--output` atomically only when every
+account was read. A failed account leaves the previous file in place and exits 1; the evidence state keeps
+what earlier runs saw, so nothing is lost meanwhile.
+"""
+import argparse, os, subprocess, sys, tempfile
+from pathlib import Path
+
+import yaml
+
+READER = Path(__file__).with_name('ai-gmail-receipts.mjs')
+
+
+def refresh(config, output, run=subprocess.run):
+    accounts = [a for a in (config.get('gmail') or []) if isinstance(a, dict)]
+    if not accounts:
+        return 0
+    lines = []
+    for account in accounts:
+        args = ['node', str(READER), str(account.get('endpoint', '')), str(account.get('account_index', 0)), str(account.get('query', '')),
+                str(account.get('max_threads', 50))] + ([str(account['profile_id'])] if account.get('profile_id') else [])
+        result = run(args, capture_output=True, text=True, timeout=300)
+        if result.returncode != 0:
+            print('Gmail receipts refresh failed; previous file kept', file=sys.stderr)
+            return 1
+        lines += [line for line in result.stdout.splitlines() if line.strip()]
+    handle, temporary = tempfile.mkstemp(dir=str(Path(output).parent), prefix='.receipts-')
+    with os.fdopen(handle, 'w', encoding='utf-8') as out:
+        out.write(''.join(line + '\n' for line in lines))
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, output)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--config', required=True)
+    parser.add_argument('--output', required=True)
+    args = parser.parse_args()
+    sys.exit(refresh(yaml.safe_load(Path(args.config).read_text(encoding='utf-8')) or {}, args.output))
+
+
+if __name__ == '__main__':
+    main()

@@ -195,11 +195,11 @@ SUBSCRIPTIONS='[]'
 if [ -n "${AI_BILLS_SUBSCRIPTIONS_FILE:-}" ]; then
   SUBSCRIPTIONS=$(jq -ce 'if type == "array" then . else error("Expected subscriptions array") end' "$AI_BILLS_SUBSCRIPTIONS_FILE") || { SUBSCRIPTIONS='[]'; PROVIDERS_STATUS=error; }
 fi
-# Renewals: billing evidence from receipt emails (file written by ai-gmail-receipts.mjs on its own schedule)
+# Renewals: billing evidence from receipt emails (file written by ai-gmail-receipts-refresh on its own schedule)
 # and card statements. Operator config outside the repo maps merchants to subscriptions; unset = no evidence.
 BILLING_EVIDENCE='null'
 if [ -n "${AI_BILLS_RENEWALS_CONFIG:-}" ]; then
-  BILLING_EVIDENCE=$(uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-billing-evidence" --config "$AI_BILLS_RENEWALS_CONFIG" ${AI_BILLS_RECEIPTS_FILE:+--receipts "$AI_BILLS_RECEIPTS_FILE"}) || BILLING_EVIDENCE='{"error":"unavailable","evidence":[],"unknown":[]}'
+  BILLING_EVIDENCE=$(uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-billing-evidence" --config "$AI_BILLS_RENEWALS_CONFIG" ${AI_BILLS_RECEIPTS_FILE:+--receipts "$AI_BILLS_RECEIPTS_FILE"} ${AI_BILLS_EVIDENCE_STATE:+--state "$AI_BILLS_EVIDENCE_STATE"}) || BILLING_EVIDENCE='{"error":"unavailable","evidence":[],"unknown":[]}'
 fi
 PAYMENTS_STATUS=fresh
 PAYMENTS=$(uv run --project "$COLLECTOR_DIR" --frozen python -c "

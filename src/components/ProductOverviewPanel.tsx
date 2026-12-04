@@ -164,7 +164,9 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
 
   function editSubscription(s: ProductSubscription) {
     setSaveError('');
-    setDraft({ id: s.id, label: s.label, amount: s.amount === null ? '' : String(s.amount), currency: s.currency, period: s.period, renewsAt: s.renewsAt?.slice(0,10) || '', endsAt: s.endsAt?.slice(0,10) || '', status: s.status,
+    setDraft({ id: s.id, label: s.label, amount: s.amount === null ? '' : String(s.amount), currency: s.currency, period: s.period, renewsAt: s.renewsAt?.slice(0,10) || '', endsAt: s.endsAt?.slice(0,10) || '',
+      // A past_due derived from a failed payment is not a recorded status: editing the price must not save it.
+      status: s.statusDerived ? 'active' : s.status,
       category: s.category ?? 'ai', kind: s.kind ?? 'subscription', paymentMethod: s.paymentMethod ?? '', billingAccount: s.billingAccount ?? '', cancelUrl: s.cancelUrl ?? '',
       baseline: { category: s.category ?? 'ai', kind: s.kind ?? 'subscription', paymentMethod: s.paymentMethod, billingAccount: s.billingAccount, cancelUrl: s.cancelUrl } });
   }

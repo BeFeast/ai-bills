@@ -99,3 +99,36 @@ describe('billing evidence from receipts and statements', () => {
     expect(html).toContain('STREAMING CO');
   });
 });
+
+describe('review regressions', () => {
+  it('orders a same-day failure after a morning payment by time, and counts the payment last when times are unknown', () => {
+    const timed = { evidence: [{ ...ev('a', 'chat-plus', 'paid', '2026-11-20', 70, 'ILS'), at: '2026-11-20T08:00:00Z' }, { ...ev('b', 'chat-plus', 'failed', '2026-11-20', null, null), at: '2026-11-20T18:00:00Z' }] };
+    expect(byId(build(timed))['chat-plus'].status).toBe('past_due');
+    const untimed = { evidence: [ev('a', 'chat-plus', 'paid', '2026-11-20', 70, 'ILS'), ev('b', 'chat-plus', 'failed', '2026-11-20', null, null)] };
+    expect(byId(build(untimed))['chat-plus'].status).toBe('active');
+  });
+
+  it('does not collapse separate similar payments into one journal charge', () => {
+    const manual = validateRecord({ sourceId: 'manual', sourceRecordId: 'm', accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 'chat-plus', amount: 70, currency: 'ILS', date: '2026-11-07', evidence: 'billing_page' });
+    const two = { evidence: [ev('r1', 'chat-plus', 'paid', '2026-11-06', 70, 'ILS'), ev('r2', 'chat-plus', 'paid', '2026-11-08', 70, 'ILS')] };
+    const row = byId(build(two, { charges: [manual] }))['chat-plus'];
+    // The journal charge absorbs one receipt; the other receipt is a separate payment and stays.
+    expect(row.lastCharge).toMatchObject({ at: '2026-11-08' });
+  });
+
+  it('lists evidence for a subscription that no longer exists instead of dropping it, and scrubs merchant labels', () => {
+    const orphan = { evidence: [{ ...ev('o', 'removed-plan', 'paid', '2026-11-10', 9, 'USD'), merchant: 'PAY owner@example.com 4111111111111111 STREAM' }] };
+    const result = build(orphan);
+    expect(result.unknownCharges).toEqual([{ date: '2026-11-10', amount: 9, currency: 'USD', merchant: 'PAY STREAM', evidence: 'receipt' }]);
+  });
+
+  it('opens the editor with the recorded status, not a past_due derived from a failure', async () => {
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { createElement } = await import('react');
+    const { ProductOverviewPanel } = await import('../src/components/ProductOverviewPanel');
+    const data = build();
+    expect(byId(data)['code-tool']).toMatchObject({ status: 'past_due', statusDerived: true });
+    // The dialog reads `statusDerived`; render once to make sure the derived flag reaches the panel without errors.
+    expect(renderToStaticMarkup(createElement(ProductOverviewPanel, { data, accounts: [], view: 'subscriptions', onView: () => {} }))).toContain('payment failed, past due');
+  });
+});

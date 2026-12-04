@@ -2,11 +2,36 @@
 // {id, date, from, subject, text}, for ai-billing-evidence. Read-only: it searches and opens print views,
 // never marks, moves or sends anything. Runs in a disposable background tab of the resident CDP profile.
 //
-// Usage: node ai-gmail-receipts.mjs <cdp-endpoint> <account-index> <gmail-query> [max-threads]
+// Usage: node ai-gmail-receipts.mjs <cdp-endpoint> <account-index> <gmail-query> [max-threads] [profile-id]
 // The query comes from operator config (e.g. a newer_than window and billing words); nothing is hardcoded.
+// With AI_BILLS_BROWSER_LIFECYCLE_URL/_TOKEN and a profile id, the read holds a lease of the browser lifecycle owner
+// (the same one Zecori's quota reads use), so it never races another automatic read on the profile.
+// Any failure (lease, sign-in, a thread that cannot be read) exits non-zero with no output: a partial list is never
+// passed off as the whole mailbox.
 import { setTimeout as delay } from 'node:timers/promises';
 
 const origin = 'https://mail.google.com';
+
+async function lease(profileId) {
+  const base = process.env.AI_BILLS_BROWSER_LIFECYCLE_URL; const token = process.env.AI_BILLS_BROWSER_LIFECYCLE_TOKEN;
+  if (!base || !profileId) return null;
+  if (!token || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$/.test(profileId)) throw new Error('Incomplete browser lifecycle configuration');
+  const root = base.replace(/\/$/, '');
+  const deadline = Date.now() + 90_000;
+  for (let attempt = 0; Date.now() < deadline; attempt++) {
+    const response = await fetch(`${root}/leases`, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60_000),
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ profile_id: profileId, purpose: 'quota' }) });
+    if (response.ok) {
+      const value = await response.json();
+      if (typeof value?.lease_id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(value.lease_id)) throw new Error('Invalid lease');
+      return { release: () => fetch(`${root}/leases/${encodeURIComponent(value.lease_id)}`, { method: 'DELETE', redirect: 'error', signal: AbortSignal.timeout(15_000),
+        headers: { Authorization: `Bearer ${token}` } }).catch(() => {}) };
+    }
+    if (response.status !== 409) throw new Error('Lease refused');
+    await delay(Math.min(5000, 250 * 2 ** attempt) * (0.5 + Math.random() / 2));
+  }
+  throw new Error('Browser busy');
+}
 
 async function readReceipts(endpoint, accountIndex, query, maxThreads) {
   const base = new URL(endpoint);
@@ -48,7 +73,11 @@ async function readReceipts(endpoint, accountIndex, query, maxThreads) {
       socket.send(JSON.stringify({ id, method, params, sessionId }));
     })]);
   };
-  const evaluate = (sessionId, expression) => send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
+  const evaluate = async (sessionId, expression) => {
+    const answer = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
+    if (answer.exceptionDetails) throw new Error('Page script failed');
+    return answer;
+  };
 
   let targetId;
   try {
@@ -79,8 +108,9 @@ async function readReceipts(endpoint, accountIndex, query, maxThreads) {
       const out = [];
       for (const id of [...new Set(ids)]) {
         const url = '/mail/u/${accountIndex}/?ik=' + ${JSON.stringify(ready.ik)} + '&view=pt&search=all&th=' + id;
-        const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
-        if (!response.ok) continue;
+        // The print view may redirect within mail.google.com; any other answer fails the whole read.
+        const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', redirect: 'follow' });
+        if (!response.ok || new URL(response.url).origin !== location.origin) throw new Error('thread unreadable');
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
         // A print view holds every message of the thread; each one is a .message table.
         const messages = [...doc.querySelectorAll('.message')];
@@ -89,25 +119,36 @@ async function readReceipts(endpoint, accountIndex, query, maxThreads) {
           const header = node.querySelector('table')?.innerText || '';
           const sender = (node.querySelector('b + span, td b')?.parentElement?.innerText || header).split('\\n')[0];
           const when = (header.match(/\\w{3}, \\w{3} \\d{1,2}, \\d{4}|\\d{1,2} \\w{3} \\d{4}|\\w{3} \\d{1,2}, \\d{4}/) || [''])[0];
+          const time = (header.match(/at (\\d{1,2}:\\d{2}\\s?[AP]M)|\\b(\\d{1,2}:\\d{2})\\b/i) || []).slice(1).find(Boolean);
+          // The print view shows the profile's local time; the date is what matters, the time only orders events of one day.
           const parsed = when ? new Date(when + ' 12:00 UTC') : null;
-          out.push({ id: id + ':' + index, date: parsed && !isNaN(parsed) ? parsed.toISOString().slice(0, 10) : '',
+          const stamped = when && time ? new Date(when + ' ' + time) : null;
+          const date = parsed && !isNaN(parsed) ? parsed.toISOString().slice(0, 10) : '';
+          const at = stamped && !isNaN(stamped) && date ? date + 'T' + String(stamped.getHours()).padStart(2, '0') + ':' + String(stamped.getMinutes()).padStart(2, '0') + ':00Z' : null;
+          out.push({ id: id + ':' + index, date, at,
             from: sender.slice(0, 200), subject: subject.slice(0, 300), text: (node.innerText || '').slice(0, 6000) });
         }
       }
       return out;
     })()`);
-    return Array.isArray(result?.value) ? result.value : [];
+    if (!Array.isArray(result?.value)) throw new Error('Gmail read failed');
+    return result.value;
   } finally {
     if (targetId && socket.readyState === WebSocket.OPEN) await Promise.race([send('Target.closeTarget', { targetId }), delay(1000)]).catch(() => {});
     socket.close();
   }
 }
 
+let held = null;
 try {
-  const [endpoint, accountIndex, query, maxThreads] = process.argv.slice(2);
-  for (const message of await readReceipts(endpoint, accountIndex, query, maxThreads)) console.log(JSON.stringify(message));
+  const [endpoint, accountIndex, query, maxThreads, profileId] = process.argv.slice(2);
+  held = await lease(profileId);
+  const messages = await readReceipts(endpoint, accountIndex, query, maxThreads);
+  process.stdout.write(messages.map(message => JSON.stringify(message) + '\n').join(''));
 } catch {
   // CDP and mailbox errors can carry private data. Emit only a fixed diagnostic.
   console.error('Gmail receipts unavailable');
   process.exitCode = 1;
+} finally {
+  await held?.release();
 }

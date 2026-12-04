@@ -222,9 +222,15 @@ def billing_conditions(snapshot, today):
         if not isinstance(sub, dict) or not sub.get("id") or sub["id"] not in by_sub:
             continue
         rows = by_sub[sub["id"]]; label = sub.get("label") or sub.get("provider") or sub["id"]
-        paid = sorted(r["date"][:10] for r in rows if r.get("status") == "paid")
-        last_paid = paid[-1] if paid else ""
-        failed = sorted(r["date"][:10] for r in rows if r.get("status") == "failed" and r["date"][:10] > last_paid)
+        # Same rules as the app: a paid row needs an amount; events order by time when known, and on a day with an
+        # unknown order the payment counts as the later event.
+        def moment(r, paid_row):
+            at = r.get("at")
+            return at if isinstance(at, str) and at[:10] == r["date"][:10] else r["date"][:10] + ("T23:59:59" if paid_row else "T00:00:00")
+        paid_rows = [r for r in rows if r.get("status") == "paid" and isinstance(r.get("amount"), (int, float)) and r["amount"] > 0]
+        paid = sorted(r["date"][:10] for r in paid_rows)
+        last_paid = max((moment(r, True) for r in paid_rows), default="")
+        failed = sorted(r["date"][:10] for r in rows if r.get("status") == "failed" and moment(r, False) > last_paid)
         if sub.get("status") in (None, "active", "past_due"):
             out.append(condition(f"dunning:{sub['id']}", "P4", "bad" if failed else "ok",
                                  f"{label}: payment failed {failed[0]}" if failed else f"{label}: payments in order",

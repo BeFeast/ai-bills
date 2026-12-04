@@ -109,4 +109,12 @@ Each subscription gets derived fields that are never written back:
 - `unknownCharges` lists unmatched recurring charges for the operator; they are never counted.
 
 Collector charges are kept out of the accounting totals (`paymentsUsd`, `chargesUsd`), which stay journal-only.
-Evidence attaches only to rows with an explicit `id`.
+Evidence attaches only to rows with an explicit `id`; paid evidence for an id that matches no such row is listed in
+`unknownCharges` instead of being dropped. Viewers do not get `unknownCharges`.
+
+Classification needs an explicit success phrase for a payment (an invoice that is only due is not one); failure
+wording is read per sentence and ignores conditional sentences. A payment and a failure on the same day are ordered by
+time when the receipt carries one, otherwise the payment counts as later. One payment seen in several sources is
+matched one-to-one, so separate payments of a similar amount are never collapsed. The ntfy `dunning:<id>` alert uses
+collector evidence only (it does not read the journal), so a payment recorded only by hand clears the dashboard state
+but not the alert until a receipt or statement shows it.

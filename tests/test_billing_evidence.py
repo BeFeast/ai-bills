@@ -108,5 +108,84 @@ class BillingEvidenceTests(unittest.TestCase):
         self.assertEqual(conditions['charged-cancelled:music-app']['state'], 'bad')
 
 
+class ReviewRegressionTests(unittest.TestCase):
+    def test_amounts_and_currencies(self):
+        cases = {'Amount paid $1234.56': (1234.56, 'USD'), 'Total paid 142.00 ₪': (142.0, 'ILS'), 'Amount paid €14,99': (14.99, 'EUR'),
+                 'Amount paid CAD $45.00': (45.0, 'CAD'), 'Total charged USD 1,234.50': (1234.5, 'USD'), 'Amount paid 1.234,56 €': (1234.56, 'EUR'),
+                 'Amount paid KWD 1.534': (1.534, 'KWD'), 'Amount paid $60.00 for 5 seats': (60.0, 'USD')}
+        for text, expected in cases.items():
+            self.assertEqual(evidence.receipt_amount(text), expected, text)
+
+    def test_classification_needs_explicit_success_and_reads_failures_per_sentence(self):
+        self.assertIsNone(evidence.classify('Invoice due', 'Total due $60.00. Pay now.'))
+        self.assertEqual(evidence.classify('Payment unsuccessful', 'Update your card to keep your plan.'), 'failed')
+        self.assertEqual(evidence.classify('Your receipt', 'Amount paid $60.00. If your payment failed, update your card.'), 'paid')
+        # A retry that succeeded inside a thread whose first subject was the failure.
+        self.assertEqual(evidence.classify('Your payment failed', 'Payment successful. Amount paid $60.00'), 'paid')
+
+    def test_statement_credits_and_duplicate_globs_and_recurring_across_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            one, two = Path(directory) / 'a.csv', Path(directory) / 'b.csv'
+            one.write_text('date,merchant,amount\n2026-10-05,STREAMING CO,30.00\n2026-10-06,MUSICAPP,(60.00)\n2026-10-07,MUSICAPP,60.00\n')
+            two.write_text('date,merchant,amount\n2026-11-05,STREAMING CO,30.00\n')
+            spec = {'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD'}
+            config = {'merchants': [{'subscription_id': 'music-app', 'descriptor': 'MUSICAPP'}],
+                      'statements': [{**spec, 'path': str(Path(directory) / '*.csv')}, {**spec, 'path': str(one)}]}
+            result = evidence.collect(config, '', TODAY)
+            self.assertEqual([(r['date'], r['amount']) for r in result['evidence']], [('2026-10-07', 60.0)])
+            self.assertEqual(sorted(r['date'] for r in result['unknown']), ['2026-10-05', '2026-11-05'])
+
+    def test_merging_is_anchored_to_the_first_part(self):
+        rows = [{'id': d, 'subscription_id': 's', 'status': 'paid', 'date': d, 'at': None, 'amount': 10.0, 'currency': 'USD', 'evidence': 'receipt'}
+                for d in ('2026-11-24', '2026-11-26', '2026-11-29')]
+        self.assertEqual(sorted(r['amount'] for r in evidence.merge_parts(rows)), [10.0, 20.0])
+
+    def test_private_fields_never_reach_the_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 's.csv'
+            path.write_text('date,merchant,amount\n2026-10-05,PAY owner@example.com REF 4111111111111111,30.00\n2026-11-05,PAY owner@example.com REF 4111111111111111,30.00\n')
+            config = {'merchants': [{'subscription_id': 'x', 'from': 'billing', 'payment_method': 'Card 4111 1111 1111 1111'}],
+                      'statements': [{'path': str(path), 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD'}]}
+            result = evidence.collect(config, mail('m', '2026-11-20', 'X <a@billing.example>', 'Your receipt', 'Amount paid $5.00'), TODAY)
+            dumped = json.dumps(result)
+            for private in ('owner@', '4111', 'a@billing'):
+                self.assertNotIn(private, dumped)
+            self.assertIsNone(result['evidence'][0]['payment_method'])
+
+    def test_state_keeps_a_failure_after_it_leaves_the_mailbox_window_and_merges_parts_across_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = str(Path(directory) / 'state.json')
+            config = {'merchants': MERCHANTS}
+            evidence.collect(config, RECEIPTS, TODAY, state)
+            later = evidence.collect(config, '', TODAY, state)
+            self.assertEqual([r['date'] for r in later['evidence'] if r['subscription_id'] == 'code-tool' and r['status'] == 'failed'], ['2026-11-16', '2026-11-18'])
+            self.assertEqual([r['amount'] for r in later['evidence'] if r['subscription_id'] == 'chat-plus'], [70.04])
+
+    def test_alerts_ignore_paid_rows_without_amount_and_order_same_day_rows_by_time(self):
+        rows = [{'subscription_id': 'a', 'status': 'paid', 'date': '2026-11-20', 'amount': None, 'currency': None},
+                {'subscription_id': 'a', 'status': 'failed', 'date': '2026-11-20', 'at': '2026-11-20T18:00:00Z'},
+                {'subscription_id': 'b', 'status': 'paid', 'date': '2026-11-20', 'at': '2026-11-20T08:00:00Z', 'amount': 5, 'currency': 'USD'},
+                {'subscription_id': 'b', 'status': 'failed', 'date': '2026-11-20', 'at': '2026-11-20T18:00:00Z'}]
+        snapshot = {'billing_evidence': {'evidence': rows}, 'subscriptions': [{'id': 'a', 'status': 'active'}, {'id': 'b', 'status': 'active'}]}
+        conditions = {c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}
+        self.assertEqual(conditions, {'dunning:a': 'bad', 'dunning:b': 'bad'})
+
+
+class GmailRefreshTests(unittest.TestCase):
+    def test_replaces_the_file_only_when_every_account_was_read(self):
+        refresh = load('ai-gmail-receipts-refresh')
+        config = {'gmail': [{'endpoint': 'http://cdp.example:1', 'account_index': 0, 'query': 'receipt', 'profile_id': 'one'}, {'endpoint': 'http://cdp.example:2', 'account_index': 0, 'query': 'receipt'}]}
+        ok = lambda code, out='': type('R', (), {'returncode': code, 'stdout': out})()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'receipts.jsonl'
+            output.write_text('old\n')
+            calls = []
+            self.assertEqual(refresh.refresh(config, str(output), run=lambda args, **_: (calls.append(args), ok(0, '{"id":"a"}\n'))[1] if len(calls) < 1 else (calls.append(args), ok(1))[1]), 1)
+            self.assertEqual(output.read_text(), 'old\n')
+            self.assertEqual(calls[0][-1], 'one')
+            self.assertEqual(refresh.refresh(config, str(output), run=lambda args, **_: ok(0, '{"id":"%s"}\n' % args[2][-1])), 0)
+            self.assertEqual(output.read_text(), '{"id":"1"}\n{"id":"2"}\n')
+
+
 if __name__ == '__main__':
     unittest.main()

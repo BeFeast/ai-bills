@@ -142,6 +142,12 @@ function recentUsage(ledger: Row, snapshot: Row): OverviewRecentUsage | undefine
  * applied. Older edits (price, dates, other statuses) keep their previous behaviour.
  */
 const withoutRenewalFields = (override: SubscriptionOverride): SubscriptionOverride => Object.fromEntries(Object.entries(override).filter(([field, value]) => !(SUBSCRIPTION_BILLING_FIELDS as readonly string[]).includes(field) && !(field === 'status' && value === 'past_due'))) as SubscriptionOverride;
+/** Paid evidence whose rule names a subscription that no longer exists (or has no stable id): listed, not dropped. */
+function orphanEvidence(evidence: ReturnType<typeof parseEvidence>['evidence'], subscriptions: ProductSubscription[], today: string): UnknownCharge[] {
+  const known = new Set(subscriptions.filter(value => value.stableId).map(value => value.id));
+  return evidence.filter(row => row.status === 'paid' && row.date <= today && !known.has(row.subscriptionId))
+    .map(row => ({ date: row.date, amount: row.amount!, currency: row.currency!, merchant: row.merchant, evidence: row.evidence }));
+}
 /** Product projection: subscriptions are commercial plans, never credential rows. */
 /** `charges` are the tenant's journal records (other kinds are ignored); `today` is the tenant-local date the renewals are judged against. */
 export type RenewalInput = { charges?: FinancialRecord[]; today?: string };
@@ -203,7 +209,7 @@ export function buildProductOverview(config: AppConfig, input: unknown, month = 
       estimatedApiEquivalentUsd: number(current.estimated_api_equivalent_usd), estimated,
       tokens: number(current.tokens_total), requests: number(current.requests), byClient: groups(current.by_client), byProject: groups(current.by_project), byModel: groups(current.by_model), byAccount: groups(current.by_account, true), unpriced,
       reconciliation: { status: text(reconciliation.status) || 'unknown', confirmedTokens: number(reconciliation.confirmed_tokens), confirmedRequests: number(reconciliation.confirmed_requests), nativeObservations: number(reconciliation.unreconciled_native_observations) },
-      observedAt: Object.keys(current).length ? date(ledger.generated) || date(snapshot.generated) : null, last24h: recentUsage(ledger, snapshot) }, features, unknownCharges: billing.unknown };
+      observedAt: Object.keys(current).length ? date(ledger.generated) || date(snapshot.generated) : null, last24h: recentUsage(ledger, snapshot) }, features, unknownCharges: [...billing.unknown, ...orphanEvidence(billing.evidence, unique, today)] };
 }
 export async function productOverview(config: AppConfig = loadConfig(), scope?: Scope): Promise<ProductOverview> {
   // Explicit plans remain useful while usage is unavailable: an unreadable snapshot is an empty one here.
