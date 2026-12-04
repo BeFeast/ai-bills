@@ -370,5 +370,30 @@ class RoundFifteenTests(unittest.TestCase):
         self.assertEqual(self.rows('date,merchant,amount\n2026-11-11,MUSICAPP,1,234.56\n2026-11-12,MUSICAPP\n', currency='USD'), [])
 
 
+class RoundSixteenTests(unittest.TestCase):
+    def spec(self, path, **extra):
+        return {'path': str(path), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD', **extra}
+
+    def test_a_later_export_is_authoritative_for_its_dates_without_references(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'a.csv').write_text('date,merchant,amount\n2026-10-10,MUSICAPP,60.00\n2026-11-10,MUSICAPP,60.00\n')
+            Path(directory, 'b.csv').write_text('date,merchant,amount\n2026-11-01,COFFEE,3.00\n2026-11-10,MUSICAPP,65.00\n')
+            rows = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [self.spec(Path(directory) / '*.csv')]}, '', TODAY)['evidence']
+            self.assertEqual([(r['date'], r['amount']) for r in rows], [('2026-10-10', 60.0), ('2026-11-10', 65.0)])
+            Path(directory, 'b.csv').write_text('date,merchant,amount\n2026-11-01,COFFEE,3.00\n2026-11-12,COFFEE,3.00\n')
+            rows = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [self.spec(Path(directory) / '*.csv')]}, '', TODAY)['evidence']
+            self.assertEqual([(r['date'], r['amount']) for r in rows], [('2026-10-10', 60.0)])
+
+    def test_a_quoting_error_fails_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 's.csv'); path.write_text('date,merchant,amount\n2026-11-10,MUSICAPP,"12.34"56\n')
+            result = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [self.spec(path, decimal='.')]}, '', TODAY)
+            self.assertEqual((result['evidence'], result.get('unreadable_statements')), ([], 1))
+
+    def test_statement_coverage_is_reported(self):
+        result = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}, {'subscription_id': 'n', 'from': 'x'}]}, '', TODAY)
+        self.assertEqual(result['statement_subscriptions'], ['m'])
+
+
 if __name__ == '__main__':
     unittest.main()

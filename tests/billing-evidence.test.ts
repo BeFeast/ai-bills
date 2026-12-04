@@ -240,3 +240,13 @@ describe('round 14 regressions', () => {
     expect(byId(build(midnight))['chat-plus'].status).toBe('past_due');
   });
 });
+
+describe('statement coverage', () => {
+  it('a subscription read from a statement never falls back to an older journal entry', () => {
+    const journal = validateRecord({ sourceId: 'manual', sourceRecordId: 'j', accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 'chat-plus', amount: 70, currency: 'ILS', date: '2026-11-10', evidence: 'statement' });
+    const covered = { evidence: [ev('f', 'chat-plus', 'failed', '2026-11-09', null, null)], statement_subscriptions: ['chat-plus'] };
+    expect(byId(build(covered, { charges: [journal] }))['chat-plus'].status).toBe('past_due');
+    const uncovered = { evidence: [ev('f', 'chat-plus', 'failed', '2026-11-09', null, null)] };
+    expect(byId(build(uncovered, { charges: [journal] }))['chat-plus'].status).toBe('active');
+  });
+});

@@ -183,7 +183,7 @@ export function buildProductOverview(config: AppConfig, input: unknown, month = 
   const fromEvidence = chargesBySubscription(evidenceCharges(billing.evidence, today), today);
   for (const value of unique) {
     // Charges link by id; a position-derived id is not stable enough to carry them.
-    const own = value.stableId ? chargesFromOneSource([...charges.get(value.id) ?? [], ...fromEvidence.get(value.id) ?? []]) : [];
+    const own = value.stableId ? chargesFromOneSource([...charges.get(value.id) ?? [], ...fromEvidence.get(value.id) ?? []], billing.covered.has(value.id)) : [];
     const failures = value.stableId ? billing.evidence.filter(row => row.subscriptionId === value.id && row.status === 'failed') : [];
     const dunning = paymentFailure(failures, own, today);
     // A failed payment with no later success makes an active plan past due (the provider is retrying).

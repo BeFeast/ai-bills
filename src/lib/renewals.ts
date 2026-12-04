@@ -111,7 +111,7 @@ const label = (value: unknown): string => {
   const clean = ((unaddressed.match(/\p{Nd}/gu) ?? []).length > 4 ? unaddressed.replace(/\S*\p{Nd}\S*/gu, '') : unaddressed).replace(/\s+/g, ' ').trim().slice(0, 40);
   return clean || 'unknown';
 };
-export function parseEvidence(input: unknown, safeMethod: (value: unknown) => string | null): { evidence: BillingEvidence[]; unknown: UnknownCharge[] } {
+export function parseEvidence(input: unknown, safeMethod: (value: unknown) => string | null): { evidence: BillingEvidence[]; unknown: UnknownCharge[]; covered: Set<string> } {
   const root = input && typeof input === 'object' ? input as Record<string, unknown> : {};
   const list = (value: unknown) => Array.isArray(value) ? value.filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === 'object') : [];
   const money = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value > 0 && value < 1e7 ? value : null;
@@ -132,14 +132,16 @@ export function parseEvidence(input: unknown, safeMethod: (value: unknown) => st
   });
   const unknown = list(root.unknown).flatMap((row): UnknownCharge[] => row.evidence === 'statement' && isDay(row.date) && money(row.amount) !== null && code(row.currency) && label(row.merchant) !== 'unknown'
     ? [{ date: row.date, amount: money(row.amount)!, currency: code(row.currency)!, merchant: label(row.merchant), evidence: source(row.evidence) }] : []);
-  return { evidence, unknown };
+  const covered = new Set(Array.isArray(root.statement_subscriptions) ? root.statement_subscriptions.filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 200) : []);
+  return { evidence, unknown, covered };
 }
 /** Paid evidence as charge records (never stored; derived on read from the latest snapshot). */
 export function evidenceCharges(evidence: BillingEvidence[], today: string): FinancialRecord[] {
   return evidence.filter(row => row.status === 'paid' && row.date <= today).map(row => ({
-    // The source id names the evidence source (receipts, or one statement): parts are only ever summed within it.
+    // The source id names the statement the line came from: split parts are only ever compared within one statement.
     id: `evidence-${row.id}`, sourceId: `collector-${row.evidence}${row.source ? `:${row.source}` : ''}`, sourceRecordId: row.id, accountId: 'collector', provider: 'collector', kind: 'charge',
-    // `observedAt` orders a payment against a failure: its time when known, else the end of its last part's day.
+    // `observedAt` orders a payment against a failure: its time when known, else the start of its day (a failure that
+    // day stays open).
     amount: row.amount!, currency: row.currency!, date: row.date, observedAt: row.at && row.at.slice(0, 10) === (row.paidThrough ?? row.date) ? row.at : `${row.paidThrough ?? row.date}T00:00:00.000Z`, subscriptionId: row.subscriptionId, evidence: row.evidence,
     ...(row.paymentMethod ? { paymentMethod: row.paymentMethod } : {}),
     ...(row.parts ? { parts: row.parts } : {}),
@@ -150,9 +152,11 @@ export function evidenceCharges(evidence: BillingEvidence[], today: string): Fin
  * rules read receipts or a statement, never both), otherwise the operator's journal. The two are never mixed, so no
  * payment can be counted from both and nothing has to be matched. Journal charges still count in the accounting totals.
  */
-export function chargesFromOneSource(charges: FinancialRecord[]): FinancialRecord[] {
+export function chargesFromOneSource(charges: FinancialRecord[], statementCovered = false): FinancialRecord[] {
+  // A subscription the collector reads from a statement takes its charges from the statement alone, even when it holds no
+  // line now (a void, a corrected export): an older journal entry never stands in for it.
   const evidence = charges.filter(row => row.id.startsWith('evidence-'));
-  return (evidence.length ? evidence : charges).slice().sort((a, b) => a.date.localeCompare(b.date) || a.observedAt.localeCompare(b.observedAt));
+  return (evidence.length || statementCovered ? evidence : charges).slice().sort((a, b) => a.date.localeCompare(b.date) || a.observedAt.localeCompare(b.observedAt));
 }
 /** When an event happened, for ordering a payment against a failure: its time when known, else the start of its day for a
  * payment and the end of its day for a failure: on a day with an unknown order the failure counts as later. */

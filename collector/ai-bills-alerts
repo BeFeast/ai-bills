@@ -230,7 +230,6 @@ def billing_conditions(snapshot, today):
             # Without a time a payment counts from the start of its day and a failure until its end, and a tie keeps the
             # failure open (same rule as the app): a payment of unknown order never closes a failure of the same day.
             return at[:19] if isinstance(at, str) and at[:10] >= r["date"][:10] and (not paid_row or at[:10] == day) else day + ("T00:00:00" if paid_row else "T23:59:59")
-        # Each subscription's paid evidence comes from one source (receipts or a statement), so nothing is deduplicated here.
         # Payments come only from card statements (same rule as the app); a paid row from an email is ignored.
         paid_rows = [r for r in rows if r.get("status") == "paid" and r.get("evidence") == "statement" and isinstance(r.get("amount"), (int, float)) and r["amount"] > 0]
         paid = sorted(r["date"][:10] for r in paid_rows)
