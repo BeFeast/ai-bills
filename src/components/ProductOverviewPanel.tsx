@@ -73,6 +73,9 @@ function spendAmount(c: OverviewUsageGroup, amount: number | null): string {
   return amount ? `≥ ${fmtMoney(amount)}` : 'API price unknown';
 }
 
+const unknownColumns: Column<'merchant' | 'date' | 'amount' | 'source'>[] = [
+  { key: 'merchant', label: 'Merchant' }, { key: 'date', label: 'Date' }, { key: 'amount', label: 'Amount' }, { key: 'source', label: 'Seen in' },
+];
 const meteredColumns: Column<'sub' | 'kind' | 'spend' | 'access'>[] = [
   { key: 'sub', label: 'Account' }, { key: 'kind', label: 'Billing' }, { key: 'spend', label: 'Charged this month' }, { key: 'access', label: 'Access' },
 ];
@@ -137,7 +140,7 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
   function subscriptionCell(s: ProductSubscription, column: Column<typeof subscriptionColumns[number]['key']>): ReactNode {
     switch (column.key) {
       // A recorded service period that is over contradicts an `active` status: say so instead of counting the plan as current.
-      case 'sub': return <div className="identity"><ProviderIcon provider={s.provider} /><Cell main={s.label} sub={`${s.provider}${s.category === 'infrastructure' ? ' · infrastructure' : ''}${s.status === 'cancelled' || s.status === 'expired' ? ` · ${s.status}` : s.status === 'past_due' ? ' · payment past due' : s.status !== 'active' ? ' · status unverified' : endedButActive(s) ? ' · ended, still marked active' : ''}${s.billingAccount && s.billingAccount !== s.label ? ` · billed to ${s.billingAccount}` : ''}`} /></div>;
+      case 'sub': return <div className="identity"><ProviderIcon provider={s.provider} /><Cell main={<>{s.label}{conditionPills(s)}</>} sub={`${s.provider}${s.category === 'infrastructure' ? ' · infrastructure' : ''}${s.status === 'cancelled' || s.status === 'expired' ? ` · ${s.status}` : s.status === 'past_due' ? (s.statusDerived ? ' · payment failed, past due' : ' · payment past due') : s.status !== 'active' ? ' · status unverified' : endedButActive(s) ? ' · ended, still marked active' : ''}${s.billingAccount && s.billingAccount !== s.label ? ` · billed to ${s.billingAccount}` : ''}`} /></div>;
       // The provider's own usage endpoint outranks the inventory text: show what it reports and what was recorded.
       case 'plan': { const drift = planDrift(s, accounts); return drift ? <Cell main={drift.plan} sub={`reported by the provider · recorded as ${drift.declared}`} /> : s.plan || 'Plan not recorded'; }
       case 'cost': {
@@ -148,6 +151,15 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
       case 'renew': return renewalCell(s);
       case 'access': return <AccountBrowserAccess subscription={s}>{s.cancelUrl && !readOnly && view === 'subscriptions' ? <ButtonLink variant="ghost" size="sm" href={s.cancelUrl} target="_blank" rel="noreferrer" aria-label={`Cancel page for ${s.label}`}>Cancel page ↗</ButtonLink> : null}{!readOnly && view === 'subscriptions' ? <Button variant="ghost" size="sm" aria-label={`Edit ${s.label} subscription`} onClick={() => editSubscription(s)}>Edit</Button> : null}</AccountBrowserAccess>;
     }
+  }
+
+  /** Dunning and charges after cancellation, next to the plan name. Price changes stay in the cost column. */
+  function conditionPills(s: ProductSubscription): ReactNode {
+    return (s.conditions ?? []).map(condition => condition.kind === 'payment_failed'
+      ? <span key="failed"> <Pill tone="bad" title={`Last failed attempt ${date(condition.lastFailureAt)}`}>payment failed {date(condition.since)}</Pill></span>
+      : condition.kind === 'charged_while_cancelled'
+        ? <span key="cancelled"> <Pill tone="bad" title={`${money(condition.chargeAmount, condition.currency)} on ${date(condition.chargeDate)}`}>charged after cancellation</Pill></span>
+        : null);
   }
 
   function editSubscription(s: ProductSubscription) {
@@ -198,6 +210,11 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
     {view === 'overview' || view === 'subscriptions' ? <Card id="subscriptions" title="Subscriptions" subtitle="What you pay, when it renews, and where to manage it." actions={view === 'overview' ? <Button variant="secondary" size="sm" onClick={() => onView('subscriptions')}>All plans →</Button> : null}>
       <Table className="subs-table" columns={subscriptionColumns} rows={shownSubscriptions} rowKey={s => s.id} renderCell={subscriptionCell} empty="No subscriptions recorded yet." />
       {view === 'overview' && subscriptions.length > 4 ? <p style={{ marginTop: 12 }}><button type="button" className="text-link" onClick={() => onView('subscriptions')}>Show all {subscriptions.length} plan entries →</button></p> : null}
+    </Card> : null}
+
+    {view === 'subscriptions' && data.unknownCharges?.length ? <Card id="unknown-charges" title="Unmatched recurring charges" subtitle="Seen in receipts or card statements but not linked to any subscription. Not counted anywhere until a merchant rule maps them.">
+      <Table className="subs-table" columns={unknownColumns} rows={data.unknownCharges} rowKey={row => `${row.merchant}-${row.date}-${row.amount}`} renderCell={(row, column) =>
+        column.key === 'merchant' ? row.merchant : column.key === 'date' ? date(row.date) : column.key === 'amount' ? <span className="tabular">{money(row.amount, row.currency)}</span> : row.evidence === 'statement' ? 'Card statement' : 'Receipt email'} />
     </Card> : null}
 
     {view === 'subscriptions' && metered.length ? <Card id="metered" title="Pay-as-you-go and prepaid" subtitle="No fixed price: not included in the monthly subscription cost. Charges this month come from recorded charges.">

@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Turn receipt emails and card statements into billing evidence for the snapshot (Renewals PR 2).
+
+Inputs are local files only; this never reads a mailbox or a bank itself.
+- `--receipts FILE`: JSON lines {id, date, from, subject, text} (written by ai-gmail-receipts.mjs).
+- `--config FILE`: operator YAML/JSON, kept outside the repo:
+    merchants:   [{subscription_id, from?: regex, subject?: regex, descriptor?: regex, payment_method?}]
+    statements:  [{path: glob, date_column, merchant_column, amount_column, currency_column?, currency?,
+                   date_format: iso|dmy|mdy, payment_method?}]
+- `--today YYYY-MM-DD` (tests only).
+
+Output JSON: {observedAt, evidence: [...], unknown: [...]}. Each evidence row:
+    {id, subscription_id, status: paid|failed, date, amount|null, currency|null, evidence: receipt|statement,
+     merchant, payment_method|null}
+`unknown` lists paid rows that match no merchant rule: they are shown to the operator, never added as charges.
+Ids are digests of the source facts, so a re-run yields the same ids. No email address, message id or card
+number leaves this script: ids are hashes, payment methods come from operator config.
+"""
+import argparse, csv, glob, hashlib, json, re, sys
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import yaml
+
+FAILED = re.compile(r"payment (?:has )?failed|could not be processed|couldn.t process|was unsuccessful|unsuccessful payment|payment (?:was )?declined|card (?:was )?declined|unable to (?:charge|process)", re.I)
+RECEIPT = re.compile(r"receipt|invoice|payment (?:received|confirmation|successful)|your (?:order|subscription)|renew|charged|billing", re.I)
+SYMBOLS = {'$': 'USD', '₪': 'ILS', '€': 'EUR', '£': 'GBP'}
+CODES = ('USD', 'ILS', 'EUR', 'GBP', 'NIS')
+MONEY = re.compile(r"(?P<neg>[-−])?\s*(?:(?P<sym>[$₪€£])\s?(?P<a>\d{1,3}(?:[,\s]\d{3})*(?:\.\d{1,3})?|\d+(?:\.\d{1,3})?)|(?P<b>\d{1,3}(?:[,\s]\d{3})*(?:\.\d{1,3})?|\d+(?:\.\d{1,3})?)\s?(?P<sym2>[₪€]|USD|ILS|EUR|GBP|NIS)\b|(?P<code>USD|ILS|EUR|GBP|NIS)\s?(?P<c>\d{1,3}(?:[,\s]\d{3})*(?:\.\d{1,3})?|\d+(?:\.\d{1,3})?))")
+TOTAL = re.compile(r"amount paid|total(?: due| charged| paid)?|amount charged|you(?:'ve| have)? paid|charged|payment of|amount", re.I)
+MERGE_DAYS = 3
+
+
+def digest(*parts):
+    return hashlib.sha256('\0'.join(str(p) for p in parts).encode()).hexdigest()[:24]
+
+
+def currency(symbol):
+    code = SYMBOLS.get(symbol, symbol)
+    return 'ILS' if code == 'NIS' else code
+
+
+def amounts(text):
+    """(amount, currency) pairs in reading order; negative for credits."""
+    out = []
+    for m in MONEY.finditer(text or ''):
+        raw = m.group('a') or m.group('b') or m.group('c')
+        sym = m.group('sym') or m.group('sym2') or m.group('code')
+        try:
+            value = float(re.sub(r'[,\s]', '', raw))
+        except ValueError:
+            continue
+        out.append((-value if m.group('neg') else value, currency(sym), m.start()))
+    return out
+
+
+def receipt_amount(text):
+    """The charged total: the amount on a 'total / amount paid' line, else the last positive amount."""
+    lines = (text or '').splitlines()
+    for line in reversed(lines):
+        if TOTAL.search(line):
+            found = [a for a in amounts(line) if a[0] > 0]
+            if found:
+                return found[-1][:2]
+    found = [a for a in amounts(text) if a[0] > 0]
+    return found[-1][:2] if found else (None, None)
+
+
+def parse_date(value, fmt='iso'):
+    value = (value or '').strip()
+    try:
+        if fmt == 'iso' or re.match(r'^\d{4}-\d{2}-\d{2}', value):
+            return date.fromisoformat(value[:10])
+        parts = re.split(r'[/.\-]', value)
+        if len(parts) != 3:
+            return None
+        d, m, y = (parts if fmt == 'dmy' else (parts[1], parts[0], parts[2]))
+        year = int(y) + (2000 if len(y) == 2 else 0)
+        return date(year, int(m), int(d))
+    except (ValueError, TypeError):
+        return None
+
+
+def rule_matches(rule, sender='', subject='', descriptor=''):
+    checks = [(rule.get('from'), sender), (rule.get('subject'), subject), (rule.get('descriptor'), descriptor)]
+    used = [(pattern, value) for pattern, value in checks if pattern]
+    return bool(used) and all(re.search(pattern, value or '', re.I) for pattern, value in used)
+
+
+def match(merchants, **fields):
+    for rule in merchants:
+        if isinstance(rule, dict) and rule.get('subscription_id') and rule_matches(rule, **fields):
+            return rule
+    return None
+
+
+def merchant_label(sender, descriptor=''):
+    """A coarse merchant name for the unknown list: the sender's domain or the statement descriptor, never an address."""
+    domain = re.search(r'@([\w.-]+)', sender or '')
+    return (domain.group(1) if domain else descriptor or sender or 'unknown')[:80]
+
+
+def from_receipts(lines, merchants, today):
+    evidence, unknown = [], []
+    for line in lines:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict):
+            continue
+        day = parse_date(str(message.get('date', '')))
+        if day is None or day > today:
+            continue
+        sender, subject, text = str(message.get('from', '')), str(message.get('subject', '')), str(message.get('text', ''))
+        failed = bool(FAILED.search(subject) or FAILED.search(text[:2000]))
+        if not failed and not RECEIPT.search(subject):
+            continue
+        amount, code = receipt_amount(text)
+        rule = match(merchants, sender=sender, subject=subject)
+        row = {'id': digest('receipt', message.get('id', ''), day, subject), 'status': 'failed' if failed else 'paid', 'date': day.isoformat(),
+               'amount': amount, 'currency': code, 'evidence': 'receipt', 'merchant': merchant_label(sender)}
+        if rule:
+            evidence.append({**row, 'subscription_id': rule['subscription_id'], 'payment_method': rule.get('payment_method')})
+        elif not failed and amount is not None:
+            unknown.append(row)
+    return evidence, unknown
+
+
+def from_statement(path, spec, merchants, today):
+    evidence, unknown = [], []
+    with open(path, newline='', encoding='utf-8-sig') as handle:
+        for index, row in enumerate(csv.DictReader(handle)):
+            day = parse_date(row.get(spec.get('date_column', 'date'), ''), spec.get('date_format', 'iso'))
+            descriptor = (row.get(spec.get('merchant_column', 'merchant')) or '').strip()
+            try:
+                amount = float(re.sub(r'[^\d.\-]', '', row.get(spec.get('amount_column', 'amount')) or ''))
+            except ValueError:
+                continue
+            if day is None or day > today or not descriptor or amount <= 0:
+                continue
+            code = (row.get(spec['currency_column']) if spec.get('currency_column') else None) or spec.get('currency') or 'USD'
+            code = currency(code.strip().upper()) if code.strip().upper() in CODES else currency(code.strip())
+            base = {'id': digest('statement', Path(path).name, index, day, descriptor, amount), 'status': 'paid', 'date': day.isoformat(),
+                    'amount': amount, 'currency': code, 'evidence': 'statement', 'merchant': descriptor[:80]}
+            rule = match(merchants, descriptor=descriptor)
+            if rule:
+                evidence.append({**base, 'subscription_id': rule['subscription_id'], 'payment_method': rule.get('payment_method') or spec.get('payment_method')})
+            else:
+                unknown.append(base)
+    return evidence, recurring(unknown)
+
+
+def recurring(rows):
+    """Statement lines without a rule are listed only when the same descriptor repeats about monthly."""
+    by_merchant = {}
+    for row in rows:
+        by_merchant.setdefault(row['merchant'].lower(), []).append(row)
+    out = []
+    for group in by_merchant.values():
+        days = sorted(date.fromisoformat(row['date']) for row in group)
+        if any(25 <= (b - a).days <= 35 for a, b in zip(days, days[1:])):
+            out.extend(group)
+    return out
+
+
+def merge_proration(rows):
+    """Paid rows of one subscription and source within MERGE_DAYS in one currency are one charge: a plan change or a split charge bills in parts."""
+    paid = sorted((r for r in rows if r['status'] == 'paid' and r['amount'] is not None), key=lambda r: (r['subscription_id'], r['evidence'], r['currency'] or '', r['date']))
+    merged, current = [], None
+    for row in paid:
+        same = current and (current['subscription_id'], current['evidence'], current['currency']) == (row['subscription_id'], row['evidence'], row['currency']) \
+            and (date.fromisoformat(row['date']) - date.fromisoformat(current['last'])).days <= MERGE_DAYS
+        if same:
+            current['amount'] = round(current['amount'] + row['amount'], 3)
+            current['last'] = row['date']; current['parts'] += 1
+            current['id'] = digest(current['id'], row['id'])
+        else:
+            current = {**row, 'last': row['date'], 'parts': 1}
+            merged.append(current)
+    for row in merged:
+        row.pop('last')
+    return merged + [r for r in rows if not (r['status'] == 'paid' and r['amount'] is not None)]
+
+
+def collect(config, receipts_text='', today=None):
+    today = today or datetime.now(timezone.utc).date()
+    merchants = config.get('merchants') or []
+    evidence, unknown = from_receipts(receipts_text.splitlines(), merchants, today)
+    for spec in config.get('statements') or []:
+        for path in sorted(glob.glob(str(Path(spec.get('path', '')).expanduser()))):
+            found, other = from_statement(path, spec, merchants, today)
+            evidence += found; unknown += other
+    return {'observedAt': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'evidence': merge_proration(evidence), 'unknown': unknown}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--config', required=True)
+    parser.add_argument('--receipts')
+    parser.add_argument('--today')
+    args = parser.parse_args()
+    config = yaml.safe_load(Path(args.config).read_text(encoding='utf-8')) or {}
+    receipts = Path(args.receipts).read_text(encoding='utf-8') if args.receipts and Path(args.receipts).exists() else ''
+    print(json.dumps(collect(config, receipts, date.fromisoformat(args.today) if args.today else None)))
+
+
+if __name__ == '__main__':
+    main()

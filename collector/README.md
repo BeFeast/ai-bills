@@ -323,3 +323,34 @@ Set `AI_BILLS_T3_STATE_FILE` or `AI_BILLS_T3_STATE_CMD` to attach a trusted,
 metadata-only devctl state projection to the snapshot. When both are set, an
 existing file takes precedence. The command runs with the collector's
 permissions and times out after eight seconds.
+
+## Billing evidence (Renewals)
+
+`ai-gmail-receipts.mjs <cdp-endpoint> <account-index> <gmail-query> [max-threads]` reads billing emails from a
+signed-in Gmail tab of a resident CDP profile (search plus print view, read-only) and prints one JSON line per
+message. Run it on its own schedule and write the lines to the file named by `AI_BILLS_RECEIPTS_FILE`.
+
+`ai-billing-evidence --config FILE [--receipts FILE]` turns receipts and card statement CSVs into
+`snapshot.billing_evidence`: paid charges and payment failures per subscription, plus unmatched recurring
+charges. `ai-bill-collect.sh` runs it when `AI_BILLS_RENEWALS_CONFIG` is set. The config is operator data and
+stays outside the repo:
+
+```yaml
+merchants:            # first matching rule wins; every given pattern must match
+  - subscription_id: example-pro
+    from: '@billing\.example\.com'      # receipt sender (regex)
+    subject: 'receipt|invoice'          # optional
+    payment_method: Visa 1234           # last four digits at most
+  - subscription_id: example-cloud
+    descriptor: 'EXAMPLE CLOUD'         # card statement merchant text (regex)
+statements:
+  - path: /path/to/statements/*.csv
+    date_column: date
+    merchant_column: merchant
+    amount_column: amount
+    currency: USD
+    date_format: dmy                    # iso | dmy | mdy
+    payment_method: Visa 1234
+```
+
+`ai-bills-alerts` raises `dunning:<id>` (a failed payment with no later success) and `charged-cancelled:<id>`.

@@ -93,3 +93,20 @@ Each subscription gets derived fields that are never written back:
 - `lastCharge`: the newer of the declared last charge and the latest journal charge.
 - `conditions`: `price_change` when the latest charge differs from `amount` by more than 2% in the
   same currency (exactly 2% is no change).
+
+## Renewals: reconciliation from receipts and statements — 2026-12-04
+
+`snapshot.billing_evidence` (collector `ai-billing-evidence`) carries `evidence` rows (`subscription_id`,
+`status` `paid|failed`, `date`, `amount`, `currency`, `evidence` `receipt|statement`, `payment_method`) and
+`unknown` rows (paid, matched to no subscription). The overview derives on read, nothing is written to the journal:
+
+- paid rows become charges for renewal roll-forward, last charge and price change; a payment seen in the journal,
+  a receipt and a statement (same currency, amount within 2%, dates within 3 days) counts once, the journal first;
+- a failed payment with no successful charge on or after it sets `payment_failed` and turns an `active` plan
+  into `past_due` (`statusDerived: true`);
+- a charge after `ends_at` of a cancelled or expired plan (without `ends_at`: within 45 days) sets
+  `charged_while_cancelled`;
+- `unknownCharges` lists unmatched recurring charges for the operator; they are never counted.
+
+Collector charges are kept out of the accounting totals (`paymentsUsd`, `chargesUsd`), which stay journal-only.
+Evidence attaches only to rows with an explicit `id`.

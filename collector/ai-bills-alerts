@@ -201,6 +201,8 @@ def evaluate(snapshot, rules, now):
             out.append(condition(f"renewal:{sub.get('id')}:{field}", "P3", "warn" if soon else "ok",
                                  f"{label}: {'renews' if field == 'renews_at' else 'ends'} {due.isoformat()}",
                                  when + (f", {amount} {cur}" if isinstance(amount, (int, float)) else ""), days))
+    # Renewals evidence: dunning (a failed payment with no later success) and charges after cancellation.
+    out.extend(billing_conditions(snapshot, today))
     # Prepaid balance.
     credits = ((snapshot.get("openrouter") or {}).get("credits") or {})
     balance = credits.get("balanceUsd")
@@ -208,6 +210,33 @@ def evaluate(snapshot, rules, now):
         floor = rules["balance"]["openrouter_min_usd"]
         out.append(condition("balance:openrouter", "P4", "warn" if balance < floor else "ok", f"OpenRouter balance ${balance:.2f}", f"Prepaid credits {'below' if balance < floor else 'above'} ${floor:g}", round(balance, 2)))
     return out
+
+def billing_conditions(snapshot, today):
+    evidence = (snapshot.get("billing_evidence") or {}).get("evidence") or []
+    by_sub = {}
+    for row in evidence:
+        if isinstance(row, dict) and isinstance(row.get("subscription_id"), str) and isinstance(row.get("date"), str) and row["date"][:10] <= today.isoformat():
+            by_sub.setdefault(row["subscription_id"], []).append(row)
+    out = []
+    for sub in snapshot.get("subscriptions") or []:
+        if not isinstance(sub, dict) or not sub.get("id") or sub["id"] not in by_sub:
+            continue
+        rows = by_sub[sub["id"]]; label = sub.get("label") or sub.get("provider") or sub["id"]
+        paid = sorted(r["date"][:10] for r in rows if r.get("status") == "paid")
+        last_paid = paid[-1] if paid else ""
+        failed = sorted(r["date"][:10] for r in rows if r.get("status") == "failed" and r["date"][:10] > last_paid)
+        if sub.get("status") in (None, "active", "past_due"):
+            out.append(condition(f"dunning:{sub['id']}", "P4", "bad" if failed else "ok",
+                                 f"{label}: payment failed {failed[0]}" if failed else f"{label}: payments in order",
+                                 f"No successful charge since {failed[0]} (last attempt {failed[-1]}); the plan is past due" if failed else "No open payment failure", len(failed)))
+        if sub.get("status") in ("cancelled", "expired"):
+            end = str(sub.get("ends_at") or "")[:10] or (today - timedelta(days=45)).isoformat()
+            late = [d for d in paid if end < d]
+            out.append(condition(f"charged-cancelled:{sub['id']}", "P4", "bad" if late else "ok",
+                                 f"{label}: charged after cancellation {late[-1]}" if late else f"{label}: no charge after cancellation",
+                                 "A cancelled plan was charged; check the provider and the payment method" if late else "No charge after the end date", len(late)))
+    return out
+
 
 def reset_conditions(report):
     """Use the app's advice, including its measured paid credit drain."""

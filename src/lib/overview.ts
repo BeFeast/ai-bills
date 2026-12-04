@@ -1,6 +1,6 @@
 import { loadConfig, type AppConfig } from './config';
 import { currentMonth, journalRecordsFromRows, safePaymentMethod, type FinancialRecord } from './accounting';
-import { BILLABLE_STATUSES, SUBSCRIPTION_BILLING_FIELDS, SUBSCRIPTION_CATEGORIES, SUBSCRIPTION_KINDS, chargesBySubscription, deriveRenewal, lastCharge, localDate, monthToDate, priceConditions, type LastCharge, type Renewal, type SubscriptionCategory, type SubscriptionCondition, type SubscriptionKind } from './renewals';
+import { BILLABLE_STATUSES, SUBSCRIPTION_BILLING_FIELDS, chargedWhileCancelled, dedupeCharges, evidenceCharges, parseEvidence, paymentFailure, type UnknownCharge, SUBSCRIPTION_CATEGORIES, SUBSCRIPTION_KINDS, chargesBySubscription, deriveRenewal, lastCharge, localDate, monthToDate, priceConditions, type LastCharge, type Renewal, type SubscriptionCategory, type SubscriptionCondition, type SubscriptionKind } from './renewals';
 import { readSubscriptionOverrides, type SubscriptionOverride } from './subscription-overrides';
 import { journalStoreFor, overridesStoreFor, readSnapshot, type Scope } from './storage';
 import { credentialSafeName } from './redact';
@@ -29,6 +29,8 @@ export type ProductSubscription = {
   lastChargeAt: string | null; lastChargeAmount: number | null; lastChargeCurrency: string | null; cancelUrl: string | null;
   /** False when the id came from the row's position in the inventory: a removed row would hand it to the next one, so charges and billing edits never attach to it. */
   stableId: boolean;
+  /** True when `status` is `past_due` because of a failed payment in the evidence, not because it was recorded so. */
+  statusDerived?: boolean;
   renewal?: Renewal; lastCharge?: LastCharge | null; monthToDate?: { currency: string; amount: number }[]; conditions?: SubscriptionCondition[];
 };
 /**
@@ -48,9 +50,11 @@ export type ProductOverview = {
   links?: { proxyManagementUrl: string | null };
   subscriptions: ProductSubscription[];
   /** Fixed-price plans only: `payg` and `prepaid` rows are counted in `meteredCount` and never priced into the monthly total. */
-  summary: { activeSubscriptionCount: number; subscriptionCountComplete: boolean; knownMonthlyCosts: { currency: string; amount: number }[]; unknownPriceCount: number; monthlyCostEvidence: 'verified' | 'declared' | 'estimated' | 'unknown'; meteredCount?: number; renewalsNotConfirmed?: number; priceChanges?: number };
+  summary: { activeSubscriptionCount: number; subscriptionCountComplete: boolean; knownMonthlyCosts: { currency: string; amount: number }[]; unknownPriceCount: number; monthlyCostEvidence: 'verified' | 'declared' | 'estimated' | 'unknown'; meteredCount?: number; renewalsNotConfirmed?: number; priceChanges?: number; paymentFailures?: number; chargedWhileCancelled?: number };
   usage: { period: 'month'; apiEquivalentUsd: number | null; pricedApiEquivalentUsd: number | null; estimatedApiEquivalentUsd: number | null; estimated: Record<string, OverviewEstimate>; tokens: number | null; requests: number | null; byClient: OverviewUsageGroup[]; byProject: OverviewUsageGroup[]; byModel: OverviewUsageGroup[]; byAccount?: OverviewUsageGroup[]; reconciliation?: { status: string; confirmedTokens: number | null; confirmedRequests: number | null; nativeObservations: number | null }; unpriced: Record<string, number>; observedAt: string | null; last24h?: OverviewRecentUsage };
   features: { routing: boolean };
+  /** Recurring-looking charges from receipts or statements that match no subscription: for the operator to map, never counted. */
+  unknownCharges?: UnknownCharge[];
 };
 type Row = Record<string, unknown>;
 const row = (value: unknown): Row => value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {};
@@ -161,12 +165,20 @@ export function buildProductOverview(config: AppConfig, input: unknown, month = 
   }
   const today = renewals.today ?? localDate(config.server.timezone);
   const charges = chargesBySubscription(renewals.charges ?? [], today);
+  // Collector evidence (receipts, statements) adds charges and dunning events; it is derived on read, never stored.
+  const billing = parseEvidence(snapshot.billing_evidence, safePaymentMethod);
+  const fromEvidence = chargesBySubscription(evidenceCharges(billing.evidence, today), today);
   for (const value of unique) {
     // Charges link by id; a position-derived id is not stable enough to carry them.
-    const own = value.stableId ? charges.get(value.id) ?? [] : [];
+    const own = value.stableId ? dedupeCharges([...charges.get(value.id) ?? [], ...fromEvidence.get(value.id) ?? []]) : [];
+    const failures = value.stableId ? billing.evidence.filter(row => row.subscriptionId === value.id && row.status === 'failed') : [];
+    const dunning = paymentFailure(failures, own, today);
+    // A failed payment with no later success makes an active plan past due (the provider is retrying).
+    if (dunning && value.status === 'active') { value.status = 'past_due'; value.statusDerived = true; }
     value.renewal = deriveRenewal(value, own, today);
     value.lastCharge = lastCharge({ at: value.lastChargeAt, amount: value.lastChargeAmount, currency: value.lastChargeCurrency }, own);
-    value.conditions = priceConditions(value, own);
+    const cancelledCharge = chargedWhileCancelled(value, own, today);
+    value.conditions = [...priceConditions(value, own), ...(dunning ? [dunning] : []), ...(cancelledCharge ? [cancelledCharge] : [])];
     if (value.kind !== 'subscription') value.monthToDate = monthToDate(own, month);
   }
   // A `past_due` plan still bills (the provider retries); metered and prepaid rows have no fixed price to total.
@@ -186,12 +198,12 @@ export function buildProductOverview(config: AppConfig, input: unknown, month = 
   return { month, links: { proxyManagementUrl: url(config.server.codex_proxy_management_url) }, subscriptions: unique, summary: { activeSubscriptionCount: active.reduce((count, value) => count + (value.quantity ?? 0), 0),
     subscriptionCountComplete: (rows(snapshot.providers).length > 0 || snapshot.subscription_inventory_complete === true) && unique.filter(value => value.kind === 'subscription' && !['cancelled', 'expired'].includes(value.status)).every(value => BILLABLE_STATUSES.has(value.status) && value.quantity !== null), knownMonthlyCosts: [...costs].map(([currency, amount]) => ({ currency, amount })),
     unknownPriceCount: active.filter(value => value.amount === null || value.period === 'unknown').length, monthlyCostEvidence: active.some(value => value.costEvidence === 'estimated') ? 'estimated' : active.some(value => value.costEvidence === 'declared') ? 'declared' : active.length > 0 && active.every(value => value.costEvidence === 'verified') ? 'verified' : 'unknown',
-    meteredCount: metered.length, renewalsNotConfirmed: active.filter(value => value.renewal?.state === 'not_confirmed').length, priceChanges: active.filter(value => value.conditions?.length).length },
+    meteredCount: metered.length, renewalsNotConfirmed: active.filter(value => value.renewal?.state === 'not_confirmed').length, priceChanges: active.filter(value => value.conditions?.some(condition => condition.kind === 'price_change')).length, paymentFailures: unique.filter(value => value.conditions?.some(condition => condition.kind === 'payment_failed')).length, chargedWhileCancelled: unique.filter(value => value.conditions?.some(condition => condition.kind === 'charged_while_cancelled')).length },
     usage: { period: 'month', apiEquivalentUsd: number(current.api_equivalent_usd), pricedApiEquivalentUsd: number(current.priced_api_equivalent_usd) ?? number(current.api_equivalent_usd),
       estimatedApiEquivalentUsd: number(current.estimated_api_equivalent_usd), estimated,
       tokens: number(current.tokens_total), requests: number(current.requests), byClient: groups(current.by_client), byProject: groups(current.by_project), byModel: groups(current.by_model), byAccount: groups(current.by_account, true), unpriced,
       reconciliation: { status: text(reconciliation.status) || 'unknown', confirmedTokens: number(reconciliation.confirmed_tokens), confirmedRequests: number(reconciliation.confirmed_requests), nativeObservations: number(reconciliation.unreconciled_native_observations) },
-      observedAt: Object.keys(current).length ? date(ledger.generated) || date(snapshot.generated) : null, last24h: recentUsage(ledger, snapshot) }, features };
+      observedAt: Object.keys(current).length ? date(ledger.generated) || date(snapshot.generated) : null, last24h: recentUsage(ledger, snapshot) }, features, unknownCharges: billing.unknown };
 }
 export async function productOverview(config: AppConfig = loadConfig(), scope?: Scope): Promise<ProductOverview> {
   // Explicit plans remain useful while usage is unavailable: an unreadable snapshot is an empty one here.

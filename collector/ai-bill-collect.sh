@@ -195,6 +195,12 @@ SUBSCRIPTIONS='[]'
 if [ -n "${AI_BILLS_SUBSCRIPTIONS_FILE:-}" ]; then
   SUBSCRIPTIONS=$(jq -ce 'if type == "array" then . else error("Expected subscriptions array") end' "$AI_BILLS_SUBSCRIPTIONS_FILE") || { SUBSCRIPTIONS='[]'; PROVIDERS_STATUS=error; }
 fi
+# Renewals: billing evidence from receipt emails (file written by ai-gmail-receipts.mjs on its own schedule)
+# and card statements. Operator config outside the repo maps merchants to subscriptions; unset = no evidence.
+BILLING_EVIDENCE='null'
+if [ -n "${AI_BILLS_RENEWALS_CONFIG:-}" ]; then
+  BILLING_EVIDENCE=$(uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-billing-evidence" --config "$AI_BILLS_RENEWALS_CONFIG" ${AI_BILLS_RECEIPTS_FILE:+--receipts "$AI_BILLS_RECEIPTS_FILE"}) || BILLING_EVIDENCE='{"error":"unavailable","evidence":[],"unknown":[]}'
+fi
 PAYMENTS_STATUS=fresh
 PAYMENTS=$(uv run --project "$COLLECTOR_DIR" --frozen python -c "
 import yaml, json, sys, os
@@ -239,6 +245,7 @@ jq -n \
   --argjson cost "$COST" --argjson providers "$PROVIDERS" \
   --argjson payments "$PAYMENTS" \
   --argjson subscriptions "$SUBSCRIPTIONS" \
+  --argjson billing_evidence "$BILLING_EVIDENCE" \
   --argjson ledger "$LEDGER" \
   --argjson registry "$REGISTRY" \
   --argjson claude_usage "$CLAUDE_USAGE" \
@@ -256,7 +263,7 @@ jq -n \
     usage_ledger: $ledger, claude_usage: $claude_usage, codex_usage: $codex_usage,
     antigravity_usage: $antigravity_usage, meta_usage: $meta_usage, xai_usage: $xai_usage,
     account_quotas:$account_quotas, account_registry: $registry, alerts: $alerts,
-    model_probe: $model_probe} + (if $t3[0] == null then {} else {t3_orchestration: $t3[0]} end)' > "$OUT"
+    model_probe: $model_probe} + (if $t3[0] == null then {} else {t3_orchestration: $t3[0]} end) + (if $billing_evidence == null then {} else {billing_evidence: $billing_evidence} end)' > "$OUT"
 
 # Hosted instance: PUT the snapshot over HTTPS with a bearer token read from the secret
 # manager at run time. Additive to the SSH/SCP path so both targets can be fed.
