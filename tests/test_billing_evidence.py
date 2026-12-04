@@ -803,7 +803,7 @@ class RoundThirtyTwoTests(unittest.TestCase):
     def test_a_refund_that_could_not_be_processed_is_not_a_failed_payment(self):
         for text in ('We were unable to process your refund.', 'Your refund payment failed.', 'We were unable to process the credit.'):
             self.assertFalse(evidence.is_failure('Billing', text, first=False), text)
-        for text in ('We were unable to process your payment.', 'We were unable to charge your card.'):
+        for text in ('We were unable to process your payment.', 'We were unable to charge your card.', 'Your credit card was declined.', 'We were unable to charge your credit card.'):
             self.assertTrue(evidence.is_failure('Billing', text, first=False), text)
 
     def test_an_unsaved_state_is_named(self):
