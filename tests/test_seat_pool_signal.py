@@ -79,9 +79,16 @@ class PoolSignalTelegramTests(unittest.TestCase):
             seat.notify_pool_signal('fire', send=lambda *a: calls.append(a))
         self.assertEqual(calls, [])
 
-    def test_sends_fire_and_recover_messages_when_configured(self):
+    def test_shared_telegram_credentials_alone_do_not_enable_the_signal(self):
         calls = []
         with patch.dict(os.environ, {'AI_BILLS_TELEGRAM_BOT_TOKEN': 'tok', 'AI_BILLS_TELEGRAM_CHAT_ID': '123'}):
+            os.environ.pop('AI_BILLS_POOL_SIGNAL', None)
+            seat.notify_pool_signal('fire', send=lambda *a: calls.append(a))
+        self.assertEqual(calls, [])
+
+    def test_sends_fire_and_recover_messages_when_configured(self):
+        calls = []
+        with patch.dict(os.environ, {'AI_BILLS_POOL_SIGNAL': '1', 'AI_BILLS_TELEGRAM_BOT_TOKEN': 'tok', 'AI_BILLS_TELEGRAM_CHAT_ID': '123'}):
             seat.notify_pool_signal('fire', send=lambda *a: calls.append(a))
             seat.notify_pool_signal('recover', send=lambda *a: calls.append(a))
         self.assertEqual(len(calls), 2)
@@ -90,7 +97,7 @@ class PoolSignalTelegramTests(unittest.TestCase):
         self.assertIn('recovered', calls[1][2])
 
     def test_send_failure_is_swallowed_not_raised(self):
-        with patch.dict(os.environ, {'AI_BILLS_TELEGRAM_BOT_TOKEN': 'tok', 'AI_BILLS_TELEGRAM_CHAT_ID': '123'}), \
+        with patch.dict(os.environ, {'AI_BILLS_POOL_SIGNAL': '1', 'AI_BILLS_TELEGRAM_BOT_TOKEN': 'tok', 'AI_BILLS_TELEGRAM_CHAT_ID': '123'}), \
              patch('sys.stderr', new_callable=io.StringIO) as err:
             def failing(*_args):
                 raise RuntimeError('boom')

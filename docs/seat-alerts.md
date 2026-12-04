@@ -151,9 +151,10 @@ observation (as opposed to a confirmed 100%) never counts toward "every seat
 exhausted" and never clears an existing fire either; a reset window is not a
 renewal and quotas that are not comparable are never summed for this check.
 
-The sender is off by default. It activates only when both `AI_BILLS_TELEGRAM_BOT_TOKEN`
-and `AI_BILLS_TELEGRAM_CHAT_ID` are set in the process environment (the same
-credentials the renewal loop uses); neither value is read from the config file or
+The sender is off by default. It activates only when `AI_BILLS_POOL_SIGNAL=1` and both
+`AI_BILLS_TELEGRAM_BOT_TOKEN` and `AI_BILLS_TELEGRAM_CHAT_ID` are set in the process
+environment. The explicit flag keeps the shared renewal-loop credentials from enabling it
+by accident; neither credential is read from the config file or
 the repo. Missing either leaves the signal computed but undelivered, with no other
 change in behaviour.
 

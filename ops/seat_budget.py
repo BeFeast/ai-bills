@@ -623,8 +623,8 @@ def telegram_send(token, chat_id, text, opener=None):
 
 
 def notify_pool_signal(edge, send=telegram_send):
-    """Off unless both Telegram env vars are set; never reads the token or chat id from the repo."""
-    if not edge:
+    """Off unless AI_BILLS_POOL_SIGNAL=1 and both Telegram env vars are set; never reads the token or chat id from the repo."""
+    if not edge or os.environ.get('AI_BILLS_POOL_SIGNAL') != '1':
         return
     token = os.environ.get('AI_BILLS_TELEGRAM_BOT_TOKEN')
     chat_id = os.environ.get('AI_BILLS_TELEGRAM_CHAT_ID')
