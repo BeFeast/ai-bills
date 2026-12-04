@@ -10,6 +10,7 @@
 // Any failure (lease, sign-in, a thread that cannot be read) exits non-zero with no output: a partial list is never
 // passed off as the whole mailbox.
 import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 
 const origin = 'https://mail.google.com';
 
@@ -33,6 +34,38 @@ async function lease(profileId) {
     await delay(Math.min(5000, 250 * 2 ** attempt) * (0.5 + Math.random() / 2));
   }
   throw new Error('Browser busy');
+}
+
+export function parsePrintView(html, id) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  // A print view holds every message of the thread; each one is a .message table.
+  const messages = [...doc.querySelectorAll('.message')];
+  // A print view without messages is not an empty thread: the page changed or did not load. Fail the read.
+  if (!messages.length) throw new Error('empty print view');
+  const subject = (doc.querySelector('.maincontent .hP, .maincontent font b, title')?.textContent || '').trim();
+  return messages.map((node, index) => {
+    // Current print views use the message table's first row for sender and date.
+    // Older wrapper markup keeps the header in a nested table.
+    const headerRow = node.querySelector(':scope > tbody > tr');
+    const header = headerRow?.cells[1]?.textContent || node.querySelector('table')?.textContent || '';
+    const sender = (headerRow?.cells[0]?.textContent ||
+      node.querySelector('b + span, td b')?.parentElement?.textContent || header).trim().split('\n')[0];
+    const when = (header.match(/\w{3}, \w{3} \d{1,2}, \d{4}|\d{1,2} \w{3} \d{4}|\w{3} \d{1,2}, \d{4}/) || [''])[0];
+    const time = (header.match(/at (\d{1,2}:\d{2}\s?[AP]M)|\b(\d{1,2}:\d{2})\b/i) || []).slice(1).find(Boolean);
+    // The print view shows the profile's local time; the date is what matters, the time only orders events of one day.
+    const parsed = when ? new Date(when + ' 12:00 UTC') : null;
+    const stamped = when && time ? new Date(when + ' ' + time) : null;
+    const date = parsed && !isNaN(parsed) ? parsed.toISOString().slice(0, 10) : '';
+    if (!date) throw new Error('unreadable message date');
+    const at = stamped && !isNaN(stamped) && date ? date + 'T' + String(stamped.getHours()).padStart(2, '0') + ':' + String(stamped.getMinutes()).padStart(2, '0') + ':00Z' : null;
+    // The message's own text: quoted earlier messages (Gmail's .gmail_quote, any blockquote) are removed, and every
+    // block ends with a line break, because innerText of a detached DOM runs blocks together ('ThanksOn Fri …').
+    const body = node.cloneNode(true);
+    body.querySelectorAll('.gmail_quote, blockquote').forEach(quote => quote.remove());
+    body.querySelectorAll('div, p, br, tr, li, h1, h2, h3, h4, table').forEach(block => block.after('\n'));
+    return { id: id + ':' + index, date, at,
+      from: sender.slice(0, 200), subject: subject.slice(0, 300), text: (body.innerText || body.textContent || '').slice(0, 6000) };
+  });
 }
 
 async function readReceipts(endpoint, accountIndex, query, maxThreads) {
@@ -82,6 +115,7 @@ async function readReceipts(endpoint, accountIndex, query, maxThreads) {
   };
 
   let targetId;
+  let parserTargetId;
   try {
     await Promise.race([closed, new Promise(resolve => socket.addEventListener('open', resolve, { once: true }))]);
     ({ targetId } = await send('Target.createTarget', { url: 'about:blank', background: true }));
@@ -104,7 +138,7 @@ async function readReceipts(endpoint, accountIndex, query, maxThreads) {
     }
     if (!ready || typeof ready.ik !== 'string') throw new Error('Gmail not signed in');
 
-    const { result } = await evaluate(sessionId, `(async () => {
+    const { result } = await evaluate(sessionId, `(() => {
       // Every result row must carry a readable thread id: a row without one means the page changed, and a partial
       // list would replace the previous receipts file with fewer messages. Fail instead.
       const rows = [...document.querySelectorAll('tr.zA')];
@@ -112,65 +146,61 @@ async function readReceipts(endpoint, accountIndex, query, maxThreads) {
       if (rows.length !== ${ready.rows}) throw new Error('result list changed');
       const ids = rows.map(row => row.querySelector('[data-legacy-thread-id]')?.getAttribute('data-legacy-thread-id') || '');
       if (ids.some(id => !/^[0-9a-f]{8,24}$/.test(id))) throw new Error('thread ids unreadable');
-      ids.splice(${limit});
-      const out = [];
-      for (const id of [...new Set(ids)]) {
-        const url = '/mail/u/${accountIndex}/?ik=' + ${JSON.stringify(ready.ik)} + '&view=pt&search=all&th=' + id;
-        // The print view may redirect within mail.google.com; any other answer fails the whole read.
-        const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', redirect: 'follow' });
-        if (!response.ok || new URL(response.url).origin !== location.origin) throw new Error('thread unreadable');
-        const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
-        // A print view holds every message of the thread; each one is a .message table.
-        const messages = [...doc.querySelectorAll('.message')];
-        // A print view without messages is not an empty thread: the page changed or did not load. Fail the read.
-        if (!messages.length) throw new Error('empty print view');
-        const subject = (doc.querySelector('.maincontent .hP, .maincontent font b, title')?.textContent || '').trim();
-        for (const [index, node] of messages.entries()) {
-          const header = node.querySelector('table')?.innerText || '';
-          const sender = (node.querySelector('b + span, td b')?.parentElement?.innerText || header).split('\\n')[0];
-          const when = (header.match(/\\w{3}, \\w{3} \\d{1,2}, \\d{4}|\\d{1,2} \\w{3} \\d{4}|\\w{3} \\d{1,2}, \\d{4}/) || [''])[0];
-          const time = (header.match(/at (\\d{1,2}:\\d{2}\\s?[AP]M)|\\b(\\d{1,2}:\\d{2})\\b/i) || []).slice(1).find(Boolean);
-          // The print view shows the profile's local time; the date is what matters, the time only orders events of one day.
-          const parsed = when ? new Date(when + ' 12:00 UTC') : null;
-          const stamped = when && time ? new Date(when + ' ' + time) : null;
-          const date = parsed && !isNaN(parsed) ? parsed.toISOString().slice(0, 10) : '';
-          if (!date) throw new Error('unreadable message date');
-          const at = stamped && !isNaN(stamped) && date ? date + 'T' + String(stamped.getHours()).padStart(2, '0') + ':' + String(stamped.getMinutes()).padStart(2, '0') + ':00Z' : null;
-          // The message's own text: quoted earlier messages (Gmail's .gmail_quote, any blockquote) are removed, and every
-          // block ends with a line break, because innerText of a detached DOM runs blocks together ('ThanksOn Fri …').
-          const body = node.cloneNode(true);
-          body.querySelectorAll('.gmail_quote, blockquote').forEach(quote => quote.remove());
-          body.querySelectorAll('div, p, br, tr, li, h1, h2, h3, h4, table').forEach(block => block.after('\\n'));
-          out.push({ id: id + ':' + index, date, at,
-            from: sender.slice(0, 200), subject: subject.slice(0, 300), text: (body.innerText || body.textContent || '').slice(0, 6000) });
-        }
-      }
-      return out;
+      return [...new Set(ids.slice(0, ${limit}))];
     })()`);
     if (!Array.isArray(result?.value)) throw new Error('Gmail read failed');
-    return result.value;
+    if (!result.value.length) return [];
+
+    // Gmail enforces TrustedHTML for DOMParser. Fetch with the signed-in session, then parse the
+    // HTML in a separate blank target with all network requests blocked.
+    ({ targetId: parserTargetId } = await send('Target.createTarget', { url: 'about:blank', background: true }));
+    const { sessionId: parserSessionId } = await send('Target.attachToTarget', { targetId: parserTargetId, flatten: true });
+    await send('Network.enable', {}, parserSessionId);
+    await send('Network.setBlockedURLs', { urls: ['*'] }, parserSessionId);
+
+    const out = [];
+    for (const id of result.value) {
+      const url = `/mail/u/${accountIndex}/?ik=${encodeURIComponent(ready.ik)}&view=pt&search=all&th=${id}`;
+      const { result: print } = await evaluate(sessionId, `(async () => {
+        const response = await fetch(${JSON.stringify(url)}, { credentials: 'same-origin', cache: 'no-store', redirect: 'follow' });
+        if (!response.ok || new URL(response.url).origin !== location.origin) throw new Error('thread unreadable');
+        return response.text();
+      })()`);
+      if (typeof print?.value !== 'string') throw new Error('Gmail print response missing');
+      const { result: parsed } = await evaluate(parserSessionId, `(() => {
+        return (${parsePrintView.toString()})(${JSON.stringify(print.value)}, ${JSON.stringify(id)});
+      })()`);
+      if (!Array.isArray(parsed?.value)) throw new Error('Gmail read failed');
+      out.push(...parsed.value);
+    }
+    return out;
   } finally {
-    if (targetId && socket.readyState === WebSocket.OPEN) await Promise.race([send('Target.closeTarget', { targetId }), delay(1000)]).catch(() => {});
+    if (socket.readyState === WebSocket.OPEN) {
+      const closing = [targetId, parserTargetId].filter(Boolean).map(targetId => send('Target.closeTarget', { targetId }));
+      await Promise.race([Promise.allSettled(closing), delay(1000)]);
+    }
     socket.close();
   }
 }
 
-let held = null;
-try {
-  // `--stdin`: settings as JSON on stdin, so the query, endpoint and profile never appear in the process list.
-  let [endpoint, accountIndex, query, maxThreads, profileId] = process.argv.slice(2);
-  if (endpoint === '--stdin') {
-    let text = ''; for await (const chunk of process.stdin) text += chunk;
-    const settings = JSON.parse(text);
-    [endpoint, accountIndex, query, maxThreads, profileId] = [settings.endpoint, String(settings.account_index ?? 0), settings.query, settings.max_threads, settings.profile_id ?? undefined];
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  let held = null;
+  try {
+    // `--stdin`: settings as JSON on stdin, so the query, endpoint and profile never appear in the process list.
+    let [endpoint, accountIndex, query, maxThreads, profileId] = process.argv.slice(2);
+    if (endpoint === '--stdin') {
+      let text = ''; for await (const chunk of process.stdin) text += chunk;
+      const settings = JSON.parse(text);
+      [endpoint, accountIndex, query, maxThreads, profileId] = [settings.endpoint, String(settings.account_index ?? 0), settings.query, settings.max_threads, settings.profile_id ?? undefined];
+    }
+    held = await lease(profileId);
+    const messages = await readReceipts(endpoint, accountIndex, query, maxThreads);
+    process.stdout.write(messages.map(message => JSON.stringify(message) + '\n').join(''));
+  } catch {
+    // CDP and mailbox errors can carry private data. Emit only a fixed diagnostic.
+    console.error('Gmail receipts unavailable');
+    process.exitCode = 1;
+  } finally {
+    await held?.release();
   }
-  held = await lease(profileId);
-  const messages = await readReceipts(endpoint, accountIndex, query, maxThreads);
-  process.stdout.write(messages.map(message => JSON.stringify(message) + '\n').join(''));
-} catch {
-  // CDP and mailbox errors can carry private data. Emit only a fixed diagnostic.
-  console.error('Gmail receipts unavailable');
-  process.exitCode = 1;
-} finally {
-  await held?.release();
 }
