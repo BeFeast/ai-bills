@@ -328,8 +328,7 @@ permissions and times out after eight seconds.
 
 `ai-gmail-receipts-refresh --config FILE --output FILE` runs the reader for every `gmail:` account of the
 renewals config (`{endpoint, account_index, query, max_threads, profile_id}`) and replaces the receipts file only
-when all accounts were read. `ai-gmail-receipts.mjs --stdin` (settings as JSON on stdin, so the query never shows in the process list; the
-positional form `<cdp-endpoint> <account-index> <gmail-query> [max-threads] [profile-id]` remains for manual use) reads billing emails from a
+when all accounts were read. `ai-gmail-receipts.mjs --stdin` (settings as JSON on stdin, so the query never shows in the process list) reads billing emails from a
 signed-in Gmail tab of a resident CDP profile (search plus print view, read-only) and prints one JSON line per
 message. Run it on its own schedule and write the lines to the file named by `AI_BILLS_RECEIPTS_FILE`.
 

@@ -62,12 +62,6 @@ describe('billing evidence from receipts and statements', () => {
     expect(result.summary.knownMonthlyCosts.find(cost => cost.currency === 'ILS')?.amount).toBe(70 + 71);
   });
 
-  it('counts one payment seen in the journal and in a receipt once', () => {
-    const manual = validateRecord({ sourceId: 'manual', sourceRecordId: 'm1', accountId: 'fixture', provider: 'Fixture Chat', kind: 'charge', subscriptionId: 'chat-plus', amount: 70, currency: 'ILS', date: '2026-11-08', evidence: 'billing_page' });
-    const row = byId(build(billing_evidence, { charges: [manual] }))['chat-plus'];
-    expect(row.lastCharge).toMatchObject({ at: '2026-11-08', amount: 70, source: 'journal' });
-    expect(row.renewal?.confirmedBy).toEqual([manual.id]);
-  });
 
   it('drops malformed evidence and full card numbers, and ignores future rows', () => {
     const bad = { evidence: [
@@ -107,14 +101,6 @@ describe('review regressions', () => {
     expect(byId(build(untimed))['chat-plus'].status).toBe('active');
   });
 
-  it('lets a journal charge take precedence over nearby evidence', () => {
-    const manual = validateRecord({ sourceId: 'manual', sourceRecordId: 'm', accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 'chat-plus', amount: 70, currency: 'ILS', date: '2026-11-07', evidence: 'billing_page' });
-    const two = { evidence: [ev('r1', 'chat-plus', 'paid', '2026-11-06', 70, 'ILS'), ev('r2', 'chat-plus', 'paid', '2026-11-08', 70, 'ILS')] };
-    const row = byId(build(two, { charges: [manual] }))['chat-plus'];
-    // The journal entry is one of the two receipts (the closer, earlier one); the other receipt is a payment of its own.
-    expect(row.lastCharge).toMatchObject({ at: '2026-11-08', source: 'receipt' });
-    expect(row.conditions).toEqual([]);
-  });
 
   it('lists evidence for a subscription that no longer exists instead of dropping it, and scrubs merchant labels', () => {
     const orphan = { evidence: [{ ...ev('o', 'removed-plan', 'paid', '2026-11-10', 9, 'USD'), merchant: 'PAY owner@example.com 4111111111111111 STREAM' }] };
@@ -136,19 +122,7 @@ describe('review regressions', () => {
 describe('one evidence source per subscription, the journal first', () => {
   const record = (id: string, date: string, amount: number, sourceId = 'manual') => validateRecord({ sourceId, sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 'chat-plus', amount, currency: 'ILS', date, evidence: 'billing_page' });
 
-  it('drops evidence within three days of a journal charge, whatever its amount, and keeps the rest', () => {
-    const evidence = { evidence: [ev('a', 'chat-plus', 'paid', '2026-11-06', 71, 'ILS'), ev('b', 'chat-plus', 'paid', '2026-10-07', 70, 'ILS')] };
-    const row = byId(build(evidence, { charges: [record('m', '2026-11-07', 70)] }))['chat-plus'];
-    expect(row.lastCharge).toMatchObject({ at: '2026-11-07', amount: 70, source: 'journal' });
-    expect(row.renewal).toMatchObject({ state: 'scheduled', nextRenewsAt: '2026-12-07' });
-  });
 
-  it('ranks a journal record by where it came from, not the source id it names', () => {
-    const journal = record('b', '2026-11-07', 70, 'collector-statement');
-    const row = byId(build({ evidence: [ev('e', 'chat-plus', 'paid', '2026-11-08', 70, 'ILS')] }, { charges: [journal] }))['chat-plus'];
-    // A journal record that names a collector source is still the operator's: it wins over the nearby evidence.
-    expect(row.lastCharge).toMatchObject({ at: '2026-11-07', source: 'journal' });
-  });
 
   it('compares a charge split into statement parts as a whole, per statement', () => {
     const parts = { evidence: [{ ...ev('p1', 'chat-plus', 'paid', '2026-11-07', 23.34, 'ILS', 'statement'), source: 'card-a' }, { ...ev('p2', 'chat-plus', 'paid', '2026-11-08', 23.33, 'ILS', 'statement'), source: 'card-a' }, { ...ev('p3', 'chat-plus', 'paid', '2026-11-09', 23.33, 'ILS', 'statement'), source: 'card-a' }] };
@@ -167,11 +141,6 @@ describe('one evidence source per subscription, the journal first', () => {
     expect(byId(build(later))['chat-plus'].status).toBe('active');
   });
 
-  it('a journal charge orders by its date, not when it was recorded, even if it names a collector source', () => {
-    const failure = { evidence: [{ ...ev('f', 'chat-plus', 'failed', '2026-11-20', null, null), at: '2026-11-20T15:00:00Z' }] };
-    const row = byId(build(failure, { charges: [record('m', '2026-11-20', 70, 'collector-statement')] }))['chat-plus'];
-    expect(row.status).toBe('active');
-  });
 
   it('scrubs card numbers in any layout from merchant labels and refuses addresses as payment methods', () => {
     for (const merchant of ['PAY 4111.1111.1111.1111 STREAM', 'PAY 4111\u20111111\u20111111\u20111111 STREAM', 'PAY 4111    1111    1111    1111 STREAM']) {
@@ -194,15 +163,32 @@ describe('round 7 regressions', () => {
     expect(read.amount).toBe(70);
   });
 
-  it('matches a journal charge to a merged receipt by its span, and never hides a different payment nearby', () => {
-    const merged = { evidence: [{ ...ev('m', 'chat-plus', 'paid', '2026-11-04', 70, 'ILS'), paid_through: '2026-11-07' }, { ...ev('s', 'chat-plus', 'paid', '2026-11-09', 55, 'ILS', 'statement'), source: 'card-a' }] };
-    const row = byId(build(merged, { charges: [record('j', '2026-11-08', 70)] }))['chat-plus'];
-    // The ₪70 journal entry is the merged receipt (span 4–7 Nov, one day away); the ₪55 statement line is its own payment.
-    expect(row.lastCharge).toMatchObject({ at: '2026-11-09', amount: 55, source: 'statement' });
-  });
 
   it('compares journal entries one by one in the price check', () => {
     const row = byId(build({ evidence: [] }, { charges: [record('a', '2026-11-06', 30), record('b', '2026-11-07', 70)] }))['chat-plus'];
     expect(row.conditions).toEqual([]);
+  });
+});
+
+describe('charges come from one place per subscription', () => {
+  const record = (id: string, date: string, amount: number, extra: Record<string, unknown> = {}) => validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 'chat-plus', amount, currency: 'ILS', date, evidence: 'billing_page', ...extra });
+
+  it('uses the collector evidence when there is any, and the journal otherwise; never both', () => {
+    const withEvidence = byId(build({ evidence: [ev('r', 'chat-plus', 'paid', '2026-11-07', 70, 'ILS')] }, { charges: [record('j', '2026-11-08', 70), record('k', '2026-11-09', 30)] }))['chat-plus'];
+    expect(withEvidence.lastCharge).toMatchObject({ at: '2026-11-07', source: 'receipt' });
+    expect(withEvidence.conditions).toEqual([]);
+    const journalOnly = byId(build({ evidence: [] }, { charges: [record('j', '2026-11-08', 70)] }))['chat-plus'];
+    expect(journalOnly.lastCharge).toMatchObject({ at: '2026-11-08', source: 'journal' });
+    expect(journalOnly.renewal).toMatchObject({ state: 'scheduled', nextRenewsAt: '2026-12-07' });
+  });
+
+  it('a journal entry never hides a receipt time in dunning', () => {
+    const events = { evidence: [{ ...ev('p', 'chat-plus', 'paid', '2026-11-20', 70, 'ILS'), at: '2026-11-20T09:00:00Z' }, { ...ev('f', 'chat-plus', 'failed', '2026-11-20', null, null), at: '2026-11-20T15:00:00Z' }] };
+    expect(byId(build(events, { charges: [record('j', '2026-11-20', 70)] }))['chat-plus'].status).toBe('past_due');
+  });
+
+  it('reads a saved payment method or cancel page an earlier version accepted as absent', () => {
+    const result = buildProductOverview(config, { subscriptions }, '2026-11', { 'chat-plus': { paymentMethod: 'PayPal owner@example.invalid', cancelUrl: 'http://x.example', updatedAt: '2026-11-01T00:00:00Z' } as never }, { routing: false }, { today: TODAY });
+    expect(byId(result)['chat-plus']).toMatchObject({ paymentMethod: null, cancelUrl: null });
   });
 });

@@ -1,6 +1,6 @@
 import { loadConfig, type AppConfig } from './config';
 import { currentMonth, journalRecordsFromRows, safePaymentMethod, type FinancialRecord } from './accounting';
-import { BILLABLE_STATUSES, SUBSCRIPTION_BILLING_FIELDS, chargedWhileCancelled, evidenceCharges, mergeWithJournal, parseEvidence, paymentFailure, type UnknownCharge, SUBSCRIPTION_CATEGORIES, SUBSCRIPTION_KINDS, chargesBySubscription, deriveRenewal, lastCharge, localDate, monthToDate, priceConditions, type LastCharge, type Renewal, type SubscriptionCategory, type SubscriptionCondition, type SubscriptionKind } from './renewals';
+import { BILLABLE_STATUSES, SUBSCRIPTION_BILLING_FIELDS, chargedWhileCancelled, evidenceCharges, chargesFromOneSource, parseEvidence, paymentFailure, type UnknownCharge, SUBSCRIPTION_CATEGORIES, SUBSCRIPTION_KINDS, chargesBySubscription, deriveRenewal, lastCharge, localDate, monthToDate, priceConditions, type LastCharge, type Renewal, type SubscriptionCategory, type SubscriptionCondition, type SubscriptionKind } from './renewals';
 import { readSubscriptionOverrides, type SubscriptionOverride } from './subscription-overrides';
 import { journalStoreFor, overridesStoreFor, readSnapshot, type Scope } from './storage';
 import { credentialSafeName } from './redact';
@@ -148,6 +148,13 @@ function orphanEvidence(evidence: ReturnType<typeof parseEvidence>['evidence'], 
   return evidence.filter(row => row.status === 'paid' && row.date <= today && !known.has(row.subscriptionId))
     .map(row => ({ date: row.date, amount: row.amount!, currency: row.currency!, merchant: row.merchant, evidence: row.evidence }));
 }
+/** Saved edits are read with today's rules: a payment method or cancel page an earlier version accepted is dropped. */
+const safeOverride = (override: SubscriptionOverride): SubscriptionOverride => {
+  const result = { ...override };
+  if (result.paymentMethod !== undefined && result.paymentMethod !== null && safePaymentMethod(result.paymentMethod) === null) delete result.paymentMethod;
+  if (result.cancelUrl !== undefined && result.cancelUrl !== null && httpsUrl(result.cancelUrl) === null) delete result.cancelUrl;
+  return result;
+};
 /** Product projection: subscriptions are commercial plans, never credential rows. */
 /** `charges` are the tenant's journal records (other kinds are ignored); `today` is the tenant-local date the renewals are judged against. */
 export type RenewalInput = { charges?: FinancialRecord[]; today?: string };
@@ -162,7 +169,7 @@ export function buildProductOverview(config: AppConfig, input: unknown, month = 
   // Legacy provider notes become rows only as subscriptions (ids by position, unchanged from before Renewals).
   // Metered (payg/prepaid) accounts are declared as explicit inventory rows with an id, never derived from a note.
   const subscriptions = [...authoritative, ...rows(snapshot.providers).filter(value => !coveredProviders.has(key(text(value.provider))) && (text(value.billing).toLowerCase().includes('subscription') || text(value.status) === 'cancelled')).map(legacyProvider)];
-  const unique = [...new Map(subscriptions.map(value => [value.id, value])).values()].map(value => overrides[value.id] ? { ...value, ...(value.stableId ? overrides[value.id] : withoutRenewalFields(overrides[value.id])), stableId: value.stableId, costEvidence: overrides[value.id].costEvidence ?? value.costEvidence, sourceNote: `${value.sourceNote} Manual update saved ${overrides[value.id].updatedAt}.`, observedAt: overrides[value.id].updatedAt } : value);
+  const unique = [...new Map(subscriptions.map(value => [value.id, value])).values()].map(value => overrides[value.id] ? { ...value, ...safeOverride(value.stableId ? overrides[value.id] : withoutRenewalFields(overrides[value.id])), stableId: value.stableId, costEvidence: overrides[value.id].costEvidence ?? value.costEvidence, sourceNote: `${value.sourceNote} Manual update saved ${overrides[value.id].updatedAt}.`, observedAt: overrides[value.id].updatedAt } : value);
   const accountEmails = new Map((config.accounts ?? []).map(account => [account.key, account.email?.trim()]));
   for (const value of unique) {
     const emails = [...new Set(value.accountKeys.map(accountKey => accountEmails.get(accountKey)).filter((email): email is string => Boolean(email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))))];
@@ -176,7 +183,7 @@ export function buildProductOverview(config: AppConfig, input: unknown, month = 
   const fromEvidence = chargesBySubscription(evidenceCharges(billing.evidence, today), today);
   for (const value of unique) {
     // Charges link by id; a position-derived id is not stable enough to carry them.
-    const own = value.stableId ? mergeWithJournal([...charges.get(value.id) ?? [], ...fromEvidence.get(value.id) ?? []]) : [];
+    const own = value.stableId ? chargesFromOneSource([...charges.get(value.id) ?? [], ...fromEvidence.get(value.id) ?? []]) : [];
     const failures = value.stableId ? billing.evidence.filter(row => row.subscriptionId === value.id && row.status === 'failed') : [];
     const dunning = paymentFailure(failures, own, today);
     // A failed payment with no later success makes an active plan past due (the provider is retrying).

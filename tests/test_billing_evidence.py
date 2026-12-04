@@ -359,8 +359,22 @@ class RoundSevenTests(unittest.TestCase):
 
     def test_an_unreadable_paid_amount_never_falls_back_to_the_total(self):
         self.assertEqual(evidence.receipt_amount('Amount paid | 0.00 | Total $60.00'), (None, None))
-        self.assertEqual(evidence.receipt_amount('Amount paid\nTotal $60.00'), (None, None))
+        # A label without any number says nothing about the amount: the receipt's total stands.
+        self.assertEqual(evidence.receipt_amount('You paid with PayPal.\nTotal $60.00'), (60.0, 'USD'))
+        self.assertEqual(evidence.receipt_amount('Amount paid | 0.00 | Total $60.00\nA payment of $60.00 is required.'), (None, None))
         self.assertEqual(evidence.classify('Billing', 'Your card could not be charged.'), 'failed')
+
+
+class RoundEightTests(unittest.TestCase):
+    def test_switching_receipts_to_a_statement_never_counts_both(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 's.csv'; state = str(Path(directory) / 'state.json')
+            path.write_text('date,merchant,amount\n2026-11-07,CHAT SUBSCR,60.00\n')
+            spec = {'path': str(path), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD'}
+            receipt_rule = {'subscription_id': 'chat-plus', 'from': r'@chat\.example'}
+            evidence.collect({'merchants': [receipt_rule], 'statements': [spec]}, mail('c:0', '2026-11-07', 'Chat <noreply@chat.example>', 'Your receipt', 'Amount paid $60.00'), TODAY, state)
+            later = evidence.collect({'merchants': [{'subscription_id': 'chat-plus', 'descriptor': 'CHAT SUBSCR'}], 'statements': [spec]}, '', TODAY, state)
+            self.assertEqual([(r['evidence'], r['amount']) for r in later['evidence'] if r['status'] == 'paid'], [('statement', 60.0)])
 
 
 if __name__ == '__main__':

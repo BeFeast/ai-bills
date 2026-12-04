@@ -33,8 +33,8 @@ CONDITIONAL = re.compile(r"\b(?:if|in case|should)\b", re.I)
 PAID = re.compile(r"amount paid|payment (?:received|confirmed|confirmation|successful)|successfully (?:paid|charged|processed)|"
                   r"you(?:'ve| have)? (?:been charged|paid)|thank(?:s| you) for your (?:payment|purchase)|receipt (?:for|from)|your receipt|paid on|"
                   r"we(?:'ve| have) charged|has been charged|was charged", re.I)
-DUE = re.compile(r"amount due|total due|balance due|payment due|\bdue\b|outstanding|upcoming (?:payment|charge|invoice)|will be charged|pay now|unpaid", re.I)
-TOTAL = re.compile(r"amount paid|total(?: charged| paid)?|amount charged|you(?:'ve| have)? paid|been charged|payment of", re.I)
+DUE = re.compile(r"amount due|total due|balance due|payment due|\bdue\b|outstanding|required|please pay|upcoming (?:payment|charge|invoice)|will be charged|pay now|unpaid", re.I)
+TOTAL = re.compile(r"amount paid|total(?: charged| paid)?|amount charged|you(?:'ve| have)? paid|been charged", re.I)
 SYMBOLS = {'$': 'USD', '₪': 'ILS', '€': 'EUR', '£': 'GBP', '¥': 'JPY'}
 CODES = {'USD', 'ILS', 'EUR', 'GBP', 'CAD', 'AUD', 'CHF', 'JPY', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK', 'INR', 'BRL', 'MXN', 'SGD', 'HKD', 'NZD', 'KWD', 'AED', 'NIS'}
 NUMBER = r"\d{1,3}(?:[ \u00a0]\d{3})+(?:[.,]\d{1,3})?|\d[\d.,]*\d|\d"
@@ -98,7 +98,7 @@ def amounts(text):
     return out
 
 
-PAID_LINE = re.compile(r"amount paid|you(?:'ve| have)? paid|been charged|amount charged|total (?:charged|paid)|payment of", re.I)
+PAID_LINE = re.compile(r"amount paid|you(?:'ve| have)? paid|been charged|amount charged|total (?:charged|paid)", re.I)
 
 
 def receipt_amount(text):
@@ -121,9 +121,9 @@ def receipt_amount(text):
         found = amounts(line)
         if found:
             return found[-1] if found[-1][0] > 0 else (None, None)
-    # A 'paid' label whose amount cannot be read (no currency, or a zero) means no charge can be stated: never fall back
-    # to the invoice total.
-    if paid_lines:
+    # A 'paid' label that carries a number we cannot read (no currency, or a zero) means no charge can be stated: never
+    # fall back to the invoice total. A label without any number ('You paid with PayPal') says nothing about the amount.
+    if any(re.search(r'\d', line) for line in paid_lines):
         return (None, None)
     if any(DUE.search(line) and any(a[0] > 0 for a in amounts(line)) for line in lines):
         return (None, None)
@@ -366,8 +366,16 @@ def collect(config, receipts_text='', today=None, state_path=None):
     # The state keeps the raw rows; parts are merged after the union, so a part seen in an earlier run and its
     # sibling seen now still become one charge.
     rows = merge_parts(with_state(receipts + statements, state_path, today))
-    # The source rule applies to kept rows too: a statement line saved before a receipt rule was added stops counting.
-    rows = [r for r in rows if not (r.get('evidence') == 'statement' and r.get('subscription_id') in by_receipt)]
+    # The source rule applies to kept rows too: a subscription's paid evidence comes only from its current source
+    # (receipts when it has a receipt rule, else its statement), so changing the rules never leaves both sources counted.
+    # Payment failures always come from receipts and are kept whatever the paid source is.
+    by_statement = {r['subscription_id'] for r in statement_rules}
+    def current(r):
+        if r.get('status') != 'paid':
+            return True
+        sub = r.get('subscription_id')
+        return (r.get('evidence') == 'receipt' and sub in by_receipt) or (r.get('evidence') == 'statement' and sub in by_statement and sub not in by_receipt)
+    rows = [r for r in rows if current(r)]
     return {'observedAt': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'evidence': rows, 'unknown': unknown + other}
 
 

@@ -103,8 +103,9 @@ Each subscription gets derived fields that are never written back:
 - paid rows become charges for renewal roll-forward, last charge and price change. Each merchant rule reads one
   source (receipts by `from`/`subject`, or a card statement by `descriptor`), so a subscription's evidence comes from
   one place; when both kinds of rule name a subscription, its receipts count and its statement lines are dropped.
-  A journal charge is the operator's record and absorbs one evidence row of the same amount (±0.5%) and currency
-  within 3 days of the row's span (a merged receipt spans its parts), closest first; other evidence still counts;
+  A subscription's charges come from one place: its collector evidence when it has any, otherwise the journal; the
+  two are never mixed (journal charges still count in the accounting totals). When the rules for a subscription change
+  source, kept rows of the old source stop counting;
 - a failed payment with no successful charge on or after it sets `payment_failed` and turns an `active` plan
   into `past_due` (`statusDerived: true`);
 - a charge after `ends_at` of a cancelled or expired plan (without `ends_at`: within 45 days) sets
@@ -120,7 +121,8 @@ wording is read per sentence and ignores conditional sentences. A payment and a 
 time when the receipt carries one, otherwise the payment counts as later. Receipts of one subscription within 3 days
 merge into one charge (a plan change bills in parts); statement lines never merge, and the price check compares the
 latest statement line together with the same statement's lines of the 3 days before it (journal entries and receipts
-are compared one by one). A receipt whose 'amount paid' cannot be read yields no charge, never the invoice total. A
-stored charge whose payment method an earlier version accepted is read without that field. The ntfy `dunning:<id>` alert uses
+are compared one by one). A receipt whose 'amount paid' carries a number that cannot be read yields no charge, never
+the invoice total. A stored charge or saved edit whose payment method (or cancel page) an earlier version accepted is
+read without that field. The ntfy `dunning:<id>` alert uses
 collector evidence only (it does not read the journal), so a payment recorded only by hand clears the dashboard state
 but not the alert until a receipt or statement shows it.

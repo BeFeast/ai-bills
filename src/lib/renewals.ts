@@ -39,9 +39,8 @@ export type SubscriptionCondition =
 export type BillingEvidence = { id: string; subscriptionId: string; status: 'paid' | 'failed'; date: string; at: string | null; paidThrough: string | null; source: string | null; amount: number | null; currency: string | null; evidence: 'receipt' | 'statement'; paymentMethod: string | null; merchant: string };
 /** A paid row from a receipt or statement that matches no merchant rule: shown to the operator, never counted. */
 export type UnknownCharge = { date: string; amount: number; currency: string; merchant: string; evidence: 'receipt' | 'statement' };
-/** Within this many days of a journal charge, evidence of the same amount (±0.5%) and currency is that charge. */
+/** Statement lines of one statement within this many days are compared with the price as a whole. */
 const SAME_PAYMENT_DAYS = 3;
-const SAME_PAYMENT_GAP = 0.005;
 /** A cancelled plan charged within this many days without a recorded end date still raises the condition. */
 const CANCELLED_LOOKBACK_DAYS = 45;
 export type LastCharge = { at: string; amount: number | null; currency: string | null; source: 'declared' | 'journal' | 'receipt' | 'statement'; paymentMethod: string | null };
@@ -144,29 +143,13 @@ export function evidenceCharges(evidence: BillingEvidence[], today: string): Fin
   }));
 }
 /**
- * Journal charges and collector evidence for one subscription. Evidence comes from a single source per subscription
- * (the collector's merchant rules read receipts or a statement, never both), so it is never matched against itself.
- * A journal charge is the operator's record and takes precedence: it absorbs one evidence row of the same amount
- * (±0.5%) and currency within SAME_PAYMENT_DAYS of the row's span (a merged receipt spans its parts), the closest first,
- * so a payment entered by hand never counts twice and a different payment nearby is never hidden.
+ * The charges of one subscription come from one place: its collector evidence when it has any (the collector's merchant
+ * rules read receipts or a statement, never both), otherwise the operator's journal. The two are never mixed, so no
+ * payment can be counted from both and nothing has to be matched. Journal charges still count in the accounting totals.
  */
-export function mergeWithJournal(charges: FinancialRecord[]): FinancialRecord[] {
-  const order = (a: FinancialRecord, b: FinancialRecord) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id);
-  const journal = charges.filter(row => !row.id.startsWith('evidence-')).sort(order);
-  const evidence = charges.filter(row => row.id.startsWith('evidence-')).sort(order);
-  // A merged evidence row spans its parts (`date` to the last part, carried in observedAt's day): distance is to that span.
-  const distance = (entry: FinancialRecord, row: FinancialRecord) => {
-    const last = row.observedAt.slice(0, 10) > row.date ? row.observedAt.slice(0, 10) : row.date;
-    return entry.date < row.date ? daysBetween(entry.date, row.date) : entry.date > last ? daysBetween(last, entry.date) : 0;
-  };
-  const taken = new Set<string>();
-  for (const entry of journal) {
-    const twin = evidence.filter(row => !taken.has(row.id) && row.currency === entry.currency && distance(entry, row) <= SAME_PAYMENT_DAYS
-      && Math.abs(row.amount - entry.amount) <= Math.max(Math.abs(row.amount), Math.abs(entry.amount)) * SAME_PAYMENT_GAP + 1e-9)
-      .sort((a, b) => distance(entry, a) - distance(entry, b) || order(a, b))[0];
-    if (twin) taken.add(twin.id);
-  }
-  return [...journal, ...evidence.filter(row => !taken.has(row.id))].sort((a, b) => a.date.localeCompare(b.date) || a.observedAt.localeCompare(b.observedAt));
+export function chargesFromOneSource(charges: FinancialRecord[]): FinancialRecord[] {
+  const evidence = charges.filter(row => row.id.startsWith('evidence-'));
+  return (evidence.length ? evidence : charges).slice().sort((a, b) => a.date.localeCompare(b.date) || a.observedAt.localeCompare(b.observedAt));
 }
 /** When an event happened, for ordering a payment against a failure: its time when known, else the end of its day for a
  * payment and the start of the day for a failure (on a day with an unknown order the payment counts as later). */
