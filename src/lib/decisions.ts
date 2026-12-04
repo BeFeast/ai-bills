@@ -4,7 +4,9 @@ import { journalRecords, renewalEvents, snapshots, subscriptionOverrides } from 
 import { withTenant, type Db } from './db';
 import type { AppConfig } from './config';
 import type { DecisionSummary, ProductOverview, ProductSubscription } from './overview';
+import { safePaymentMethod } from './accounting';
 import { BILLABLE_STATUSES, addPeriods, scheduleAnchor } from './renewals';
+import type { QuotaUse } from './renewal-quota';
 
 /**
  * Renewal decision loop (Renewals PR 3). Five days before a charge (`decisionDays`), one Telegram card per subscription
@@ -162,7 +164,12 @@ export type PlanOptions = { decisionDays?: number; includeConfigured?: boolean; 
 export const RESEND_AFTER_MS = 3 * 60_000;
 
 const daysUntil = (from: string, to: string) => Math.round((Date.parse(`${to}T12:00:00Z`) - Date.parse(`${from}T12:00:00Z`)) / 86_400_000);
-const money = (amount: number | null, currency: string) => amount === null ? 'price not recorded' : new Intl.NumberFormat('en', { style: 'currency', currency }).format(amount);
+const money = (amount: number | null, currency: string) => {
+  if (amount === null) return 'price not recorded';
+  // A currency code Intl does not know is shown as recorded rather than failing the whole plan.
+  try { return new Intl.NumberFormat('en', { style: 'currency', currency }).format(amount); } catch { return `${amount} ${currency}`; }
+};
+const percent = (value: number | null) => value === null ? 'unknown' : `${Math.round(value)}%`;
 const of = (events: RenewalEvent[], subscriptionId: string, period: string, kind: EventKind) => events.filter(event => event.kind === kind && event.subscriptionId === subscriptionId && event.period === period);
 /**
  * The decision in force for a period: the latest one a person made (link or dashboard). A default Keep counts only when
@@ -200,24 +207,34 @@ function charged(subscription: ProductSubscription | undefined, period: string):
   return Boolean(renewal && renewal.state !== 'none' && renewal.confirmedBy.length && renewal.nextRenewsAt && (period < renewal.nextRenewsAt || (renewal.state === 'period_unknown' && period === renewal.nextRenewsAt)));
 }
 
-/** The text of a card. API-equivalent value is shown on its own line and is never added to the price. */
-function cardLines(subscription: ProductSubscription, overview: ProductOverview, period: string): string[] {
+/**
+ * The text of a card: price and payment card, last charge, quota use over the billing period, and the API-equivalent
+ * value. Every figure has its own line and says «unknown» when it is not recorded, never left out or guessed. The
+ * API-equivalent value is an estimate from metered usage and is never added to the price or to a payment.
+ * `quota`: the weekly quota use over the period (`readQuotaUse`); undefined or null when it was not read or not known.
+ */
+export function cardLines(subscription: ProductSubscription, overview: ProductOverview, period: string, quota?: QuotaUse | null): string[] {
+  const every = subscription.period === 'year' ? 'year' : subscription.period === 'month' ? 'month' : 'billing period';
+  // The card that pays: the plan's own label, else the one the last charge was paid with (both last four digits at most).
+  const card = subscription.paymentMethod ?? safePaymentMethod(subscription.lastCharge?.paymentMethod);
+  const last = subscription.lastCharge;
   // The account first: two plans of one provider can look alike, and each card's buttons act on one of them only.
   const lines = [`Account: ${subscription.billingAccount && subscription.billingAccount !== subscription.label ? `${subscription.label} (billed to ${subscription.billingAccount})` : subscription.label}`,
-    `${subscription.plan} · ${money(subscription.amount, subscription.currency)} per ${subscription.period === 'year' ? 'year' : subscription.period === 'month' ? 'month' : 'billing period'}`,
-    `Charge on ${period}${subscription.paymentMethod ? ` to ${subscription.paymentMethod}` : ''}`];
-  if (subscription.lastCharge) lines.push(`Last charge ${subscription.lastCharge.at}${subscription.lastCharge.amount !== null && subscription.lastCharge.currency ? `: ${money(subscription.lastCharge.amount, subscription.lastCharge.currency)}` : ''}`);
+    `${subscription.plan} · ${money(subscription.amount, subscription.currency)} per ${every}`,
+    `Payment card: ${card ?? 'unknown'}`,
+    `Charge on ${period}`,
+    `Last charge: ${last ? `${last.at} · ${last.amount !== null && last.currency ? money(last.amount, last.currency) : 'amount unknown'}` : 'unknown'}`,
+    `Quota use since ${quota?.since ?? 'the period start'}: ${quota && quota.peakPercent !== null ? `weekly limit peak ${percent(quota.peakPercent)}, latest ${percent(quota.latestPercent)} (${quota.latestAt?.slice(0, 10) ?? 'date unknown'})` : 'unknown'}`];
   // The label carries the account emails linked through the subscription's account keys (overview), the names usage rows use.
-  // An email shared with another subscription (one login at two providers) cannot be split: no usage line then.
+  // An email shared with another subscription (one login at two providers) cannot be split: no usage figure then.
   const labels = overview.subscriptions.filter(other => other.id !== subscription.id).flatMap(other => other.label.split(', '));
   const names = new Set(subscription.accountKeys.length ? subscription.label.split(', ').filter(name => !labels.includes(name)) : []);
   const usage = (overview.usage.byAccount ?? []).filter(row => names.has(row.name));
-  if (usage.length) {
-    const tokens = usage.reduce((total, row) => total + row.tokens, 0);
-    const priced = usage.every(row => row.apiEquivalentUsd !== null);
-    const api = usage.reduce((total, row) => total + (row.apiEquivalentUsd ?? row.pricedApiEquivalentUsd ?? 0), 0);
-    lines.push(`Calendar month so far: ${tokens.toLocaleString('en')} tokens · API equivalent ${priced ? money(api, 'USD') : api > 0 ? `at least ${money(api, 'USD')}` : 'unknown'} (an estimate, not a payment)`);
-  }
+  const tokens = usage.reduce((total, row) => total + row.tokens, 0);
+  const priced = usage.every(row => row.apiEquivalentUsd !== null);
+  const api = usage.reduce((total, row) => total + (row.apiEquivalentUsd ?? row.pricedApiEquivalentUsd ?? 0), 0);
+  const value = !usage.length ? 'unknown' : priced ? money(api, 'USD') : api > 0 ? `at least ${money(api, 'USD')}` : 'unknown';
+  lines.push(`API equivalent, ${overview.month} so far: ${value}${usage.length ? ` from ${tokens.toLocaleString('en')} tokens` : ''} (an estimate, not a payment; not added to the price)`);
   for (const condition of subscription.conditions ?? []) {
     if (condition.kind === 'price_change') lines.push(`Price changed: last charge ${money(condition.chargeAmount, condition.currency)} vs ${money(condition.expectedAmount, condition.currency)}`);
     if (condition.kind === 'payment_failed') lines.push(`Payment failed since ${condition.since}`);

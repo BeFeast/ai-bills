@@ -402,6 +402,28 @@ describe('review round 7: routes and stores', () => {
     expect(answer.cards[0].buttons.map((button: { url: string }) => button.url)).toEqual(['', '', '', '']);
   });
 
+  it('5b: a card carries the quota use over its billing period from the stored quota history', async () => {
+    await env();
+    const tenant = await ensureTenant(db, 'decisions-plan-quota');
+    const { localDate } = await import('../src/lib/renewals');
+    const { defaultTenantSlug } = await import('../src/lib/db');
+    const { storeSnapshot } = await import('../src/lib/snapshot-store');
+    const soon = new Date(Date.parse(`${localDate('Asia/Jerusalem')}T12:00:00Z`) + 2 * 86_400_000).toISOString().slice(0, 10);
+    const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+    const subscriptions = [{ ...row, renews_at: soon, account_keys: ['claude-personal'], payment_method: 'Visa 0000' }];
+    // Two collector passes, each with the account's newest quota observation; another account's observation is not this plan's.
+    await storeSnapshot(db, tenant.id, JSON.stringify({ subscriptions, claude_usage: { 'claude-personal': { ok: true, fetched_at: ago(3), data: { seven_day: { utilization: 80 } } }, 'claude-work': { ok: true, fetched_at: ago(3), data: { seven_day: { utilization: 99 } } } } }), ago(3));
+    await storeSnapshot(db, tenant.id, JSON.stringify({ subscriptions, claude_usage: { 'claude-personal': { ok: true, fetched_at: ago(1), data: { seven_day: { utilization: 40 } } } } }), ago(1));
+    current.tenant = { id: tenant.id, slug: defaultTenantSlug(), role: 'owner', userId: null, email: null, access: 'ingest' };
+    const route = await import('../src/app/api/renewals/plan/route');
+    const answer = await (await route.POST(new Request('https://zecori.example/api/renewals/plan?dry_run=1', { method: 'POST' }))).json();
+    const card = answer.cards.find((value: { subscriptionId: string }) => value.subscriptionId === 'pro-a');
+    expect(card.lines).toContain('Payment card: Visa 0000');
+    expect(card.lines).toContain('Last charge: unknown');
+    const { addPeriods } = await import('../src/lib/renewals');
+    expect(card.lines).toContain(`Quota use since ${addPeriods(soon, 'month', -1)}: weekly limit peak 80%, latest 40% (${ago(1).slice(0, 10)})`);
+  });
+
   it('6: another tenant\'s account keys never resolve to the instance configuration\'s emails', async () => {
     await env();
     const tenant = await ensureTenant(db, 'decisions-other-tenant');
