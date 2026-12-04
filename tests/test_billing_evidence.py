@@ -820,5 +820,11 @@ class RoundThirtyThreeTests(unittest.TestCase):
         self.assertFalse(evidence.is_failure('Billing update', 'We were unable to process the store credit.', first=False))
 
 
+class RoundThirtyFourTests(unittest.TestCase):
+    def test_an_attribution_with_an_address_is_a_quote(self):
+        text = 'Thanks, your payment went through. On Fri, Nov 27, 2026 at 10:30 AM Stripe Support <support@stripe.com> wrote: Your payment failed.'
+        self.assertFalse(evidence.is_failure('Re: Billing', text, first=False))
+
+
 if __name__ == '__main__':
     unittest.main()

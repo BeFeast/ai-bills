@@ -128,9 +128,10 @@ def stated_failure(sentence):
 
 # Anywhere in the text, not only at a line start: a print view flattens HTML blocks, so a reply attribution can follow
 # the new text on the same line. A bare 'From:' is no quote marker (a store's own 'From: Example Store' header line).
-# The attribution never crosses a sentence end ('On December 4, your card was declined. … On Fri, Nov 27, X wrote:'
-# starts at the second 'On'); a dot inside a time or a date ('10.30', '27.11') is allowed.
-QUOTE_START = re.compile(r'\bOn\s(?:[^\n.!?]|\.(?=\d)){0,200}?\bwrote:|-{2,}\s*(?:Original|Forwarded) Message\s*-{2,}', re.I)
+# The attribution never crosses a sentence end, a '.', '!' or '?' followed by a space ('On December 4, your card was
+# declined. … On Fri, Nov 27, X wrote:' starts at the second 'On'); a dot inside a token is allowed ('stripe.com',
+# '10.30', '27.11').
+QUOTE_START = re.compile(r'\bOn\s(?:[^\n.!?]|[.!?](?=\S)){0,200}?\bwrote:|-{2,}\s*(?:Original|Forwarded) Message\s*-{2,}', re.I)
 
 
 def own_text(text):

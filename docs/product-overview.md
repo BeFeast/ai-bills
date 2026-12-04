@@ -104,7 +104,7 @@ receipt}`; free text gives no reliable amount, and a payment wrongly read from a
 config); its decimal mark may be configured (`decimal`), otherwise ambiguous values such as `1.234` are refused, and
 credits (minus, parentheses, `CR`) are never charges; a currency symbol or code in the cell must agree with the
 statement's currency. Statements that mark refunds only in a type column configure `type_column` and `charge_types`.
-A line with more or fewer fields than the header is skipped as malformed. With a `reference_column`, a reference is
+A file with a line of more or fewer fields than the header is not read (its month keeps its last read). With a `reference_column`, a reference is
 the transaction itself: its last line (in a later statement month) is in force, so a VOID
 replaces the earlier line. Every statement file is one statement month, named in its file name (`card-a-2026-11.csv`), and a card keeps exactly one
 file per month: a corrected export replaces the file. Two files of one card and month are ambiguous: neither is read,
