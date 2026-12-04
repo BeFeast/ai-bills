@@ -227,7 +227,9 @@ def billing_conditions(snapshot, today):
         def moment(r, paid_row):
             day = str(r.get("paid_through") or r["date"])[:10] if paid_row else r["date"][:10]
             at = r.get("at")
-            return at[:19] if isinstance(at, str) and at[:10] >= r["date"][:10] and (not paid_row or at[:10] == day) else day + ("T23:59:59" if paid_row else "T00:00:00")
+            # Without a time a payment counts from the start of its day and a failure until its end (same rule as the app):
+            # on one day the failure is the later event, so dunning stays open when the order is unknown.
+            return at[:19] if isinstance(at, str) and at[:10] >= r["date"][:10] and (not paid_row or at[:10] == day) else day + ("T00:00:00" if paid_row else "T23:59:59")
         # Each subscription's paid evidence comes from one source (receipts or a statement), so nothing is deduplicated here.
         # Payments come only from card statements (same rule as the app); a paid row from an email is ignored.
         paid_rows = [r for r in rows if r.get("status") == "paid" and r.get("evidence") == "statement" and isinstance(r.get("amount"), (int, float)) and r["amount"] > 0]

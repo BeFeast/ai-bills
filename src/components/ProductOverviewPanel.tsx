@@ -214,9 +214,9 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
       {view === 'overview' && subscriptions.length > 4 ? <p style={{ marginTop: 12 }}><button type="button" className="text-link" onClick={() => onView('subscriptions')}>Show all {subscriptions.length} plan entries →</button></p> : null}
     </Card> : null}
 
-    {view === 'subscriptions' && data.unknownCharges?.length ? <Card id="unknown-charges" title="Unmatched recurring charges" subtitle="Seen in receipts or card statements but not linked to any subscription. Not counted anywhere until a merchant rule maps them.">
+    {view === 'subscriptions' && data.unknownCharges?.length ? <Card id="unknown-charges" title="Unmatched recurring charges" subtitle="Seen in card statements but not linked to any subscription. Not counted anywhere until a merchant rule maps them.">
       <Table className="subs-table" columns={unknownColumns} rows={data.unknownCharges} rowKey={row => `${row.merchant}-${row.date}-${row.amount}`} renderCell={(row, column) =>
-        column.key === 'merchant' ? row.merchant : column.key === 'date' ? date(row.date) : column.key === 'amount' ? <span className="tabular">{money(row.amount, row.currency)}</span> : row.evidence === 'statement' ? 'Card statement' : 'Receipt email'} />
+        column.key === 'merchant' ? row.merchant : column.key === 'date' ? date(row.date) : column.key === 'amount' ? <span className="tabular">{money(row.amount, row.currency)}</span> : 'Card statement'} />
     </Card> : null}
 
     {view === 'subscriptions' && metered.length ? <Card id="metered" title="Pay-as-you-go and prepaid" subtitle="No fixed price: not included in the monthly subscription cost. Charges this month come from recorded charges.">

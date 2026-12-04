@@ -153,7 +153,7 @@ class StatementTests(unittest.TestCase):
 
     def test_statement_amounts(self):
         cases = {('60.00', None): (60.0, None), ('1’234.56', None): (1234.56, None), ('1.234,56', None): (1234.56, None), ('14,99', None): (14.99, None),
-                 ('1.234.567', None): (1234567.0, None), ('EUR 60.00', None): (60.0, 'EUR'), ('$60.00', None): (60.0, None),
+                 ('1.234.567', None): (1234567.0, None), ('EUR 60.00', None): (60.0, 'EUR'), ('$60.00', None): (60.0, 'USD'), ('€60.00', None): (60.0, 'EUR'), ('USD €60.00', None): (None, None), ('60,00', '.'): (None, None), ('1,234.50', '.'): (1234.5, None),
                  ('1,234', None): (None, None), ('1.234', None): (None, None), ('1.234', ','): (1234.0, None), ('1,234', '.'): (1234.0, None),
                  ('60.00 CR', None): (None, None), ('60.00 Cr', None): (None, None), ('USD -60.00', None): (None, None), ('(60.00)', None): (None, None),
                  ('60.00 XYZ', None): (None, None), ('0.00', None): (None, None)}
@@ -222,8 +222,8 @@ class AlertOrderTests(unittest.TestCase):
                 {'subscription_id': 'b', 'status': 'paid', 'evidence': 'statement', 'date': '2026-11-19', 'amount': 60, 'currency': 'USD'},
                 {'subscription_id': 'b', 'status': 'failed', 'evidence': 'receipt', 'date': '2026-11-20'}]
         snapshot = {'billing_evidence': {'evidence': rows}, 'subscriptions': [{'id': 'a', 'status': 'active'}, {'id': 'b', 'status': 'active'}]}
-        # A statement line has no time: on the same day the payment counts as the later event.
-        self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}, {'dunning:a': 'ok', 'dunning:b': 'bad'})
+        # A statement line has no time: on the same day the failure counts as the later event (dunning stays open).
+        self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}, {'dunning:a': 'bad', 'dunning:b': 'bad'})
 
     def test_a_paid_row_from_an_email_never_closes_a_failure(self):
         rows = [{'subscription_id': 'a', 'status': 'failed', 'evidence': 'receipt', 'date': '2026-11-20'},
@@ -286,6 +286,43 @@ class GmailRefreshTests(unittest.TestCase):
             self.assertEqual((result.returncode, result.stdout, hits), (1, '', []))
         finally:
             server.shutdown(); server.server_close()
+
+
+class RoundThirteenTests(unittest.TestCase):
+    def spec(self, path, **extra):
+        return {'path': str(path), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD', **extra}
+
+    def test_a_symbol_must_agree_with_the_statement_currency(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 's.csv'
+            path.write_text('date,merchant,amount\n2026-11-10,MUSICAPP,€60.00\n2026-11-11,MUSICAPP,$60.00\n')
+            rows = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [self.spec(path)]}, '', TODAY)['evidence']
+            self.assertEqual([(r['date'], r['currency']) for r in rows], [('2026-11-11', 'USD')])
+
+    def test_refund_types_and_a_later_export_with_the_same_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old, new = Path(directory) / '2026-11-a.csv', Path(directory) / '2026-11-b.csv'
+            old.write_text('date,merchant,amount,ref,type\n2026-11-10,MUSICAPP,60.00,T-1,PURCHASE\n2026-11-12,MUSICAPP,60.00,T-2,REFUND\n')
+            new.write_text('date,merchant,amount,ref,type\n2026-11-10,MUSICAPP,65.00,T-1,PURCHASE\n')
+            spec = self.spec(Path(directory) / '*.csv', reference_column='ref', type_column='type', charge_types=['PURCHASE'])
+            rows = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [spec]}, '', TODAY)['evidence']
+            self.assertEqual([(r['date'], r['amount']) for r in rows], [('2026-11-10', 65.0)])
+
+    def test_one_unreadable_statement_never_hides_the_rest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            good, bad = Path(directory) / 'a.csv', Path(directory) / 'b.csv'
+            good.write_text('date,merchant,amount\n2026-11-10,MUSICAPP,60.00\n')
+            bad.write_bytes(b'date,merchant,amount\n2026-11-11,MUSICAPP,\xff\xfe60\n')
+            result = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [self.spec(Path(directory) / '*.csv')]}, '', TODAY)
+            self.assertEqual([r['amount'] for r in result['evidence']], [60.0])
+            self.assertEqual(result['unreadable_statements'], 1)
+
+    def test_the_state_keeps_only_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'state.json'
+            state.write_text(json.dumps({'evidence': [{'id': 'old', 'subscription_id': 'm', 'status': 'paid', 'date': '2026-11-07', 'amount': 60.0, 'currency': 'USD', 'evidence': 'receipt'}]}))
+            evidence.collect({'merchants': []}, '', TODAY, str(state))
+            self.assertEqual(json.loads(state.read_text())['evidence'], [])
 
 
 if __name__ == '__main__':

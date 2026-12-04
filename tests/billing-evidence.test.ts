@@ -94,11 +94,14 @@ describe('billing evidence from receipts and statements', () => {
 });
 
 describe('review regressions', () => {
-  it('orders a same-day failure after a morning payment by time, and counts the payment last when times are unknown', () => {
+  it('orders a same-day failure after a morning payment by time, and counts the failure last when times are unknown', () => {
     const timed = { evidence: [{ ...ev('a', 'chat-plus', 'paid', '2026-11-20', 70, 'ILS'), at: '2026-11-20T08:00:00Z' }, { ...ev('b', 'chat-plus', 'failed', '2026-11-20', null, null), at: '2026-11-20T18:00:00Z' }] };
     expect(byId(build(timed))['chat-plus'].status).toBe('past_due');
+    // Without times on one day the failure counts as later: dunning stays open (the safe direction).
     const untimed = { evidence: [ev('a', 'chat-plus', 'paid', '2026-11-20', 70, 'ILS'), ev('b', 'chat-plus', 'failed', '2026-11-20', null, null)] };
-    expect(byId(build(untimed))['chat-plus'].status).toBe('active');
+    expect(byId(build(untimed))['chat-plus'].status).toBe('past_due');
+    const nextDay = { evidence: [ev('a', 'chat-plus', 'paid', '2026-11-21', 70, 'ILS'), ev('b', 'chat-plus', 'failed', '2026-11-20', null, null)] };
+    expect(byId(build(nextDay))['chat-plus'].status).toBe('active');
   });
 
 

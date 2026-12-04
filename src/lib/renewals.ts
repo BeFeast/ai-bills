@@ -140,7 +140,7 @@ export function evidenceCharges(evidence: BillingEvidence[], today: string): Fin
     // The source id names the evidence source (receipts, or one statement): parts are only ever summed within it.
     id: `evidence-${row.id}`, sourceId: `collector-${row.evidence}${row.source ? `:${row.source}` : ''}`, sourceRecordId: row.id, accountId: 'collector', provider: 'collector', kind: 'charge',
     // `observedAt` orders a payment against a failure: its time when known, else the end of its last part's day.
-    amount: row.amount!, currency: row.currency!, date: row.date, observedAt: row.at && row.at.slice(0, 10) === (row.paidThrough ?? row.date) ? row.at : `${row.paidThrough ?? row.date}T23:59:59.999Z`, subscriptionId: row.subscriptionId, evidence: row.evidence,
+    amount: row.amount!, currency: row.currency!, date: row.date, observedAt: row.at && row.at.slice(0, 10) === (row.paidThrough ?? row.date) ? row.at : `${row.paidThrough ?? row.date}T00:00:00.000Z`, subscriptionId: row.subscriptionId, evidence: row.evidence,
     ...(row.paymentMethod ? { paymentMethod: row.paymentMethod } : {}),
     ...(row.parts ? { parts: row.parts } : {}),
   }));
@@ -156,7 +156,9 @@ export function chargesFromOneSource(charges: FinancialRecord[]): FinancialRecor
 }
 /** When an event happened, for ordering a payment against a failure: its time when known, else the end of its day for a
  * payment and the start of the day for a failure (on a day with an unknown order the payment counts as later). */
-const moment = (date: string, at: string | null | undefined, paid: boolean) => at && at.slice(0, 10) >= date ? at : `${date}T${paid ? '23:59:59.999' : '00:00:00.000'}Z`;
+// Without a time, a payment counts from the start of its day and a failure until its end: on one day the failure is the
+// later event, so dunning stays open when the order is unknown (the safe direction).
+const moment = (date: string, at: string | null | undefined, paid: boolean) => at && at.slice(0, 10) >= date ? at : `${date}T${paid ? '00:00:00.000' : '23:59:59.999'}Z`;
 /** Dunning: the latest failure has no successful charge on or after it. `since` is the first failure of that run. */
 export function paymentFailure(failures: BillingEvidence[], charges: FinancialRecord[], today: string): SubscriptionCondition | null {
   // Collector charges carry their time in `observedAt`; a journal charge's `observedAt` is when it was recorded, not paid.

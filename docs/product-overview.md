@@ -102,8 +102,11 @@ statement, source, payment_method}`. Emails are read only for payment failures: 
 receipt}`; free text gives no reliable amount, and a payment wrongly read from an email could close a real failure.
 `unknown` lists recurring statement lines that match no rule. A statement must name its currency (a column or the
 config); its decimal mark may be configured (`decimal`), otherwise ambiguous values such as `1.234` are refused, and
-credits (minus, parentheses, `CR`) are never charges. With a `reference_column`, a line the bank corrected keeps its id.
-Statement lines are read fresh from the files every run; only payment failures are kept between runs. The overview derives on read, nothing is written to the
+credits (minus, parentheses, `CR`) are never charges; a currency symbol or code in the cell must agree with the
+statement's currency. Statements that mark refunds only in a type column configure `type_column` and `charge_types`.
+With a `reference_column`, a line the bank corrected keeps its id, and the later file of a glob replaces it. Statement
+lines are read fresh every run; only payment failures are kept between runs; an unreadable file is skipped and counted
+(`unreadable_statements`) without hiding the others. The overview derives on read, nothing is written to the
 journal:
 
 - a subscription's charges come from one place: its statement evidence when it has any, otherwise the journal (journal
@@ -112,7 +115,8 @@ journal:
   together with the same statement's lines of the 3 days before it as a whole (a split charge, or a double charge worth
   a warning);
 - a failed payment with no successful charge after it sets `payment_failed` and turns an `active` plan into `past_due`
-  (`statusDerived: true`). A statement line has no time: on the day of a failure it counts as the later event;
+  (`statusDerived: true`). A statement line has no time: on the day of a failure the failure counts as the later event,
+  so dunning stays open until a payment on a later day (or one with a later time);
 - a charge after `ends_at` of a cancelled or expired plan (without `ends_at`: within 45 days) sets
   `charged_while_cancelled`;
 - `unknownCharges` lists unmatched recurring charges for the operator (never counted, not shown to viewers).
