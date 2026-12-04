@@ -259,3 +259,13 @@ describe('round 17 regressions', () => {
     expect(run({ evidence: [] }).lastCharge).toMatchObject({ at: '2026-11-10', source: 'declared' });
   });
 });
+
+describe('round 24 regressions', () => {
+  it('flags a partial or failed collector read instead of presenting payments as in order', () => {
+    expect(build({ ...billing_evidence, complete: false }).billingEvidenceIncomplete).toBe(true);
+    expect(build({ error: 'unavailable', evidence: [], unknown: [] }).billingEvidenceIncomplete).toBe(true);
+    expect(build({ ...billing_evidence, complete: true }).billingEvidenceIncomplete).toBeUndefined();
+    expect(build(billing_evidence).billingEvidenceIncomplete).toBeUndefined();
+    expect(build(null).billingEvidenceIncomplete).toBeUndefined();
+  });
+});

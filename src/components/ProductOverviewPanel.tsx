@@ -214,6 +214,7 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
       {view === 'overview' && subscriptions.length > 4 ? <p style={{ marginTop: 12 }}><button type="button" className="text-link" onClick={() => onView('subscriptions')}>Show all {subscriptions.length} plan entries →</button></p> : null}
     </Card> : null}
 
+    {view === 'subscriptions' && data.billingEvidenceIncomplete ? <Notice tone="warn" role="status">Billing evidence is incomplete: a card statement or the receipts file could not be read. A failed payment or a charge may be missing below, so “payments in order” is not confirmed until the next complete read.</Notice> : null}
     {view === 'subscriptions' && data.unknownCharges?.length ? <Card id="unknown-charges" title="Unmatched recurring charges" subtitle="Seen in card statements but not linked to any subscription. Not counted anywhere until a merchant rule maps them.">
       <Table className="subs-table" columns={unknownColumns} rows={data.unknownCharges} rowKey={row => `${row.merchant}-${row.date}-${row.amount}`} renderCell={(row, column) =>
         column.key === 'merchant' ? row.merchant : column.key === 'date' ? date(row.date) : column.key === 'amount' ? <span className="tabular">{money(row.amount, row.currency)}</span> : 'Card statement'} />

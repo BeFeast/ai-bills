@@ -246,7 +246,11 @@ def statement_rows(config, today):
     for spec in config.get('statements') or []:
         source = str(spec.get('id') or spec.get('path', ''))
         # Every name a glob matches takes part in choosing the latest export (a symlink too); the chosen file is read once.
-        for path in glob.glob(str(Path(spec.get('path', '')).expanduser())):
+        paths = glob.glob(str(Path(spec.get('path', '')).expanduser()))
+        if not paths:
+            # A configured card with no file at all (moved, deleted, a mount gone) is an incomplete read, not an empty card.
+            failed.append(source); broken.add(source)
+        for path in paths:
             month = STATEMENT_MONTH.search(Path(path).name)
             if not month:
                 failed.append(Path(path).name); broken.add(source)

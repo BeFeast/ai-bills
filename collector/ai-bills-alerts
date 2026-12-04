@@ -213,9 +213,18 @@ def evaluate(snapshot, rules, now):
 
 def billing_conditions(snapshot, today):
     billing = snapshot.get("billing_evidence")
-    # Without a usable evidence read nothing is known: emitting "ok" would clear a real failure or late charge.
-    if not isinstance(billing, dict) or billing.get("error") or not isinstance(billing.get("evidence"), list):
-        return []
+    if not isinstance(billing, dict):
+        return []  # renewals evidence not configured
+    # A partial or failed read (an unreadable or missing statement, a missing receipts file) is itself an alert: the
+    # payment alerts below can raise from it but never clear, so it must be visible that they are held.
+    complete = billing.get("complete") is True and not billing.get("error") and isinstance(billing.get("evidence"), list)
+    held = condition("billing-evidence:incomplete", "P4", "ok" if complete else "warn",
+                     "Billing evidence complete" if complete else "Billing evidence incomplete",
+                     "Every statement and the receipts file were read" if complete else
+                     "A statement or the receipts file could not be read: payment alerts can raise but not clear until it is",
+                     billing.get("unreadable_statements") or 0)
+    if not isinstance(billing.get("evidence"), list) or billing.get("error"):
+        return [held]
     evidence = billing["evidence"]
     by_sub = {}
     for row in evidence:
@@ -253,7 +262,7 @@ def billing_conditions(snapshot, today):
                                  "A cancelled plan was charged; check the provider and the payment method" if late else "No charge after the end date", len(late)))
     # A partial read (an unreadable card, a missing receipts file) only raises: an "ok" from it would clear a late charge
     # or an unpaid invoice that sits in the part that was not read.
-    return out if billing.get("complete") is True else [c for c in out if c["state"] != "ok"]
+    return [held] + (out if complete else [c for c in out if c["state"] != "ok"])
 
 
 def reset_conditions(report):
@@ -298,13 +307,8 @@ def apply_edges(conditions, state_dir, now):
     root = Path(state_dir); root.mkdir(parents=True, exist_ok=True)
     events = []
     for cond in conditions:
-        # The readable name alone can collide ('team/a' and 'team_a'); a digest of the exact key keeps each key its own file.
-        # A state written under the older name is read once as a fallback, so an open alert survives the rename.
-        legacy = root / (re.sub(r"[^A-Za-z0-9._@-]", "_", cond["key"]) + ".state")
-        path = legacy.with_name(legacy.stem + "-" + hashlib.sha256(cond["key"].encode()).hexdigest()[:12] + ".state")
+        path = root / (re.sub(r"[^A-Za-z0-9._@-]", "_", cond["key"]) + ".state")
         previous = {"state": "ok", "severity": None, "since": None}
-        if not path.exists() and legacy.exists():
-            path.write_text(legacy.read_text())  # carried over once; the new file is the one in force from now on
         if path.exists():
             try:
                 previous = json.loads(path.read_text())

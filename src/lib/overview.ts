@@ -55,6 +55,8 @@ export type ProductOverview = {
   features: { routing: boolean };
   /** Recurring-looking charges from receipts or statements that match no subscription: for the operator to map, never counted. */
   unknownCharges?: UnknownCharge[];
+  /** The collector could not read every statement or the receipts file: payment states may be missing. */
+  billingEvidenceIncomplete?: boolean;
 };
 type Row = Record<string, unknown>;
 const row = (value: unknown): Row => value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {};
@@ -219,7 +221,7 @@ export function buildProductOverview(config: AppConfig, input: unknown, month = 
       estimatedApiEquivalentUsd: number(current.estimated_api_equivalent_usd), estimated,
       tokens: number(current.tokens_total), requests: number(current.requests), byClient: groups(current.by_client), byProject: groups(current.by_project), byModel: groups(current.by_model), byAccount: groups(current.by_account, true), unpriced,
       reconciliation: { status: text(reconciliation.status) || 'unknown', confirmedTokens: number(reconciliation.confirmed_tokens), confirmedRequests: number(reconciliation.confirmed_requests), nativeObservations: number(reconciliation.unreconciled_native_observations) },
-      observedAt: Object.keys(current).length ? date(ledger.generated) || date(snapshot.generated) : null, last24h: recentUsage(ledger, snapshot) }, features, unknownCharges: [...billing.unknown, ...orphanEvidence(billing.evidence, unique, today)] };
+      observedAt: Object.keys(current).length ? date(ledger.generated) || date(snapshot.generated) : null, last24h: recentUsage(ledger, snapshot) }, features, unknownCharges: [...billing.unknown, ...orphanEvidence(billing.evidence, unique, today)], ...(billing.complete ? {} : { billingEvidenceIncomplete: true }) };
 }
 export async function productOverview(config: AppConfig = loadConfig(), scope?: Scope): Promise<ProductOverview> {
   // Explicit plans remain useful while usage is unavailable: an unreadable snapshot is an empty one here.

@@ -111,7 +111,7 @@ const label = (value: unknown): string => {
   const clean = ((unaddressed.match(/\p{Nd}/gu) ?? []).length > 4 ? unaddressed.replace(/\S*\p{Nd}\S*/gu, '') : unaddressed).replace(/\s+/g, ' ').trim().slice(0, 40);
   return clean || 'unknown';
 };
-export function parseEvidence(input: unknown, safeMethod: (value: unknown) => string | null): { evidence: BillingEvidence[]; unknown: UnknownCharge[]; covered: Set<string> } {
+export function parseEvidence(input: unknown, safeMethod: (value: unknown) => string | null): { evidence: BillingEvidence[]; unknown: UnknownCharge[]; covered: Set<string>; complete: boolean } {
   const root = input && typeof input === 'object' ? input as Record<string, unknown> : {};
   const list = (value: unknown) => Array.isArray(value) ? value.filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === 'object') : [];
   const money = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value > 0 && value < 1e7 ? value : null;
@@ -133,7 +133,10 @@ export function parseEvidence(input: unknown, safeMethod: (value: unknown) => st
   const unknown = list(root.unknown).flatMap((row): UnknownCharge[] => row.evidence === 'statement' && isDay(row.date) && money(row.amount) !== null && code(row.currency) && label(row.merchant) !== 'unknown'
     ? [{ date: row.date, amount: money(row.amount)!, currency: code(row.currency)!, merchant: label(row.merchant), evidence: source(row.evidence) }] : []);
   const covered = new Set(Array.isArray(root.statement_subscriptions) ? root.statement_subscriptions.filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 200) : []);
-  return { evidence, unknown, covered };
+  // A failed or partial collector read: a failure or a payment may be missing, so statuses derived from it are not final.
+  // No `billing_evidence` at all means renewals evidence is not configured (nothing to be incomplete).
+  const complete = input === undefined || input === null || (!root.error && root.complete !== false);
+  return { evidence, unknown, covered, complete };
 }
 /** Paid evidence as charge records (never stored; derived on read from the latest snapshot). */
 export function evidenceCharges(evidence: BillingEvidence[], today: string): FinancialRecord[] {
