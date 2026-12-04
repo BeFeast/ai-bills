@@ -12,7 +12,7 @@ const subscriptions = [
   { id: 'chat-plus', provider: 'Fixture Chat', plan: 'Plus', status: 'active', amount: 70, currency: 'ILS', period: 'month', renews_at: '2026-11-07' },
   { id: 'grok-plan', provider: 'Fixture Social', plan: 'Premium+', status: 'active', amount: 71, currency: 'ILS', period: 'month', renews_at: '2026-11-04' },
 ];
-const ev = (id: string, subscription_id: string, status: 'paid' | 'failed', date: string, amount: number | null, currency: string | null, evidence = 'receipt') => ({ id, subscription_id, status, date, amount, currency, evidence, payment_method: 'Visa 1234' });
+const ev = (id: string, subscription_id: string, status: 'paid' | 'failed', date: string, amount: number | null, currency: string | null, evidence = status === 'paid' ? 'statement' : 'receipt') => ({ id, subscription_id, status, date, amount, currency, evidence, payment_method: 'Visa 1234' });
 const billing_evidence = { observedAt: '2026-11-29T08:00:00Z', evidence: [
   ev('e1', 'code-tool', 'paid', '2026-10-18', 60, 'USD'), ev('e2', 'code-tool', 'failed', '2026-11-16', null, null), ev('e3', 'code-tool', 'failed', '2026-11-18', null, null),
   ev('e4', 'music-app', 'paid', '2026-09-28', 110.19, 'ILS', 'statement'),
@@ -105,7 +105,7 @@ describe('review regressions', () => {
   it('lists evidence for a subscription that no longer exists instead of dropping it, and scrubs merchant labels', () => {
     const orphan = { evidence: [{ ...ev('o', 'removed-plan', 'paid', '2026-11-10', 9, 'USD'), merchant: 'PAY owner@example.com 4111111111111111 STREAM' }] };
     const result = build(orphan);
-    expect(result.unknownCharges).toEqual([{ date: '2026-11-10', amount: 9, currency: 'USD', merchant: 'PAY STREAM', evidence: 'receipt' }]);
+    expect(result.unknownCharges).toEqual([{ date: '2026-11-10', amount: 9, currency: 'USD', merchant: 'PAY STREAM', evidence: 'statement' }]);
   });
 
   it('opens the editor with the recorded status, not a past_due derived from a failure', async () => {
@@ -175,7 +175,7 @@ describe('charges come from one place per subscription', () => {
 
   it('uses the collector evidence when there is any, and the journal otherwise; never both', () => {
     const withEvidence = byId(build({ evidence: [ev('r', 'chat-plus', 'paid', '2026-11-07', 70, 'ILS')] }, { charges: [record('j', '2026-11-08', 70), record('k', '2026-11-09', 30)] }))['chat-plus'];
-    expect(withEvidence.lastCharge).toMatchObject({ at: '2026-11-07', source: 'receipt' });
+    expect(withEvidence.lastCharge).toMatchObject({ at: '2026-11-07', source: 'statement' });
     expect(withEvidence.conditions).toEqual([]);
     const journalOnly = byId(build({ evidence: [] }, { charges: [record('j', '2026-11-08', 70)] }))['chat-plus'];
     expect(journalOnly.lastCharge).toMatchObject({ at: '2026-11-08', source: 'journal' });
@@ -213,5 +213,13 @@ describe('round 10 regressions', () => {
     const evidence = { evidence: [{ ...ev('m', 'metered', 'paid', '2026-11-30', 60, 'USD'), paid_through: '2026-12-01', parts: [{ date: '2026-11-30', amount: 30 }, { date: '2026-12-01', amount: 30 }] }] };
     const december = buildProductOverview(config, { subscriptions: rows, billing_evidence: evidence }, '2026-12', {}, { routing: false }, { today: '2026-12-02' });
     expect(december.subscriptions[0].monthToDate).toEqual([{ currency: 'USD', amount: 30 }]);
+  });
+});
+
+describe('payments only from statements', () => {
+  it('ignores a paid row an email produced', () => {
+    const row = byId(build({ evidence: [ev('r', 'chat-plus', 'paid', '2026-11-07', 70, 'ILS', 'receipt')] }))['chat-plus'];
+    expect(row.lastCharge).toBeNull();
+    expect(row.renewal?.state).toBe('not_confirmed');
   });
 });

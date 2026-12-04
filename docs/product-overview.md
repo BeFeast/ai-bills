@@ -94,37 +94,27 @@ Each subscription gets derived fields that are never written back:
 - `conditions`: `price_change` when the latest charge differs from `amount` by more than 2% in the
   same currency (exactly 2% is no change).
 
-## Renewals: reconciliation from receipts and statements — 2026-12-04
+## Renewals: reconciliation from card statements and payment-failure emails — 2026-12-04
 
-`snapshot.billing_evidence` (collector `ai-billing-evidence`) carries `evidence` rows (`subscription_id`,
-`status` `paid|failed`, `date`, `amount`, `currency`, `evidence` `receipt|statement`, `payment_method`) and
-`unknown` rows (paid, matched to no subscription). The overview derives on read, nothing is written to the journal:
+`snapshot.billing_evidence` (collector `ai-billing-evidence`) carries `evidence` rows and `unknown` rows. Payments and
+their amounts come only from card statements (structured CSV): `{status: paid, date, amount, currency, evidence:
+statement, source, payment_method}`. Emails are read only for payment failures: `{status: failed, date, at, evidence:
+receipt}`; free text gives no reliable amount, and a payment wrongly read from an email could close a real failure.
+`unknown` lists recurring statement lines that match no rule. The overview derives on read, nothing is written to the
+journal:
 
-- paid rows become charges for renewal roll-forward, last charge and price change. Each merchant rule reads one
-  source (receipts by `from`/`subject`, or a card statement by `descriptor`), so a subscription's evidence comes from
-  one place; when both kinds of rule name a subscription, its receipts count and its statement lines are dropped.
-  A subscription's charges come from one place: its collector evidence when it has any, otherwise the journal; the
-  two are never mixed (journal charges still count in the accounting totals). When the rules for a subscription change
-  source, kept rows of the old source stop counting;
-- a failed payment with no successful charge on or after it sets `payment_failed` and turns an `active` plan
-  into `past_due` (`statusDerived: true`);
+- a subscription's charges come from one place: its statement evidence when it has any, otherwise the journal (journal
+  charges still count in the accounting totals); paid rows that do not come from a statement are ignored;
+- charges drive renewal roll-forward, last charge and price change; the price check compares the latest statement line
+  together with the same statement's lines of the 3 days before it as a whole (a split charge, or a double charge worth
+  a warning);
+- a failed payment with no successful charge after it sets `payment_failed` and turns an `active` plan into `past_due`
+  (`statusDerived: true`). A statement line has no time: on the day of a failure it counts as the later event;
 - a charge after `ends_at` of a cancelled or expired plan (without `ends_at`: within 45 days) sets
   `charged_while_cancelled`;
-- `unknownCharges` lists unmatched recurring charges for the operator; they are never counted.
+- `unknownCharges` lists unmatched recurring charges for the operator (never counted, not shown to viewers).
 
-Collector charges are kept out of the accounting totals (`paymentsUsd`, `chargesUsd`), which stay journal-only.
 Evidence attaches only to rows with an explicit `id`; paid evidence for an id that matches no such row is listed in
-`unknownCharges` instead of being dropped. Viewers do not get `unknownCharges`.
-
-Classification needs an explicit success phrase for a payment (an invoice that is only due is not one); failure
-wording is read per sentence and ignores conditional sentences. A payment and a failure on the same day are ordered by
-time when the receipt carries one, otherwise the payment counts as later. Receipts of one subscription within 3 days
-merge into one charge (a plan change bills in parts); statement lines never merge, and the price check compares the
-latest statement line together with the same statement's lines of the 3 days before it (journal entries and receipts
-are compared one by one). A receipt yields a charge only when its 'paid' lines state one positive amount in a known
-currency and nothing is still due; anything ambiguous yields no charge (never the invoice total), since a missed payment
-is the safe direction. Two receipts of the same amount within a day are one payment unless they name different invoice
-numbers; a charge billed in parts keeps the dated parts, so month-to-date spend counts each in its month. A stored charge or saved edit whose payment method (or cancel page) an earlier version accepted is
-read without that field. The ntfy `dunning:<id>` alert uses
-collector evidence only (it does not read the journal), so a payment recorded only by hand clears the dashboard state
-but not the alert until a receipt or statement shows it.
+`unknownCharges`. Stored records and saved edits are read with today's rules: a payment method (or cancel page) an
+earlier version accepted is dropped from them instead of failing the read. The ntfy `dunning:<id>` alert uses collector
+evidence only (it does not read the journal).

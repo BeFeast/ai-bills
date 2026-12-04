@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""Turn receipt emails and card statements into billing evidence for the snapshot (Renewals PR 2).
+"""Billing evidence for the snapshot (Renewals PR 2): payments from card statements, payment failures from emails.
 
 Inputs are local files only; this never reads a mailbox or a bank itself.
-- `--receipts FILE`: JSON lines {id, date, at?, from, subject, text} (written by ai-gmail-receipts-refresh).
 - `--config FILE`: operator YAML/JSON, kept outside the repo:
-    merchants:   [{subscription_id, from?: regex, subject?: regex, descriptor?: regex, payment_method?}]
-    statements:  [{path: glob, id (stable, one per card), date_column, merchant_column, amount_column, currency_column?, currency?,
-                   date_format: iso|dmy|mdy, payment_method?}]
-- `--state FILE`: evidence kept between runs (append by id, pruned after KEEP_DAYS), so a payment failure does
-  not vanish when it falls out of the bounded mailbox search. Only the collector reads and writes it.
+    merchants:   [{subscription_id, descriptor: regex, payment_method?}]          -- statement lines: payments
+                 [{subscription_id, from?: regex, subject?: regex}]               -- emails: payment failures only
+    statements:  [{path: glob, id (stable, one per card), date_column, merchant_column, amount_column, currency_column?,
+                   currency?, date_format: iso|dmy|mdy, payment_method?}]
+- `--receipts FILE`: JSON lines {id, date, at?, from, subject, text} (written by ai-gmail-receipts-refresh).
+- `--state FILE`: evidence kept between runs (by id, pruned after KEEP_DAYS), so a payment failure does not vanish when
+  it falls out of the bounded mailbox search. Only the collector reads and writes it.
 - `--today YYYY-MM-DD` (tests only).
 
+Payments and amounts come only from card statements, a structured source. Emails are read only for payment failures
+(dunning): free text gives no reliable amount, and a payment wrongly read from an email could close a real failure.
+
 Output JSON: {observedAt, evidence: [...], unknown: [...]}. Evidence rows:
-    {id, subscription_id, status: paid|failed, date, at|null, amount|null, currency|null, evidence: receipt|statement,
-     merchant, payment_method|null}
-`unknown` lists paid rows that match no merchant rule: shown to the operator, never added as charges.
-Privacy: ids are digests; no address, message id or long number leaves this script (merchant labels are
-scrubbed, payment methods pass the last-four guard).
+    paid:   {id, source, subscription_id, status: paid, date, amount, currency, evidence: statement, merchant, payment_method}
+    failed: {id, subscription_id, status: failed, date, at|null, evidence: receipt, merchant}
+`unknown` lists recurring statement lines that match no rule: shown to the operator, never counted.
+Privacy: ids are digests; no address, message id or long number leaves this script (merchant labels are scrubbed,
+payment methods pass the last-four guard).
 """
 import argparse, csv, glob, hashlib, json, os, re, sys, tempfile
 from datetime import date, datetime, timedelta, timezone
@@ -24,29 +28,14 @@ from pathlib import Path
 
 import yaml
 
-# Failure wording, read per sentence; a conditional sentence ("if your payment failed ...") is not a failure.
+# Failure wording, read per sentence; a conditional sentence ('if your payment failed ...') is not a failure.
 # Every phrase names the payment or the charge: 'your download could not be completed' is not a failed payment.
 FAILED = re.compile(r"payment (?:has )?failed|payment (?:was )?unsuccessful|unsuccessful payment|payment (?:could not|couldn.t) be (?:processed|completed)|(?:could not|couldn.t) (?:process|complete|collect) (?:your |the )?payment|card (?:could not|couldn.t) be charged|"
                     r"(?:payment|card|charge) (?:was |has been )?declined|unable to (?:charge|process)|we were unable to collect", re.I)
 CONDITIONAL = re.compile(r"\b(?:if|in case|should)\b", re.I)
 # A paid row needs an explicit success phrase; an invoice that is merely due is not a payment.
-PAID = re.compile(r"amount paid|payment (?:received|confirmed|confirmation|successful)|successfully (?:paid|charged|processed)|"
-                  r"you(?:'ve| have)? (?:been charged|paid)|thank(?:s| you) for your (?:payment|purchase)|receipt (?:for|from)|your receipt|paid on|"
-                  r"we(?:'ve| have) charged|has been charged|was charged", re.I)
-DUE = re.compile(r"amount due|total due|balance due|payment due|\bdue\b|outstanding|required|please pay|upcoming (?:payment|charge|invoice)|will be charged|pay now|unpaid", re.I)
-TOTAL = re.compile(r"amount paid|total(?: charged| paid)?|amount charged|you(?:'ve| have)? paid|been charged", re.I)
 SYMBOLS = {'$': 'USD', '₪': 'ILS', '€': 'EUR', '£': 'GBP', '¥': 'JPY'}
 CODES = {'USD', 'ILS', 'EUR', 'GBP', 'CAD', 'AUD', 'CHF', 'JPY', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK', 'INR', 'BRL', 'MXN', 'SGD', 'HKD', 'NZD', 'KWD', 'AED', 'NIS'}
-NUMBER = r"\d{1,3}(?:[ \u00a0\u202f'’]\d{3})+(?:[.,]\d{1,3})?|\d[\d.,]*\d|\d"
-# Dollar signs with a country prefix (CA$60, A$60, US$60); an unknown prefix leaves the amount unread.
-DOLLAR_PREFIX = {'CA': 'CAD', 'C': 'CAD', 'AU': 'AUD', 'A': 'AUD', 'US': 'USD', 'NZ': 'NZD', 'HK': 'HKD', 'S': 'SGD', 'SG': 'SGD', 'MX': 'MXN', 'R': 'BRL'}
-MONEY = re.compile(
-    r"(?P<neg>[-−(])?\s*(?:\b(?P<pcode>[A-Z]{3})\s?)?(?P<dpfx>[A-Z]{1,2}(?=\$))?(?P<psym>[$₪€£¥])\s?(?P<a>" + NUMBER + r")(?:\s*\(?(?P<tcode>[A-Z]{3})\b\)?)?"
-    r"|(?P<neg2>[-−(])?\s*(?P<ccode>[A-Z]{3})\s?(?P<b>" + NUMBER + r")"
-    r"|(?P<neg3>[-−(])?\s*(?P<c>" + NUMBER + r")\s?(?:(?P<ssym>[$₪€£¥])|(?P<scode>[A-Z]{3})\b)")
-# A field that is only an amount: optional sign or parenthesis, an ISO code or a symbol, the number, a trailing code.
-BARE_AMOUNT = re.compile(r"[-−(]?\s*(?:(?:" + '|'.join(sorted(CODES)) + r")\s*)?[$₪€£¥]?\s*[\d.,\u00a0 ]*\d\s*(?:[$₪€£¥]|" + '|'.join(sorted(CODES)) + r")?\s*\)?")
-MERGE_DAYS = 3
 KEEP_DAYS = 400
 
 
@@ -85,85 +74,18 @@ def parse_number(raw):
         return None
 
 
-def amounts(text):
-    """(amount, currency) in reading order; credits (leading minus or parentheses) are negative. Unknown codes are skipped."""
-    out = []
-    for m in MONEY.finditer(text or ''):
-        raw = m.group('a') or m.group('b') or m.group('c')
-        if m.group('a'):
-            prefix = m.group('dpfx')
-            if (prefix and prefix not in DOLLAR_PREFIX) or (m.group('pcode') and to_code(m.group('pcode')) is None):
-                continue  # an unknown prefix or code before the symbol (XX$60, COP$60): never guess the currency
-            code = to_code(m.group('pcode') or '') or to_code(m.group('tcode') or '') or (DOLLAR_PREFIX[prefix] if prefix else to_code(m.group('psym') or ''))
-        else:
-            code = to_code(m.group('ccode')) if m.group('b') else to_code(m.group('ssym') or m.group('scode') or '')
-        value = parse_number(raw)
-        if code is None or value is None:
-            continue
-        negative = bool(m.group('neg') or m.group('neg2') or m.group('neg3'))
-        out.append((-value if negative else value, code))
-    return out
-
-
-PAID_LINE = re.compile(r"amount paid|you(?:'ve| have)? paid|been charged|amount charged|total (?:charged|paid)", re.I)
-
-
-def receipt_amount(text):
-    """The charged amount, read only when the receipt states it without ambiguity; otherwise (None, None).
-
-    Missing a payment is the safe direction (the renewal shows 'not confirmed', a payment failure stays open), so there is
-    no fallback to an invoice total. A payment is read only from 'paid' lines (amount paid, you paid, been charged,
-    total paid/charged); every amount they carry must be the same positive amount in a known currency, and no line may
-    still show a positive amount due."""
-    # Several labelled amounts on one line ("Amount paid $60.00 | Amount due $0.00") are read field by field; a paid
-    # label whose value sits in the next field or line ('Amount paid' / 'CA$0.00 (CAD)') is read with that value.
-    fields = [field.strip() for line in (text or '').splitlines() for field in re.split(r'[|\u00a6\t]', line)]
-    bare = lambda field: re.search(r'\d', field) and not re.search(r'[A-Za-z]{2,}', re.sub(r'\b(?:' + '|'.join(sorted(CODES)) + r')\b|\b[A-Z]{1,2}(?=\$)', '', field))
-    lines = []
-    for field in fields:
-        if lines and not re.search(r'\d', lines[-1]) and (PAID_LINE.search(lines[-1]) or DUE.search(lines[-1])) and bare(field):
-            lines[-1] = lines[-1] + ' ' + field
-        else:
-            lines.append(field)
-    if any(DUE.search(line) and any(a[0] > 0 for a in amounts(line)) for line in lines):
-        return (None, None)
-    paid_lines = [line for line in lines if PAID_LINE.search(line) and not DUE.search(line) and re.search(r'\d', line)]
-    if not paid_lines:
-        return (None, None)
-    found = [amounts(line) for line in paid_lines]
-    # Each paid line carries exactly one readable amount, and all of them agree.
-    if any(len(values) != 1 for values in found):
-        return (None, None)
-    values = {values[0] for values in found}
-    if len(values) != 1:
-        return (None, None)
-    amount, code = values.pop()
-    return (amount, code) if amount > 0 else (None, None)
-
-
 def stated_failure(sentence):
     """A failure phrase that is stated, not hypothetical: no 'if / in case / should' before it in its sentence."""
     found = FAILED.search(sentence)
     return bool(found) and not CONDITIONAL.search(sentence[:found.start()])
 
 
-def classify(subject, text, first=True):
-    """'failed', 'paid' or None. The message text decides first. A print view repeats the thread's first subject on
-    every message, so the subject is read only for the first message of a thread (`first`)."""
-    sentences = re.split(r'(?<=[.!?;\n])\s+', text or '')
-    failed_text = any(stated_failure(s) for s in sentences)
-    paid_text = bool(PAID.search(text or '')) and not failed_text
-    if paid_text:
-        return 'paid'
-    if failed_text:
-        return 'failed'
-    if not first:
-        return None
-    if stated_failure(subject or ''):
-        return 'failed'
-    if PAID.search(subject or '') and not DUE.search(subject or '') and not DUE.search(text or ''):
-        return 'paid'
-    return None
+def is_failure(subject, text, first=True):
+    """A stated payment failure in the message text, or in the subject for the first message of a thread (a print view
+    repeats the thread's first subject on every message)."""
+    if any(stated_failure(sentence) for sentence in re.split(r'(?<=[.!?;\n])\s+', text or '')):
+        return True
+    return bool(first) and stated_failure(subject or '')
 
 
 def parse_date(value, fmt='iso'):
@@ -204,20 +126,12 @@ def rule_matches(rule, sender='', subject='', descriptor=''):
 
 
 def rule_source(rule):
-    """A rule reads one source: receipts (`from` / `subject`) or a card statement (`descriptor`), never both. A
-    subscription's paid evidence therefore comes from one place and is never counted twice across sources."""
+    """A rule reads one source: emails (`from` / `subject`, payment failures) or a card statement (`descriptor`,
+    payments). A rule naming both is ignored."""
     if not isinstance(rule, dict) or not rule.get('subscription_id'):
         return None
     email, card = bool(rule.get('from') or rule.get('subject')), bool(rule.get('descriptor'))
     return 'receipt' if email and not card else 'statement' if card and not email else None
-
-
-def usable_rules(merchants):
-    """Rules by source. When receipt rules and statement rules name the same subscription, the receipts win; the
-    statement rules for it still recognise its lines, which are then dropped instead of listed as unknown."""
-    rules = [r for r in merchants or [] if rule_source(r)]
-    by_receipt = {r['subscription_id'] for r in rules if rule_source(r) == 'receipt'}
-    return [r for r in rules if rule_source(r) == 'receipt'], [r for r in rules if rule_source(r) == 'statement'], by_receipt
 
 
 def match(merchants, **fields):
@@ -228,7 +142,8 @@ def match(merchants, **fields):
 
 
 def from_receipts(lines, merchants, today):
-    evidence, unknown = [], []
+    """Payment failures only. A failure names no amount and no card."""
+    failures = []
     for line in lines:
         try:
             message = json.loads(line)
@@ -240,24 +155,17 @@ def from_receipts(lines, merchants, today):
         if day is None or day > today:
             continue
         sender, subject, text = str(message.get('from', '')), str(message.get('subject', '')), str(message.get('text', ''))
-        status = classify(subject, text, first=str(message.get('id', '')).endswith(':0'))
-        if status is None:
+        if not is_failure(subject, text, first=str(message.get('id', '')).endswith(':0')):
             continue
-        amount, code = receipt_amount(text) if status == 'paid' else (None, None)
-        if status == 'paid' and amount is None:
-            continue  # a payment without a readable total is not evidence of how much was charged
+        rule = match(merchants, sender=sender, subject=subject)
+        if not rule:
+            continue
         at = message.get('at') if isinstance(message.get('at'), str) and re.match(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}', message['at']) else None
         domain = re.search(r'@([\w.-]+)', sender)
-        # The invoice or receipt number, as a digest only: it tells one payment in two emails from two payments.
-        number = re.search(r'(?:invoice|receipt|order)\s*(?:number|no\.?|#)?\s*[:#]?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{3,})', text, re.I)
-        row = {'id': digest('receipt', message.get('id', ''), day, subject), 'ref': digest('ref', number.group(1).upper())[:16] if number else None, 'status': status, 'date': day.isoformat(), 'at': at,
-               'amount': amount, 'currency': code, 'evidence': 'receipt', 'merchant': scrub(domain.group(1) if domain else sender)}
-        rule = match(merchants, sender=sender, subject=subject)
-        if rule:
-            evidence.append({**row, 'subscription_id': rule['subscription_id'], 'payment_method': safe_method(rule.get('payment_method'))})
-        elif status == 'paid':
-            unknown.append(row)
-    return evidence, unknown
+        failures.append({'id': digest('receipt', message.get('id', ''), day, subject), 'subscription_id': rule['subscription_id'], 'status': 'failed',
+                         'date': day.isoformat(), 'at': at, 'amount': None, 'currency': None, 'evidence': 'receipt',
+                         'merchant': scrub(domain.group(1) if domain else sender), 'payment_method': None})
+    return failures
 
 
 def statement_rows(config, today):
@@ -294,12 +202,10 @@ def statement_rows(config, today):
     return rows
 
 
-def from_statements(config, merchants, today, receipt_subscriptions=frozenset()):
+def from_statements(config, merchants, today):
     evidence, unmatched = [], []
     for spec, row, descriptor in statement_rows(config, today):
         rule = match(merchants, descriptor=descriptor)
-        if rule and rule['subscription_id'] in receipt_subscriptions:
-            continue  # counted from its receipts
         if rule:
             evidence.append({**row, 'subscription_id': rule['subscription_id'], 'payment_method': safe_method(rule.get('payment_method') or spec.get('payment_method'))})
         else:
@@ -318,41 +224,6 @@ def recurring(rows):
         if any(25 <= (b - a).days <= 35 for a, b in zip(days, days[1:])):
             out.extend(group)
     return out
-
-
-def merge_parts(rows):
-    """Paid receipts of one subscription in one currency within MERGE_DAYS of the first part are one charge: a plan change
-    or a split charge bills in parts by email. Two emails of the same amount within a day are one payment told twice
-    (a confirmation and a receipt), not two parts. Each merged row keeps its parts with their dates, so month-to-date
-    spend counts each part in its own month. Statement lines never merge."""
-    group = lambda r: (r['subscription_id'], r['evidence'], r['currency'] or '')
-    eligible = lambda r: r['status'] == 'paid' and r['amount'] is not None and r['evidence'] == 'receipt'
-    paid = sorted((r for r in rows if eligible(r)), key=lambda r: (*group(r), r['date'], r['id']))
-    merged, current = [], None
-    for row in paid:
-        same = current is not None and group(current) == group(row) \
-            and (date.fromisoformat(row['date']) - date.fromisoformat(current['first'])).days <= MERGE_DAYS
-        def told_twice(part):
-            # Same amount within a day: one payment in two emails (a confirmation and a receipt), unless both name
-            # different invoice numbers. Without numbers it counts once: missing a payment is the safe direction.
-            if abs(part['amount'] - row['amount']) >= 0.005 or abs((date.fromisoformat(part['date']) - date.fromisoformat(row['date'])).days) > 1:
-                return False
-            return not (part.get('ref') and row.get('ref') and part['ref'] != row['ref'])
-        if same and any(told_twice(part) for part in current['parts']):
-            continue
-        if same:
-            current['amount'] = round(current['amount'] + row['amount'], 3)
-            current['id'] = digest(current['id'], row['id'])
-            current['at'] = max(filter(None, [current.get('at'), row.get('at')]), default=None)
-            current['paid_through'] = row['date']
-            current['parts'].append({'date': row['date'], 'amount': row['amount'], 'ref': row.get('ref')})
-        else:
-            current = {**row, 'first': row['date'], 'paid_through': row['date'], 'parts': [{'date': row['date'], 'amount': row['amount'], 'ref': row.get('ref')}]}
-            merged.append(current)
-    for row in merged:
-        row.pop('first'); row.pop('ref', None)
-        row['parts'] = [{'date': part['date'], 'amount': part['amount']} for part in row['parts']]
-    return merged + [r for r in rows if not eligible(r)]
 
 
 def with_state(fresh, state_path, today):
@@ -379,23 +250,13 @@ def with_state(fresh, state_path, today):
 
 def collect(config, receipts_text='', today=None, state_path=None):
     today = today or datetime.now(timezone.utc).date()
-    receipt_rules, statement_rules, by_receipt = usable_rules(config.get('merchants'))
-    receipts, unknown = from_receipts(receipts_text.splitlines(), receipt_rules, today)
-    statements, other = from_statements(config, statement_rules, today, by_receipt)
-    # The state keeps the raw rows; parts are merged after the union, so a part seen in an earlier run and its
-    # sibling seen now still become one charge.
-    rows = merge_parts(with_state(receipts + statements, state_path, today))
-    # The source rule applies to kept rows too: a subscription's paid evidence comes only from its current source
-    # (receipts when it has a receipt rule, else its statement), so changing the rules never leaves both sources counted.
-    # Payment failures always come from receipts and are kept whatever the paid source is.
-    by_statement = {r['subscription_id'] for r in statement_rules}
-    def current(r):
-        if r.get('status') != 'paid':
-            return True
-        sub = r.get('subscription_id')
-        return (r.get('evidence') == 'receipt' and sub in by_receipt) or (r.get('evidence') == 'statement' and sub in by_statement and sub not in by_receipt)
-    rows = [r for r in rows if current(r)]
-    return {'observedAt': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'evidence': rows, 'unknown': unknown + other}
+    rules = [r for r in config.get('merchants') or [] if rule_source(r)]
+    failures = from_receipts(receipts_text.splitlines(), [r for r in rules if rule_source(r) == 'receipt'], today)
+    payments, unknown = from_statements(config, [r for r in rules if rule_source(r) == 'statement'], today)
+    rows = with_state(failures + payments, state_path, today)
+    # Kept rows follow today's rules: paid rows only from statements (an earlier version also read emails).
+    rows = [r for r in rows if r.get('status') == 'failed' or r.get('evidence') == 'statement']
+    return {'observedAt': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'evidence': rows, 'unknown': unknown}
 
 
 def main():

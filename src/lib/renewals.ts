@@ -120,7 +120,8 @@ export function parseEvidence(input: unknown, safeMethod: (value: unknown) => st
   const evidence = list(root.evidence).flatMap((row): BillingEvidence[] => {
     if (typeof row.id !== 'string' || !/^[\w-]{1,64}$/.test(row.id) || typeof row.subscription_id !== 'string' || !row.subscription_id || row.subscription_id.length > 200 || !isDay(row.date)) return [];
     const status = row.status === 'failed' ? 'failed' : row.status === 'paid' ? 'paid' : null;
-    if (!status || (status === 'paid' && (money(row.amount) === null || code(row.currency) === null))) return [];
+    // Payments come only from card statements; an email is evidence of a failure only (see collector/ai-billing-evidence).
+    if (!status || (status === 'paid' && (money(row.amount) === null || code(row.currency) === null || row.evidence !== 'statement'))) return [];
     const paidThrough = isDay(row.paid_through) && row.paid_through >= row.date ? row.paid_through : null;
     // The time of the last part: on a day between the first part and the last one.
     const at = typeof row.at === 'string' && row.at.slice(0, 10) >= row.date && row.at.slice(0, 10) <= (paidThrough ?? row.date) && Number.isFinite(Date.parse(row.at)) ? new Date(row.at).toISOString() : null;
