@@ -274,24 +274,32 @@ def statement_rows(config, today, saved=None):
         if real in seen:
             continue  # one file chosen for two cards or months is read once
         seen.add(real)
+        kept = (saved.get(source) or {}).get(month)
+        kept = kept if isinstance(kept, dict) and isinstance(kept.get('lines'), dict) and isinstance(kept.get('name'), str) else None
+        name = Path(path).stem
+        # The kept read came from a later export than any file there now (the correction was archived or deleted): the
+        # earlier export never replaces it, or a voided payment would count again.
+        if kept and natural(name) < natural(kept['name']):
+            continue
         try:
             found = read_statement(path, spec, today)
         except (OSError, UnicodeDecodeError, csv.Error):
             failed.append(Path(path).name)
-            if not isinstance((saved.get(source) or {}).get(month), dict):
+            if not kept:
                 broken.add(source)
             continue
-        read_now.setdefault(source, {})[month] = {line_id: [row[1], row[2], row[4]] for line_id, row in found.items()}
+        read_now.setdefault(source, {})[month] = {'name': name, 'lines': {line_id: [row[1], row[2], row[4]] for line_id, row in found.items()}}
     horizon = (today - timedelta(days=KEEP_DAYS)).strftime('%Y-%m')
     for source in specs:
-        kept = {m: lines for m, lines in (saved.get(source) or {}).items() if isinstance(lines, dict) and isinstance(m, str) and m >= horizon}
+        kept = {m: read for m, read in (saved.get(source) or {}).items() if isinstance(m, str) and m >= horizon
+                and isinstance(read, dict) and isinstance(read.get('lines'), dict) and isinstance(read.get('name'), str)}
         months[source] = {**kept, **read_now.get(source, {})}
     rows = {}
     for source, by_month in months.items():
         if source in broken:
             continue
         for month in sorted(by_month):
-            for line_id, line in by_month[month].items():
+            for line_id, line in by_month[month]['lines'].items():
                 if isinstance(line, list) and len(line) == 3:
                     rows[line_id] = (specs[source], line[0], line[1], source) if isinstance(line[0], dict) else None
     lines = [row for row in rows.values() if row is not None]
@@ -384,7 +392,8 @@ def recurring(rows):
 
 
 def read_state(state_path):
-    """The kept state: failures by id, and the last complete read of each card."""
+    """The kept state: failures by id, and the last read of each statement month. `ok` is False when a state exists but
+    cannot be read: then this run is incomplete and the state is left as it is (never overwritten with less)."""
     kept, cards = {}, {}
     if state_path and Path(state_path).exists():
         try:
@@ -394,15 +403,15 @@ def read_state(state_path):
                     kept[row['id']] = row
             cards = doc.get('statements') if isinstance(doc.get('statements'), dict) else {}
         except (OSError, ValueError, AttributeError, UnicodeDecodeError):
-            kept, cards = {}, {}
-    return kept, cards
+            return {}, {}, False
+    return kept, cards, True
 
 
-def with_state(fresh, state_path, today, kept=None, cards=None):
+def with_state(fresh, state_path, today, kept=None, cards=None, write=True, with_status=False):
     """Union of this run and the kept failures by id, pruned to KEEP_DAYS; written back atomically with the last
     complete read of each card (`cards`)."""
     if kept is None:
-        kept, saved = read_state(state_path)
+        kept, saved, write = read_state(state_path)
         cards = cards if cards is not None else saved
     kept = dict(kept)
     for row in fresh:
@@ -410,7 +419,8 @@ def with_state(fresh, state_path, today, kept=None, cards=None):
     kept = {key: row for key, row in kept.items() if row.get('status') == 'failed'}  # only failures are kept
     horizon = (today - timedelta(days=KEEP_DAYS)).isoformat()
     rows = sorted((r for r in kept.values() if str(r.get('date', '')) >= horizon), key=lambda r: (r['date'], r['id']))
-    if state_path:
+    saved_ok = True
+    if state_path and write:
         # A state that cannot be written never stops this read: its output is still fresh (failures and months read now
         # are in it); the next run then starts from the older state. Only a fixed diagnostic, never the path.
         temporary = None
@@ -424,18 +434,22 @@ def with_state(fresh, state_path, today, kept=None, cards=None):
             if temporary and os.path.exists(temporary):
                 os.unlink(temporary)
             print('billing evidence state not saved', file=sys.stderr)
-    return rows
+            saved_ok = False
+    return (rows, saved_ok) if with_status else rows
 
 
 def collect(config, receipts_text='', today=None, state_path=None, receipts_read=True):
     today = today or datetime.now(timezone.utc).date()
     rules = [r for r in config.get('merchants') or [] if rule_source(r)]
     failures = from_receipts(receipts_text.splitlines(), [r for r in rules if rule_source(r) == 'receipt'], today)
-    kept_failures, saved_months = read_state(state_path)
+    kept_failures, saved_months, state_read = read_state(state_path)
     payments, unknown, unreadable, months = from_statements(config, [r for r in rules if rule_source(r) == 'statement'], today, saved_months)
     # Failures are kept between runs (emails fall out of the bounded mailbox search). Statement months are kept as their
     # last read (see statement_rows); a readable file always replaces its month, so a correction or a void still counts.
-    kept = [r for r in with_state(failures, state_path, today, kept_failures, months) if r.get('status') == 'failed']
+    # An unreadable state is left untouched (write=False); a state that cannot be read or saved makes the read incomplete:
+    # a kept failure is missing now, or a new one may be lost once its email falls out of the mailbox search.
+    kept, state_saved = with_state(failures, state_path, today, kept_failures, months, write=state_read, with_status=True)
+    kept = [r for r in kept if r.get('status') == 'failed']
     rows = sorted(kept + payments, key=lambda r: (r['date'], r['id']))
     # Subscriptions whose payments come from a statement: the app takes their charges from the statement alone, even when
     # it currently holds no line for them (never from older journal entries).
@@ -443,7 +457,7 @@ def collect(config, receipts_text='', today=None, state_path=None, receipts_read
     return {'observedAt': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'evidence': rows, 'unknown': unknown, 'statement_subscriptions': covered,
             # `complete`: every configured statement and the receipts file were read. Only a complete read may clear an
             # alert: a missing card or mailbox file proves nothing about a late charge or an unpaid invoice.
-            'complete': not unreadable and receipts_read,
+            'complete': not unreadable and receipts_read and state_read and state_saved,
             **({'unreadable_statements': len(unreadable)} if unreadable else {})}
 
 

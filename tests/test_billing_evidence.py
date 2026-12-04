@@ -695,5 +695,46 @@ class RoundTwentySevenTests(unittest.TestCase):
                 results.append(json.loads(out.getvalue())['complete'])
         self.assertEqual(results, [True, False])
 
+class RoundTwentyEightTests(unittest.TestCase):
+    SPEC = RoundTwentySevenTests.SPEC
+    MERCHANTS = [{'subscription_id': 'plan', 'descriptor': 'MUSICAPP'}, {'subscription_id': 'plan', 'from': r'@billing\.example'}]
+    HEADER = 'date,merchant,amount,ref,type\n'
+
+    def test_archiving_the_correction_never_brings_a_void_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            d = Path(directory); state = str(d / 'state.json')
+            (d / 'card-a-2026-11.csv').write_text(self.HEADER + '2026-11-20,MUSICAPP,20.00,T1,PURCHASE\n')
+            (d / 'card-a-2026-11 (1).csv').write_text(self.HEADER + '2026-11-20,MUSICAPP,20.00,T1,VOID\n')
+            config = {'merchants': self.MERCHANTS, 'statements': [{**self.SPEC, 'path': str(d / 'card-a-*.csv')}]}
+            first = evidence.collect(config, '', TODAY, state)
+            (d / 'card-a-2026-11 (1).csv').unlink()
+            second = evidence.collect(config, '', TODAY, state)
+        self.assertEqual((RoundTwentySevenTests.paid(first), RoundTwentySevenTests.paid(second)), ([], []))
+
+    def test_an_unreadable_state_is_incomplete_and_left_as_it_is(self):
+        from unittest import mock
+        failed = mail('f:0', '2026-11-20', 'a@billing.example', 'Your payment failed', 'x')
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory, 'state.json')
+            evidence.collect({'merchants': self.MERCHANTS}, failed, TODAY, str(state))
+            before = state.read_text()
+            real = Path.read_text
+            def broken(self, *args, **kwargs):
+                if self == state:
+                    raise OSError(5, 'EIO')
+                return real(self, *args, **kwargs)
+            with mock.patch.object(Path, 'read_text', broken):
+                result = evidence.collect({'merchants': self.MERCHANTS}, '', TODAY, str(state))
+            self.assertEqual((result['complete'], state.read_text()), (False, before))
+        snapshot = {'subscriptions': [{'id': 'plan', 'status': 'active'}], 'billing_evidence': result}
+        self.assertTrue(all(c.get('hold') for c in alerts.billing_conditions(snapshot, TODAY) if c['key'].startswith('dunning:')))
+
+    def test_a_state_that_cannot_be_saved_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'state.json').mkdir()
+            result = evidence.collect({'merchants': self.MERCHANTS}, '', TODAY, str(Path(directory, 'state.json')))
+        self.assertIs(result['complete'], False)
+
+
 if __name__ == '__main__':
     unittest.main()
