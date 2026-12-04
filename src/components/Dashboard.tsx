@@ -6,6 +6,7 @@ import type { UsageResponseBody } from '@/lib/usage-service';
 import { DEFAULT_TZ, fmtDate } from './format';
 import { DashboardReadOnly } from './DashboardAccess';
 import { ProductOverviewPanel } from './ProductOverviewPanel';
+import { historyFromLocation } from './RenewalHistory';
 import { PRODUCT_ATTRIBUTION, PRODUCT_TAGLINE, ZecoriMark, ZecoriSignature, ZecoriWordmark } from './Brand';
 import type { ProductOverview } from '@/lib/overview';
 import { UsageCard } from './UsageCard';
@@ -57,18 +58,29 @@ export function Dashboard({ hosted = false, readOnly = false }: { hosted?: boole
 
 function DashboardContent({ hosted, readOnly }: { hosted: boolean; readOnly: boolean }) {
   const [view, setViewState] = useState<View>('overview');
+  const [historyFor, setHistoryState] = useState<string | null>(null);
   // Hydration renders the overview; the URL decides right after, and the back button keeps working.
   useEffect(() => {
-    setViewState(viewFromLocation());
-    const onPop = () => setViewState(viewFromLocation());
+    const fromLocation = () => { setViewState(viewFromLocation()); setHistoryState(historyFromLocation(window.location.search)); };
+    fromLocation();
+    const onPop = fromLocation;
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, []);
   const setView = useCallback((next: View) => {
-    setViewState(next);
+    setViewState(next); setHistoryState(null);
     const url = new URL(window.location.href);
     if (next === 'overview') url.searchParams.delete('view'); else url.searchParams.set('view', next);
+    url.searchParams.delete('sub');
     if (url.href !== window.location.href) window.history.pushState(null, '', url);
+  }, []);
+  const setHistory = useCallback((subscriptionId: string | null) => {
+    setViewState('subscriptions'); setHistoryState(subscriptionId);
+    const url = new URL(window.location.href);
+    url.searchParams.set('view', 'subscriptions');
+    if (subscriptionId) url.searchParams.set('sub', subscriptionId); else url.searchParams.delete('sub');
+    if (url.href !== window.location.href) window.history.pushState(null, '', url);
+    if (subscriptionId) window.requestAnimationFrame(() => document.getElementById('renewal-history')?.scrollIntoView({ block: 'start' }));
   }, []);
   const [overview, setOverview] = useState<ProductOverview | null>(null);
   const [overviewError, setOverviewError] = useState('');
@@ -212,7 +224,7 @@ function DashboardContent({ hosted, readOnly }: { hosted: boolean; readOnly: boo
       {view === 'overview' && alerts?.active.length ? <Notice tone={alerts.active.some(c => c.state === 'bad') ? 'bad' : 'warn'} role="status">{alerts.active.length} alert{alerts.active.length === 1 ? '' : 's'} active: {alerts.active.slice(0, 3).map(c => c.title).join(' · ')}{alerts.active.length > 3 ? ' · …' : ''} <button type="button" className="text-link" onClick={() => setView('alerts')}>Open alerts →</button></Notice> : null}
       {view === 'overview' && guardsDown.length ? <Notice tone="bad" role="status">Guard down: {guardsDown.map(([, guard]) => guard.message).join(' · ')} <button type="button" className="text-link" onClick={() => setView('alerts')}>Open alerts →</button></Notice> : null}
       {view === 'alerts' ? <><QuotaGuards report={guards} tz={tz} /><AlertsSection report={alerts} now={now} tz={tz} /></> : null}
-      {view !== 'accounts' && view !== 'alerts' && view !== 'desktop' && view !== 'sessions' ? <ProductOverviewPanel data={overview} accounts={usage?.accounts ?? []} registry={registry?.accounts ?? []} view={view} onView={setView} error={overviewError} onUpdated={refreshOverview} guardNotes={guardNotes} /> : null}
+      {view !== 'accounts' && view !== 'alerts' && view !== 'desktop' && view !== 'sessions' ? <ProductOverviewPanel data={overview} accounts={usage?.accounts ?? []} registry={registry?.accounts ?? []} view={view} onView={setView} error={overviewError} onUpdated={refreshOverview} guardNotes={guardNotes} historyFor={historyFor} onHistory={setHistory} /> : null}
 
       {view === 'accounts' ? <>
         {proxyExpired.length ? <Notice tone="bad" role="alert">Proxy OAuth expired for {proxyExpired.map((result) => result.account.label).join(', ')}{readOnly ? '.' : ' — re-login the proxy credential. The account browser sign-in is separate and does not fix it.'}</Notice> : null}

@@ -445,6 +445,33 @@ export async function decisionSummaries(db: Db | null, tenantId: string | null, 
 }
 
 /**
+ * One subscription's renewal history for the dashboard, newest first (`renewal_events` insertion order, reversed): cards,
+ * reminders, their deliveries, decisions (with who made them and their targets) and execution reports. Read-only. Message
+ * ids, chats, link nonces and schedule versions stay on the server: the page shows what happened, not how to replay it.
+ */
+export type HistoryEntry = { id: string; at: string; period: string; kind: EventKind; choice: Choice | null; source: RenewalEvent['source']; actor: string;
+  targetPlan: string | null; targetPools: string[]; state: string | null; result: string | null; pool: string | null; attempt: number | null;
+  deliveryUnknown: boolean; reason: string | null; decisionChoice: Choice | null };
+export const HISTORY_LIMIT = 200;
+export function renewalHistory(events: RenewalEvent[], subscriptionId: string, limit = HISTORY_LIMIT): HistoryEntry[] {
+  const own = events.filter(event => event.subscriptionId === subscriptionId);
+  const choices = new Map(own.filter(event => event.kind === 'decision').map(event => [event.id, event.choice]));
+  const str = (value: unknown) => typeof value === 'string' && value ? value.slice(0, 200) : null;
+  return own.slice().reverse().slice(0, limit).map(event => {
+    const d = event.detail;
+    return { id: event.id, at: event.createdAt, period: event.period, kind: event.kind, choice: event.choice, source: event.source, actor: event.actor,
+      targetPlan: event.kind === 'decision' ? str(d.targetPlan) : null,
+      targetPools: event.kind === 'decision' && Array.isArray(d.targetPools) ? d.targetPools.filter((pool): pool is string => typeof pool === 'string').slice(0, 20) : [],
+      state: event.kind === 'execution' ? str(d.state) : null, result: event.kind === 'execution' ? str(d.result) : null,
+      pool: event.kind === 'execution' ? str(d.pool) : null,
+      attempt: event.kind === 'resend' && typeof d.attempt === 'number' ? d.attempt : null,
+      deliveryUnknown: (event.kind === 'card_delivered' || event.kind === 'reminder_delivered') && d.unknown === true,
+      reason: event.kind === 'decision' ? str(d.reason) : null,
+      decisionChoice: typeof d.decisionId === 'string' ? choices.get(d.decisionId) ?? null : null };
+  });
+}
+
+/**
  * Whether the collector may reserve a message now (`card_sent`, `reminder_sent`, `resend`), judged under the
  * subscription's lock: the reservation names the schedule version its card was planned for, which must still be the
  * subscription's (a card planned before an edit would go out stale); nothing is sent for a period that already has a

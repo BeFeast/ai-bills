@@ -8,7 +8,7 @@ import { APP_ROLE, MIGRATIONS_FOLDER, ensureTenant, withTenant, type Db } from '
 import { buildProductOverview } from '../src/lib/overview';
 import { scheduleAnchor } from '../src/lib/renewals';
 import { validateRecord } from '../src/lib/accounting';
-import { RESEND_AFTER_MS, anchorOf, dbDecisionStore, decisionHolds, decisionSummaries, decisionTargets, latestDecision, linkExpiry, plan, sameVersions, signLink, validateCollectorEvent, verifyLink, type RenewalEvent } from '../src/lib/decisions';
+import { RESEND_AFTER_MS, anchorOf, dbDecisionStore, decisionHolds, decisionSummaries, decisionTargets, latestDecision, linkExpiry, plan, renewalHistory, sameVersions, signLink, validateCollectorEvent, verifyLink, type RenewalEvent } from '../src/lib/decisions';
 import type { AppConfig } from '../src/lib/config';
 
 let pg: PGlite; let db: Db;
@@ -876,5 +876,51 @@ describe('review round 9', () => {
     const html = await (await route.GET(new Request(`https://zecori.example/r/${token}`), { params: Promise.resolve({ link: token }) })).text();
     expect(html).toContain('Fixture AI · Pro · $200.00 per month');
     expect(html).not.toContain('@');
+  });
+});
+
+describe('renewal history for the dashboard', () => {
+  it('lists one subscription newest first, names who decided and the targets, and keeps message ids and nonces on the server', () => {
+    const card = reserved();
+    const delivery = delivered();
+    const decision = event({ kind: 'decision', choice: 'move', source: 'dashboard', actor: 'owner@example.test', nonce: null, detail: { targetPools: ['pool-a'], targetPlan: null } });
+    const other = event({ subscriptionId: 'pro-b', kind: 'decision', choice: 'keep', source: 'link', actor: 'telegram' });
+    const started = event({ kind: 'execution', source: 'executor', actor: 'collector', nonce: `exec:${decision.id}`, detail: { decisionId: decision.id, state: 'started', anchor: 'a' } });
+    const pool = event({ kind: 'execution', source: 'executor', actor: 'collector', detail: { decisionId: decision.id, state: 'pool_disabled', pool: 'pool-a' } });
+    const unknown = event({ kind: 'reminder_delivered', detail: { unknown: true } });
+    const fallback = event({ period: '2026-11-07', kind: 'decision', choice: 'keep', source: 'default', actor: 'zecori', detail: { reason: 'No answer by the charge date' } });
+    const history = renewalHistory([card, delivery, decision, other, started, pool, unknown, fallback], 'pro-a');
+    expect(history.map(entry => entry.id)).toEqual([fallback, unknown, pool, started, decision, delivery, card].map(value => value.id));
+    expect(history.find(entry => entry.id === decision.id)).toMatchObject({ kind: 'decision', choice: 'move', source: 'dashboard', actor: 'owner@example.test', targetPools: ['pool-a'], targetPlan: null });
+    expect(history.find(entry => entry.id === pool.id)).toMatchObject({ state: 'pool_disabled', pool: 'pool-a', decisionChoice: 'move' });
+    expect(history.find(entry => entry.id === unknown.id)?.deliveryUnknown).toBe(true);
+    expect(history[0]).toMatchObject({ source: 'default', reason: 'No answer by the charge date' });
+    const serialized = JSON.stringify(history);
+    for (const hidden of ['message_id', 'chat_id', 'nonce', 'anchor', NONCE]) expect(serialized).not.toContain(hidden);
+    expect(renewalHistory([card, delivery], 'pro-a', 1).map(entry => entry.id)).toEqual([delivery.id]);
+  });
+  it('is served by GET /api/renewals?subscription= to owners and viewers of the tenant only', async () => {
+    const tenant = await ensureTenant(db, 'history-a'); const other = await ensureTenant(db, 'history-b');
+    const store = dbDecisionStore(db, tenant.id);
+    await store.add({ subscriptionId: 'pro-a', period: '2026-12-07', kind: 'card_sent', choice: null, source: 'collector', actor: 'collector', nonce: null, detail: { nonce: 'history-nonce-0001', anchor: 'x' } });
+    await store.add({ subscriptionId: 'pro-a', period: '2026-12-07', kind: 'decision', choice: 'cancel', source: 'link', actor: 'telegram', nonce: 'history-nonce-0001', detail: { anchor: 'x' } });
+    await store.add({ subscriptionId: 'pro-b', period: '2026-12-05', kind: 'decision', choice: 'keep', source: 'link', actor: 'telegram', nonce: 'history-nonce-0002', detail: { anchor: 'y' } });
+    const route = await import('../src/app/api/renewals/route');
+    const read = async (tenantValue: { id: string; slug: string }, role: string, query = '?subscription=pro-a') => {
+      current.tenant = { id: tenantValue.id, slug: tenantValue.slug, role, userId: 'user', email: null, access: 'session' };
+      return route.GET(new Request(`https://zecori.example/api/renewals${query}`));
+    };
+    for (const role of ['owner', 'viewer']) {
+      const response = await read(tenant, role);
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body.subscriptionId).toBe('pro-a');
+      expect(body.history.map((entry: { kind: string }) => entry.kind)).toEqual(['decision', 'card_sent']);
+      expect(JSON.stringify(body)).not.toContain('history-nonce');
+    }
+    expect((await (await read(other, 'owner')).json()).history).toEqual([]);
+    expect((await read(tenant, 'owner', '?subscription=')).status).toBe(400);
+    // Without the parameter the route keeps its old answer: decisions and executions per subscription.
+    expect(Object.keys((await (await read(tenant, 'owner', '')).json()).decisions).sort()).toEqual(['pro-a', 'pro-b']);
   });
 });

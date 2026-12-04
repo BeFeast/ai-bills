@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { defaultTenantSlug, getDb } from '@/lib/db';
-import { CHOICES, DecisionInputError, anchorOf, dbDecisionStore, decisionTargets, sameVersions, type Choice } from '@/lib/decisions';
+import { CHOICES, DecisionInputError, anchorOf, dbDecisionStore, decisionTargets, renewalHistory, sameVersions, type Choice } from '@/lib/decisions';
 import { productOverview } from '@/lib/overview';
 import { loadConfig } from '@/lib/config';
 import { hasAllowedOrigin } from '@/lib/request-origin';
@@ -9,10 +9,19 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 const headers = { 'cache-control': 'no-store' };
 
-/** Decision history per subscription (viewers may read it). */
-export async function GET() {
+/**
+ * Decision history per subscription (viewers may read it). With `?subscription=<id>`, the full renewal history of that
+ * subscription, newest first: cards, deliveries, decisions, defaults and executions (`renewalHistory`).
+ */
+export async function GET(request: Request) {
   const { tenant, forbidden } = await requireTenant({ viewer: 'stored' }); if (forbidden) return forbidden;
+  const subscriptionId = new URL(request.url).searchParams.get('subscription');
+  if (subscriptionId !== null && (!subscriptionId || subscriptionId.length > 200)) return NextResponse.json({ error: 'Invalid subscription' }, { status: 400, headers });
   const db = getDb();
+  if (subscriptionId !== null) {
+    if (!db || !tenant.id) return NextResponse.json({ subscriptionId, history: [], available: false }, { headers });
+    return NextResponse.json({ subscriptionId, history: renewalHistory(await dbDecisionStore(db, tenant.id).read(), subscriptionId), available: true }, { headers });
+  }
   if (!db || !tenant.id) return NextResponse.json({ decisions: {} }, { headers });
   const events = (await dbDecisionStore(db, tenant.id).read()).filter(event => event.kind === 'decision' || event.kind === 'execution');
   const decisions: Record<string, { period: string; kind: string; choice: Choice | null; source: string; at: string }[]> = {};

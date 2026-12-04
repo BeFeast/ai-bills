@@ -324,7 +324,7 @@ describe('viewer access through the API handlers', () => {
   const readable: [string, string?, Awaited<RouteContext['params']>?][] = [
     ['/api/accounts'], ['/api/accounts/accounting'], ['/api/alerts'], ['/api/billing'], ['/api/guards'],
     ['/api/health'], ['/api/overview'], ['/api/proxy-reauth?accountKey=test'],
-    ['/api/renewals'], ['/api/routing/state', routing, { path: ['state'] }], ['/api/usage'], ['/api/usage/export'], ['/api/widget'], ['/api/widget/preferences'],
+    ['/api/renewals'], ['/api/renewals?subscription=pro-a'], ['/api/routing/state', routing, { path: ['state'] }], ['/api/usage'], ['/api/usage/export'], ['/api/widget'], ['/api/widget/preferences'],
   ];
   it.each(readable)('GET %s serves a viewer without collecting or storing measurements', async (path, route, params) => {
     const response = await request('GET', path, route, params);
