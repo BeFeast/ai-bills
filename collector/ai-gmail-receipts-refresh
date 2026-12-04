@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Refresh the receipts file from every configured Gmail account (Renewals PR 2).
+
+Reads `gmail:` from the operator renewals config (outside the repo):
+    gmail: [{endpoint, account_index, query, max_threads?, profile_id?}]
+runs ai-gmail-receipts.mjs for each, one account at a time, and replaces `--output` atomically only when every
+account was read. A failed account leaves the previous file in place and exits 1; the evidence state keeps
+what earlier runs saw, so nothing is lost meanwhile.
+"""
+import argparse, json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+import yaml
+
+READER = Path(__file__).with_name('ai-gmail-receipts.mjs')
+
+
+def refresh(config, output, run=subprocess.run):
+    accounts = [a for a in (config.get('gmail') or []) if isinstance(a, dict)]
+    if not accounts:
+        return 0
+    lines = []
+    for account in accounts:
+        # Endpoint, profile and query go to the reader on stdin, never on the command line (visible in the process list).
+        settings = {key: account.get(key) for key in ('endpoint', 'account_index', 'query', 'max_threads', 'profile_id')}
+        try:
+            result = run(['node', str(READER), '--stdin'], input=json.dumps(settings), capture_output=True, text=True, timeout=300)
+        except Exception:
+            # The command line names the endpoint, profile and query: never print it.
+            print('Gmail receipts refresh failed; previous file kept', file=sys.stderr)
+            return 1
+        if result.returncode != 0:
+            print('Gmail receipts refresh failed; previous file kept', file=sys.stderr)
+            return 1
+        lines += [line for line in result.stdout.splitlines() if line.strip()]
+    handle, temporary = tempfile.mkstemp(dir=str(Path(output).parent), prefix='.receipts-')
+    with os.fdopen(handle, 'w', encoding='utf-8') as out:
+        out.write(''.join(line + '\n' for line in lines))
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, output)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--config', required=True)
+    parser.add_argument('--output', required=True)
+    args = parser.parse_args()
+    try:
+        config = yaml.safe_load(Path(args.config).read_text(encoding='utf-8')) or {}
+    except Exception:
+        # A YAML error quotes the offending text, which can be a private query: a fixed diagnostic only.
+        print('Gmail receipts config unreadable; previous file kept', file=sys.stderr)
+        sys.exit(1)
+    sys.exit(refresh(config, args.output))
+
+
+if __name__ == '__main__':
+    main()

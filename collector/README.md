@@ -323,3 +323,52 @@ Set `AI_BILLS_T3_STATE_FILE` or `AI_BILLS_T3_STATE_CMD` to attach a trusted,
 metadata-only devctl state projection to the snapshot. When both are set, an
 existing file takes precedence. The command runs with the collector's
 permissions and times out after eight seconds.
+
+## Billing evidence (Renewals)
+
+Payments come only from card statements; emails are read only for payment failures (dunning).
+
+`ai-gmail-receipts-refresh --config FILE --output FILE` runs the Gmail reader for every `gmail:` account of the renewals
+config (`{endpoint, account_index, query, max_threads, profile_id}`) and replaces the file only when all accounts were
+read. `ai-gmail-receipts.mjs --stdin` (settings as JSON on stdin, so the query never shows in the process list) reads
+billing emails from a signed-in Gmail tab of a resident CDP profile (search and print view, read-only, under a browser
+lifecycle lease) and prints one JSON line per message.
+
+`ai-billing-evidence --config FILE [--receipts FILE] [--state FILE]` (`AI_BILLS_RENEWALS_CONFIG`,
+`AI_BILLS_RECEIPTS_FILE`, `AI_BILLS_EVIDENCE_STATE` in the collector; the state defaults to
+`~/.local/state/ai-bills/billing-evidence-state.json`, so a payment failure survives a missing receipts file) produces
+`snapshot.billing_evidence`. It reports `complete: false` when a configured statement or the receipts file could not be
+read; alerts then raise but never clear (an open one is held and stays listed), and the dashboard shows a notice.
+Keep exactly one file per card and month: a corrected export replaces the file. Two files of one card and month are
+ambiguous: neither is read, the month keeps its last read, and `billing-evidence:incomplete` asks to leave one file.
+Each month read is kept in the state file, so a month whose file is broken, archived or deleted keeps its last read.
+An unreadable state fails the run. While a read is incomplete, payment alerts can raise but never clear. A failed evidence
+run falls back to the last good output marked `error`/`stale`. A receipts file older than `receipts_max_age_hours`
+(config, default 26) counts as an incomplete read: the Gmail refresh keeps the previous file when it fails. The config is
+operator data and stays outside the repo:
+
+```yaml
+merchants:            # a rule reads statements (descriptor) or emails (from/subject)
+  # Statement lines: rules bound to the line's card (`statement` = the statement spec's `id`) win over unbound rules;
+  # a line that rules of two different subscriptions match at the same level is ambiguous and stays unmatched.
+  - subscription_id: example-cloud
+    descriptor: 'EXAMPLE CLOUD'         # card statement merchant text (regex): payments
+    statement: card-a                   # optional: only lines of the statement with `id: card-a`
+    payment_method: Visa 1234           # last four digits at most
+  - subscription_id: example-cloud
+    from: '@billing\.example\.com'      # email sender (regex): payment failures only
+statements:
+  - path: /path/to/statements/card-a-*.csv   # one file per statement month, the month in its name (card-a-2026-11.csv);
+                                              # a corrected export replaces that file (one file per month)
+    id: card-a                          # stable per card: line ids derive from it
+    date_column: date
+    merchant_column: merchant
+    amount_column: amount
+    currency: USD                       # required (or currency_column)
+    decimal: '.'                        # optional; without it ambiguous values (1.234) are refused
+    reference_column: reference         # optional transaction id: a corrected line keeps its identity
+    date_format: dmy                    # iso | dmy | mdy
+    payment_method: Visa 1234
+```
+
+`ai-bills-alerts` raises `dunning:<id>` (a failed payment with no later statement payment) and `charged-cancelled:<id>`.

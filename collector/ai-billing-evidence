@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""Billing evidence for the snapshot (Renewals PR 2): payments from card statements, payment failures from emails.
+
+Inputs are local files only; this never reads a mailbox or a bank itself.
+- `--config FILE`: operator YAML/JSON, kept outside the repo:
+    merchants:   [{subscription_id, descriptor: regex, statement?: card id, payment_method?}] -- statement lines: payments
+                 (a rule naming `statement` reads only that card and wins over rules without one; a line that two
+                 subscriptions' rules match is ambiguous and stays unmatched, so it never closes another plan's failure)
+                 [{subscription_id, from?: regex, subject?: regex}]               -- emails: payment failures only
+    statements:  [{path: glob, id (stable, one per card), date_column, merchant_column, amount_column,
+                   currency_column | currency (required), decimal?: '.'|',', reference_column?, type_column? with
+                   charge_types (rows of other types, e.g. refunds, are skipped), date_format: iso|dmy|mdy, payment_method?}]
+- `--receipts FILE`: JSON lines {id, date, at?, from, subject, text} (written by ai-gmail-receipts-refresh).
+- `--state FILE`: evidence kept between runs (by id, pruned after KEEP_DAYS), so a payment failure does not vanish when
+  it falls out of the bounded mailbox search. Only the collector reads and writes it.
+- `--today YYYY-MM-DD` (tests only).
+
+Payments and amounts come only from card statements, a structured source. Emails are read only for payment failures
+(dunning): free text gives no reliable amount, and a payment wrongly read from an email could close a real failure.
+
+Output JSON: {observedAt, evidence: [...], unknown: [...], statement_subscriptions, complete, unreadable_statements?}. Evidence rows:
+    paid:   {id, source, subscription_id, status: paid, date, amount, currency, evidence: statement, merchant, payment_method}
+    failed: {id, subscription_id, status: failed, date, at|null, evidence: receipt, merchant}
+`unknown` lists recurring statement lines that match no rule: shown to the operator, never counted.
+Privacy: ids are digests; no address, message id or long number leaves this script (merchant labels are scrubbed,
+payment methods pass the last-four guard).
+"""
+import argparse, csv, glob, hashlib, json, os, re, sys, tempfile, time
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import yaml
+
+# Failure wording, read per sentence; a conditional sentence ('if your payment failed ...') is not a failure.
+# Every phrase names the payment or the charge: 'your download could not be completed' is not a failed payment.
+FAILED = re.compile(r"payment (?:has )?failed|(?:bank|card issuer) (?:has )?(?:rejected|declined) (?:the |your )?payment|payment (?:was |has been )?rejected|payment (?:was )?unsuccessful|unsuccessful payment|payment (?:could not|couldn.t) be (?:processed|completed)|(?:could not|couldn.t) (?:process|complete|collect) (?:your |the )?payment|card (?:could not|couldn.t) be charged|"
+                    r"(?:payment|card|charge) (?:was |has been )?declined|unable to (?:charge\b|process (?:your |the )?(?:[\w-]+ )?(?:payment|card|charge))|payment (?:to|for) [^.!?\n]{1,40}? (?:was |has been |has )?(?:unsuccessful|failed|declined|rejected)|we were unable to collect", re.I)
+# A sentence about a refund or a credit is never a failed payment ('we were unable to process your refund').
+# Only money coming back counts here: "credit limit" or "credit card" in a declined-payment sentence is still a failure.
+NOT_A_CHARGE = re.compile(r"\b(?:refund|payout|withdrawal)s?\b|\b(?:store|account) credit\b|\bcredit note\b|\bcredited\b", re.I)
+CONDITIONAL = re.compile(r"\b(?:if|in case|should)\b", re.I)
+# A paid row needs an explicit success phrase; an invoice that is merely due is not a payment.
+SYMBOLS = {'$': 'USD', '₪': 'ILS', '€': 'EUR', '£': 'GBP', '¥': 'JPY'}
+CODES = {'USD', 'ILS', 'EUR', 'GBP', 'CAD', 'AUD', 'CHF', 'JPY', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK', 'INR', 'BRL', 'MXN', 'SGD', 'HKD', 'NZD', 'KWD', 'AED', 'NIS'}
+KEEP_DAYS = 400
+
+
+def digest(*parts):
+    return hashlib.sha256('\0'.join(str(p) for p in parts).encode()).hexdigest()[:24]
+
+
+def to_code(value):
+    value = (value or '').strip().upper()
+    value = SYMBOLS.get(value, value)
+    return 'ILS' if value == 'NIS' else value if value in CODES else None
+
+
+SPACES = ' \u00a0\u202f\u2009'
+
+
+def parse_amount(raw, decimal=None):
+    """A statement amount, or None when it is not a plain positive charge.
+
+    `decimal` is the statement's decimal mark ('.' or ','), from its config. Without it only unambiguous values are read:
+    '1.234' or '1,234' (one separator, three digits after it) could be either, so they are refused. Grouping may use
+    spaces, apostrophes or the other mark. A credit marker (minus, parentheses, CR / Cr / credit) or any other letters
+    besides one ISO currency code refuse the value; the code is returned and must agree with the statement's currency."""
+    # Only plain, no-break and thin spaces may appear, anywhere in the cell: any other whitespace (a line break, tab,
+    # line or paragraph separator) is never part of one amount ('60' + newline + '123.45'), even at its edge.
+    if any(char.isspace() and char not in SPACES for char in raw or ''):
+        return None, None
+    text = (raw or '').strip(SPACES)
+    if not text or re.search(r'[-−(]', text) or re.search(r'\b(?:CR|DR|credit)\b', text, re.I):
+        return None, None
+    codes = re.findall(r'[A-Za-z]+', text)
+    if len(codes) > 1 or (codes and to_code(codes[0]) is None):
+        return None, None
+    code = to_code(codes[0]) if codes else None
+    # A currency symbol counts as a code too ($ is USD); it must agree with any ISO code in the cell.
+    symbols = {to_code(symbol) for symbol in re.findall(r'[$₪€£¥]', text)}
+    if len(symbols) > 1 or (symbols and code and symbols != {code}):
+        return None, None
+    code = code or (symbols.pop() if symbols else None)
+    # Structure first: one number with at most one code or symbol before and after it, never inside ('12.34 USD 56').
+    shape = re.fullmatch(r"(?:(?:[A-Za-z]{3}|[$₪€£¥])[\s\u00a0\u202f\u2009]*)?(\d[\d.,\s\u00a0\u202f\u2009'’]*?)(?:[\s\u00a0\u202f\u2009]*(?:[A-Za-z]{3}|[$₪€£¥]))?", text)
+    if not shape:
+        return None, None
+    # Spaces and apostrophes only group the whole part in threes ('1 234,56'); '12.34 56' is not a number.
+    tokens = re.split(r"[\s\u00a0\u202f\u2009'’]+", shape.group(1))
+    if len(tokens) > 1 and not (re.fullmatch(r'\d{1,3}', tokens[0]) and all(re.fullmatch(r'\d{3}', t) for t in tokens[1:-1])
+                                and re.fullmatch(r'\d{3}(?:[.,]\d+)?', tokens[-1])):
+        return None, None
+    digits = re.sub(r"[\s\u00a0\u202f\u2009'’$₪€£¥A-Za-z]", '', text)
+    if not re.fullmatch(r'\d[\d.,]*', digits):
+        return None, None
+    marks = re.findall(r'[.,]', digits)
+    if decimal not in ('.', ','):
+        if len(set(marks)) == 2:
+            decimal = digits[max(digits.rfind('.'), digits.rfind(','))]
+        elif len(marks) == 1 and len(digits) - digits.find(marks[0]) - 1 == 3:
+            return None, None  # '1.234' / '1,234': a thousands group or three decimals, cannot tell
+        else:
+            decimal = marks[-1] if len(marks) == 1 else None
+    group = ',' if decimal == '.' else '.'
+    if decimal and digits.count(decimal) > 1:
+        return None, None
+    # Group marks must split the whole part into groups of three ('60,00' with a '.' decimal mark is not a number).
+    if decimal and group in digits and not re.fullmatch(r'\d{1,3}(?:' + re.escape(group) + r'\d{3})+', digits.partition(decimal)[0]):
+        return None, None
+    whole, _, frac = digits.partition(decimal) if decimal and decimal in digits else (digits, '', '')
+    if decimal is None and marks:
+        # Repeated marks only: grouping, valid only as groups of three ('1.234.567'; '1.234.56' is refused).
+        if not re.fullmatch(r'\d{1,3}(?:' + re.escape(marks[0]) + r'\d{3})+', digits):
+            return None, None
+        whole = digits.replace(marks[0], '')
+    whole = whole.replace(group, '')
+    if not whole.isdigit() or (frac and not frac.isdigit()):
+        return None, None
+    value = float(f"{whole}.{frac or '0'}")
+    return (value, code) if value > 0 else (None, None)
+
+
+def stated_failure(sentence):
+    """A failure phrase that is stated, not hypothetical: no 'if / in case / should' before it in its sentence."""
+    found = FAILED.search(sentence)
+    return bool(found) and not CONDITIONAL.search(sentence[:found.start()]) and not NOT_A_CHARGE.search(sentence)
+
+
+# Anywhere in the text, not only at a line start: a print view flattens HTML blocks, so a reply attribution can follow
+# the new text on the same line. A bare 'From:' is no quote marker (a store's own 'From: Example Store' header line).
+# A reply attribution ends in 'wrote:' and starts at the nearest 'On' before it that opens a date ('On Fri, Nov 27, 2026
+# at 10:30 AM X Corp. <a@b.com> wrote:'): the sender's name or address may hold any punctuation, and earlier new text
+# that happens to start with 'On' ('On December 4, your card was declined.') stays the message's own.
+WROTE = re.compile(r'\bwrote:', re.I)
+# 'On' with a capital O, also right after a word: a flattened print view can read 'ThanksOn Fri, Nov 27 …'.
+ATTRIBUTION_ON = re.compile(r'(?-i:(?<![A-Z])On)\s+(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b|\d)', re.I)
+FORWARDED = re.compile(r'-{2,}\s*(?:Original|Forwarded) Message\s*-{2,}', re.I)
+
+
+def quote_start(text):
+    """Where an earlier message starts in the text: a reply attribution or a forwarded header, else None."""
+    starts = []
+    for wrote in WROTE.finditer(text):
+        window = text[max(0, wrote.start() - 300):wrote.start()]
+        opens = list(ATTRIBUTION_ON.finditer(window))
+        if opens:
+            starts.append(wrote.start() - len(window) + opens[-1].start())
+            break
+    forwarded = FORWARDED.search(text)
+    if forwarded:
+        starts.append(forwarded.start())
+    return min(starts) if starts else None
+
+
+def own_text(text):
+    """The message's own text: quoted lines ('> ...') and everything after a reply attribution or a forwarded header are
+    an older message, never a new event. The attribution may sit mid-line (a flattened HTML blockquote)."""
+    text = text or ''
+    start = quote_start(text)
+    text = text[:start] if start is not None else text
+    return '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('>'))
+
+
+def is_failure(subject, text, first=True):
+    """A stated payment failure in the message's own text (not a quoted earlier message), or in the subject for the
+    first message of a thread (a print view repeats the thread's first subject on every message)."""
+    if any(stated_failure(sentence) for sentence in re.split(r'(?<=[.!?;\n])\s+', own_text(text))):
+        return True
+    return bool(first) and stated_failure(subject or '')
+
+
+def parse_date(value, fmt='iso'):
+    value = (value or '').strip()
+    try:
+        if fmt == 'iso' or re.match(r'^\d{4}-\d{2}-\d{2}', value):
+            return date.fromisoformat(value[:10])
+        parts = re.split(r'[/.\-]', value)
+        if len(parts) != 3:
+            return None
+        d, m, y = (parts if fmt == 'dmy' else (parts[1], parts[0], parts[2]))
+        return date(int(y) + (2000 if len(y) == 2 else 0), int(m), int(d))
+    except (ValueError, TypeError):
+        return None
+
+
+def scrub(label):
+    """A merchant label safe for the snapshot: no address, no long number, at most 40 characters."""
+    label = re.sub(r'\S+@\S+', '', str(label or ''))
+    # Any run of more than four digits, whatever separates them (spaces, dots, dashes, slashes).
+    # More than four digits anywhere could be a card or account number in any layout: then every word holding a digit goes.
+    if len(re.findall(r'\d', label)) > 4:
+        label = re.sub(r'\S*\d\S*', '', label)
+    return re.sub(r'\s+', ' ', label).strip()[:40] or 'unknown'
+
+
+def safe_method(value):
+    """Payment method from operator config, last four digits at most."""
+    if not isinstance(value, str) or len(value) > 80 or len(re.findall(r'\d', value)) > 4 or '@' in value:
+        return None
+    return value.strip() or None
+
+
+def rule_matches(rule, sender='', subject='', descriptor=''):
+    checks = [(rule.get('from'), sender), (rule.get('subject'), subject), (rule.get('descriptor'), descriptor)]
+    used = [(pattern, value) for pattern, value in checks if pattern]
+    return bool(used) and all(re.search(pattern, value or '', re.I) for pattern, value in used)
+
+
+def rule_source(rule):
+    """A rule reads one source: emails (`from` / `subject`, payment failures) or a card statement (`descriptor`,
+    payments). A rule naming both is ignored."""
+    if not isinstance(rule, dict) or not rule.get('subscription_id'):
+        return None
+    email, card = bool(rule.get('from') or rule.get('subject')), bool(rule.get('descriptor'))
+    return 'receipt' if email and not card else 'statement' if card and not email else None
+
+
+def match(merchants, **fields):
+    for rule in merchants:
+        if isinstance(rule, dict) and rule.get('subscription_id') and rule_matches(rule, **fields):
+            return rule
+    return None
+
+
+def statement_match(merchants, descriptor, source):
+    """The rule a statement line belongs to: rules bound to its card first, then rules for any card. A line two
+    subscriptions claim at the same level is ambiguous and matches none: a payment for one plan must never close the
+    failure of another."""
+    rules = [rule for rule in merchants if rule_source(rule) == 'statement' and rule_matches(rule, descriptor=descriptor)]
+    for level in ([r for r in rules if str(r.get('statement') or '') == source], [r for r in rules if not r.get('statement')]):
+        if level:
+            return level[0] if len({str(r['subscription_id']) for r in level}) == 1 else None
+    return None
+
+
+def from_receipts(lines, merchants, today):
+    """Payment failures only. A failure names no amount and no card."""
+    failures = []
+    for line in lines:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict):
+            continue
+        day = parse_date(str(message.get('date', '')))
+        if day is None or day > today:
+            continue
+        sender, subject, text = str(message.get('from', '')), str(message.get('subject', '')), str(message.get('text', ''))
+        if not is_failure(subject, text, first=str(message.get('id', '')).endswith(':0')):
+            continue
+        rule = match(merchants, sender=sender, subject=subject)
+        if not rule:
+            continue
+        at = message.get('at') if isinstance(message.get('at'), str) and re.match(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}', message['at']) else None
+        domain = re.search(r'@([\w.-]+)', sender)
+        failures.append({'id': digest('receipt', message.get('id', ''), day, subject), 'subscription_id': rule['subscription_id'], 'status': 'failed',
+                         'date': day.isoformat(), 'at': at, 'amount': None, 'currency': None, 'evidence': 'receipt',
+                         'merchant': scrub(domain.group(1) if domain else sender), 'payment_method': None})
+    return failures
+
+
+STATEMENT_MONTH = re.compile(r'(?<!\d)(20\d{2})-(0[1-9]|1[0-2])(?!\d)')
+
+
+def statement_rows(config, today, saved=None):
+    """All statement lines of all configured cards, and each month as read now (to be kept as its last read).
+
+    Every file is one statement month, named in its file name ('card-a-2026-11.csv'), and a card has exactly one file
+    per month: a corrected export replaces the file, so a line it corrected, moved, voided or dropped never stays
+    counted. Two files of one card and month are ambiguous (no name or time says which one the bank meant): neither is
+    read, the month keeps its last read, and the read is incomplete until one file is left. A file without a month in
+    its name is not read (it is counted as unreadable).
+
+    Each month read is kept (`saved`: card -> month -> lines). A month that cannot be read now (a broken file) or whose
+    file is gone gives its last read, so a payment never disappears because a file is briefly missing, broken or
+    cleaned up; a readable month always replaces its kept read. Months merge in order, so a transaction reference in a
+    later month (a void) replaces the earlier line whichever way each month was obtained.
+
+    A broken or ambiguous month with no earlier read gives nothing; the card's other months still count (dropping them
+    would hide payments that close failures). Such a month could void a line of another month, so the read is
+    incomplete and no alert clears until it is resolved. Every broken, ambiguous or missing file counts as unreadable."""
+    saved = saved if isinstance(saved, dict) else {}
+    seen, failed, months_files, duplicates, specs, months = set(), [], {}, set(), {}, {}
+    for spec in config.get('statements') or []:
+        if not isinstance(spec, dict):
+            continue
+        source = str(spec.get('id') or spec.get('path', ''))
+        specs.setdefault(source, spec)
+        paths = glob.glob(str(Path(spec.get('path', '')).expanduser()))
+        if not paths and not saved.get(source):
+            failed.append(source)  # a configured card with no file and nothing read before: a wrong path, a mount gone
+        for path in paths:
+            month = STATEMENT_MONTH.search(Path(path).name)
+            if not month:
+                failed.append(Path(path).name)
+                continue
+            # Files of one card and month, by real path (a symlink and its target are one file).
+            months_files.setdefault((source, month.group(0)), {})[os.path.realpath(path)] = (path, spec)
+    read_now = {}
+    for (source, month), files in sorted(months_files.items(), key=lambda item: (item[0][1], item[0][0])):
+        kept = (saved.get(source) or {}).get(month)
+        kept = kept if isinstance(kept, dict) and isinstance(kept.get('lines'), dict) else None
+        # Exactly one file per card and month. Two (a re-download saved as '(1)', an old export copied back) are
+        # ambiguous: no file name or time says which one the bank meant, so neither is read, the month keeps its last
+        # read and the read is incomplete until the operator leaves one file.
+        if len(files) != 1:
+            failed.extend(Path(path).name for path, _ in files.values())
+            duplicates.add(f'{source} {month}')
+            continue
+        (real, (path, spec)), = files.items()
+        if real in seen:
+            continue  # one file matched for two cards or months is read once
+        seen.add(real)
+        try:
+            found = read_statement(path, spec, today)
+        except (OSError, UnicodeDecodeError, csv.Error):
+            failed.append(Path(path).name)
+            continue
+        read_now.setdefault(source, {})[month] = {'lines': {line_id: [row[1], row[2], row[4]] for line_id, row in found.items()}}
+    horizon = (today - timedelta(days=KEEP_DAYS)).strftime('%Y-%m')
+    for source in specs:
+        kept = {m: read for m, read in (saved.get(source) or {}).items() if isinstance(m, str) and m >= horizon
+                and isinstance(read, dict) and isinstance(read.get('lines'), dict)}
+        months[source] = {**kept, **read_now.get(source, {})}
+    rows = {}
+    for source, by_month in months.items():
+        for month in sorted(by_month):
+            for line_id, line in by_month[month]['lines'].items():
+                if isinstance(line, list) and len(line) == 3:
+                    rows[line_id] = (specs[source], line[0], line[1], source) if isinstance(line[0], dict) else None
+    lines = [row for row in rows.values() if row is not None]
+    return lines, failed, months, sorted(duplicates)
+
+
+def read_statement(path, spec, today):
+    """Lines of one statement file by id. A line with a transaction reference is kept even when it is not a charge (a
+    void, a refund, an unreadable amount) as None: a later file's version of that transaction then replaces an earlier
+    charge with nothing, instead of leaving it counted."""
+    rows = {}
+    source = str(spec.get('id') or spec.get('path', ''))
+    with open(path, newline='', encoding='utf-8-sig') as handle:
+        # A line's id is its facts plus how many identical lines came before it in the file, never its position:
+        # a later export of the same period with new lines on top keeps the old ids.
+        occurrences = {}
+        # strict: a quoting error ('"12.34"56') fails the file instead of producing a guessed value.
+        reader = csv.DictReader(handle, strict=True)
+        header = reader.fieldnames or []
+        # The header must name each column once, and every configured column must be in it: a repeated 'ref' would
+        # overwrite the reference of a VOID with an empty value.
+        needed = [spec.get(key, default) for key, default in (('date_column', 'date'), ('merchant_column', 'merchant'), ('amount_column', 'amount'))]
+        needed += [spec[key] for key in ('reference_column', 'type_column', 'currency_column') if spec.get(key)]
+        if len(set(header)) != len(header) or any(column not in header for column in needed):
+            raise csv.Error('a statement header with a repeated or missing column')
+        for row in reader:
+            # A line with more or fewer fields than the header is malformed (an unquoted '1,234.56' splits the amount, a
+            # trailing comma hides a VOID): the file is not read.
+            if None in row or any(value is None for value in row.values()):
+                raise csv.Error('a line with the wrong number of fields')
+            # A quote inside a value ('T-1"') is a broken export, never a different transaction: the file is not read.
+            if any('"' in value for value in row.values()):
+                raise csv.Error('a quote inside a value')
+            day = parse_date(row.get(spec.get('date_column', 'date'), ''), spec.get('date_format', 'iso'))
+            descriptor = (row.get(spec.get('merchant_column', 'merchant')) or '').strip()
+            amount, cell_code = parse_amount(row.get(spec.get('amount_column', 'amount')), spec.get('decimal'))
+            # The currency is the statement's: a configured column (its value must be a known code, never replaced by a
+            # symbol) or the config. A code or symbol in the amount cell must agree with it.
+            if spec.get('currency_column'):
+                code = to_code(row.get(spec['currency_column']) or '')
+            elif spec.get('currency'):
+                code = to_code(spec['currency'])  # a configured but unknown code refuses the line; a symbol never replaces it
+            else:
+                code = cell_code
+            # Statements that mark refunds in a type column (positive amounts) name the types that are charges.
+            chargeable = not spec.get('type_column') or (row.get(spec['type_column']) or '').strip() in set(spec.get('charge_types') or [])
+            valid = day is not None and day <= today and bool(descriptor) and amount is not None and chargeable \
+                and code is not None and not (cell_code and cell_code != code)
+            # A transaction reference, when the statement has one, identifies the line: a bank correcting or voiding a
+            # transaction keeps one line, never two.
+            reference = (row.get(spec['reference_column']) or '').strip() if spec.get('reference_column') else ''
+            if not reference and not valid:
+                continue
+            # A reference is the transaction itself: its last line in the file (and the last file) is the one in force, so
+            # a VOID after a PURCHASE removes it and a repeated line counts once. Lines without one are counted by occurrence.
+            fact = ('ref', reference) if reference else (day.isoformat(), descriptor, amount, code)
+            occurrences[fact] = 1 if reference else occurrences.get(fact, 0) + 1
+            # Namespaced by the statement source: its `id`, else its path glob. Never the display name of the card.
+            line_id = digest('statement', source, *fact, occurrences[fact])
+            rows[line_id] = (spec, {'id': line_id, 'source': digest('source', source)[:12], 'status': 'paid', 'date': day.isoformat(), 'at': None,
+                                    'amount': amount, 'currency': code, 'evidence': 'statement', 'merchant': scrub(descriptor)}, descriptor, source, bool(reference)) if valid \
+                else (None, None, None, source, True)
+    return rows
+
+
+def from_statements(config, merchants, today, saved=None):
+    """Payments and unmatched lines of every card; also each card's months, to be kept as their last read."""
+    lines, failed, months, duplicates = statement_rows(config, today, saved)
+    evidence, unmatched = [], []
+    for spec, row, descriptor, source in lines:
+        rule = statement_match(merchants, descriptor, source)
+        if rule:
+            evidence.append({**row, 'subscription_id': rule['subscription_id'], 'payment_method': safe_method(rule.get('payment_method') or spec.get('payment_method'))})
+        else:
+            unmatched.append(row)
+    return evidence, recurring(unmatched), failed, months, duplicates
+
+
+def recurring(rows):
+    """Unmatched statement lines are listed when the same merchant repeats about monthly, across all files."""
+    by_merchant = {}
+    for row in rows:
+        by_merchant.setdefault(row['merchant'].lower(), []).append(row)
+    out = []
+    for group in by_merchant.values():
+        days = sorted({date.fromisoformat(row['date']) for row in group})
+        if any(25 <= (b - a).days <= 35 for a, b in zip(days, days[1:])):
+            out.extend(group)
+    return out
+
+
+def read_state(state_path):
+    """The kept state: failures by id, and the last read of each statement month. `ok` is False when a state exists but
+    cannot be read: then this run is incomplete and the state is left as it is (never overwritten with less)."""
+    kept, cards = {}, {}
+    if state_path and Path(state_path).exists():
+        try:
+            doc = json.loads(Path(state_path).read_text(encoding='utf-8'))
+            for row in doc.get('evidence', []):
+                if isinstance(row, dict) and isinstance(row.get('id'), str):
+                    kept[row['id']] = row
+            cards = doc.get('statements') if isinstance(doc.get('statements'), dict) else {}
+        except (OSError, ValueError, AttributeError, UnicodeDecodeError):
+            return {}, {}, False
+    return kept, cards, True
+
+
+def with_state(fresh, state_path, today, kept=None, cards=None, write=True, with_status=False):
+    """Union of this run and the kept failures by id, pruned to KEEP_DAYS; written back atomically with the last
+    complete read of each card (`cards`)."""
+    if kept is None:
+        kept, saved, write = read_state(state_path)
+        cards = cards if cards is not None else saved
+    kept = dict(kept)
+    for row in fresh:
+        kept[row['id']] = row
+    kept = {key: row for key, row in kept.items() if row.get('status') == 'failed'}  # only failures are kept
+    horizon = (today - timedelta(days=KEEP_DAYS)).isoformat()
+    rows = sorted((r for r in kept.values() if str(r.get('date', '')) >= horizon), key=lambda r: (r['date'], r['id']))
+    saved_ok = True
+    if state_path and write:
+        # A state that cannot be written never stops this read: its output is still fresh (failures and months read now
+        # are in it); the next run then starts from the older state. Only a fixed diagnostic, never the path.
+        temporary = None
+        try:
+            handle, temporary = tempfile.mkstemp(dir=str(Path(state_path).parent), prefix='.evidence-')
+            with os.fdopen(handle, 'w', encoding='utf-8') as out:
+                json.dump({'evidence': rows, 'statements': cards or {}}, out)
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, state_path)
+        except OSError:
+            if temporary and os.path.exists(temporary):
+                os.unlink(temporary)
+            print('billing evidence state not saved', file=sys.stderr)
+            saved_ok = False
+    return (rows, saved_ok) if with_status else rows
+
+
+def collect(config, receipts_text='', today=None, state_path=None, receipts_read=True):
+    today = today or datetime.now(timezone.utc).date()
+    rules = [r for r in config.get('merchants') or [] if rule_source(r)]
+    failures = from_receipts(receipts_text.splitlines(), [r for r in rules if rule_source(r) == 'receipt'], today)
+    kept_failures, saved_months, state_read = read_state(state_path)
+    if not state_read:
+        # Without its kept failures and statement months a run can show a failure without the payment that closed it, or
+        # lose one: the run fails, and the collector shows the last good output marked incomplete instead.
+        raise OSError('billing evidence state unreadable')
+    payments, unknown, unreadable, months, duplicates = from_statements(config, [r for r in rules if rule_source(r) == 'statement'], today, saved_months)
+    # Failures are kept between runs (emails fall out of the bounded mailbox search). Statement months are kept as their
+    # last read (see statement_rows); a readable file always replaces its month, so a correction or a void still counts.
+    # An unreadable state is left untouched (write=False); a state that cannot be read or saved makes the read incomplete:
+    # a kept failure is missing now, or a new one may be lost once its email falls out of the mailbox search.
+    kept, state_saved = with_state(failures, state_path, today, kept_failures, months, write=state_read, with_status=True)
+    kept = [r for r in kept if r.get('status') == 'failed']
+    rows = sorted(kept + payments, key=lambda r: (r['date'], r['id']))
+    # Subscriptions whose payments come from a statement: the app takes their charges from the statement alone, even when
+    # it currently holds no line for them (never from older journal entries).
+    covered = sorted({r['subscription_id'] for r in rules if rule_source(r) == 'statement'})
+    return {'observedAt': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'evidence': rows, 'unknown': unknown, 'statement_subscriptions': covered,
+            # `complete`: every configured statement and the receipts file were read. Only a complete read may clear an
+            # alert: a missing card or mailbox file proves nothing about a late charge or an unpaid invoice.
+            'complete': not unreadable and receipts_read and state_read and state_saved,
+            **({'unreadable_statements': len(unreadable)} if unreadable else {}),
+            # Card and month with more than one file (no file names, which can hold account digits).
+            **({'duplicate_statement_months': len(duplicates)} if duplicates else {}),
+            **({} if receipts_read else {'receipts_stale': True}),
+            **({} if state_saved else {'state_unsaved': True})}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--config', required=True)
+    parser.add_argument('--receipts')
+    parser.add_argument('--state')
+    parser.add_argument('--today')
+    args = parser.parse_args()
+    try:
+        config = yaml.safe_load(Path(args.config).read_text(encoding='utf-8')) or {}
+        # A receipts file that the refresh stopped updating (an expired Gmail session keeps the previous file) is not a
+        # complete read: new failures would stay unseen. Its age limit is `receipts_max_age_hours` (default 26).
+        max_age = float(config.get('receipts_max_age_hours') or 26) * 3600
+        receipts_read = not args.receipts or (Path(args.receipts).exists() and time.time() - Path(args.receipts).stat().st_mtime <= max_age)
+        receipts = Path(args.receipts).read_text(encoding='utf-8') if args.receipts and Path(args.receipts).exists() else ''
+        print(json.dumps(collect(config, receipts, date.fromisoformat(args.today) if args.today else None, args.state, receipts_read)))
+    except Exception:
+        # Config and mailbox text can hold addresses and queries: a fixed diagnostic only, never a traceback.
+        print('billing evidence unavailable', file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()

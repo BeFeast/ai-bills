@@ -201,6 +201,8 @@ def evaluate(snapshot, rules, now):
             out.append(condition(f"renewal:{sub.get('id')}:{field}", "P3", "warn" if soon else "ok",
                                  f"{label}: {'renews' if field == 'renews_at' else 'ends'} {due.isoformat()}",
                                  when + (f", {amount} {cur}" if isinstance(amount, (int, float)) else ""), days))
+    # Renewals evidence: dunning (a failed payment with no later success) and charges after cancellation.
+    out.extend(billing_conditions(snapshot, today))
     # Prepaid balance.
     credits = ((snapshot.get("openrouter") or {}).get("credits") or {})
     balance = credits.get("balanceUsd")
@@ -208,6 +210,83 @@ def evaluate(snapshot, rules, now):
         floor = rules["balance"]["openrouter_min_usd"]
         out.append(condition("balance:openrouter", "P4", "warn" if balance < floor else "ok", f"OpenRouter balance ${balance:.2f}", f"Prepaid credits {'below' if balance < floor else 'above'} ${floor:g}", round(balance, 2)))
     return out
+
+def incomplete_reason(billing):
+    """What the operator should fix, in words; payment alerts can raise but not clear until it is."""
+    reasons = []
+    if billing.get("duplicate_statement_months"):
+        reasons.append(f"{billing['duplicate_statement_months']} card month(s) have more than one statement file: keep one file per card and month")
+    if billing.get("receipts_stale"):
+        reasons.append("the Gmail receipts file is missing or not refreshed")
+    if billing.get("error"):
+        reasons.append("the evidence run failed (showing the last good read)")
+    if billing.get("state_unsaved"):
+        reasons.append("the billing evidence state could not be saved")
+    if not reasons:
+        reasons.append("a statement file could not be read")
+    return "; ".join(dict.fromkeys(reasons)) + ". Payment alerts can raise but not clear until it is fixed"
+
+
+def billing_conditions(snapshot, today):
+    billing = snapshot.get("billing_evidence")
+    if not isinstance(billing, dict):
+        return []  # renewals evidence not configured
+    # A partial or failed read (an unreadable or missing statement, a missing receipts file) is itself an alert. Payment
+    # alerts can raise from any read but clear only on a complete one: otherwise they are held at their stored state
+    # (`hold`, see apply_edges), so an open alert stays in alerts.json and the summary. A snapshot from a collector that
+    # does not report completeness (no `complete` field) holds too, but is not itself reported as a failed read.
+    failed_read = billing.get("error") or billing.get("complete") is False or not isinstance(billing.get("evidence"), list)
+    complete = billing.get("complete") is True and not failed_read
+    held = condition("billing-evidence:incomplete", "P4", "warn" if failed_read else "ok",
+                     "Billing evidence incomplete" if failed_read else "Billing evidence read",
+                     incomplete_reason(billing) if failed_read else "No unreadable statement or receipts file",
+                     billing.get("unreadable_statements") or 0)
+    if not isinstance(billing.get("evidence"), list):
+        return [held]
+    # A failed run still carries evidence (the last good output, or an empty list): every payment condition is evaluated
+    # and held, so an open one stays listed in alerts.json and the summary.
+    evidence = billing["evidence"]
+    by_sub = {}
+    for row in evidence:
+        if isinstance(row, dict) and isinstance(row.get("subscription_id"), str) and isinstance(row.get("date"), str) and row["date"][:10] <= today.isoformat():
+            by_sub.setdefault(row["subscription_id"], []).append(row)
+    out = []
+    for sub in snapshot.get("subscriptions") or []:
+        if not isinstance(sub, dict) or not sub.get("id"):
+            continue
+        # A subscription with no evidence now still gets its conditions: when a void removes its only line, a stored "bad"
+        # must clear, or the next late charge would read bad -> bad and never alert. Clearing needs a complete read (below).
+        rows = by_sub.get(sub["id"], []); label = sub.get("label") or sub.get("provider") or sub["id"]
+        # Same rules as the app: a paid row needs an amount; events order by time when known, and on a day with an
+        # unknown order the failure counts as the later event (dunning stays open).
+        def moment(r, paid_row):
+            day = str(r.get("paid_through") or r["date"])[:10] if paid_row else r["date"][:10]
+            at = r.get("at")
+            # Without a time a payment counts from the start of its day and a failure until its end, and a tie keeps the
+            # failure open (same rule as the app): a payment of unknown order never closes a failure of the same day.
+            return at[:19] if isinstance(at, str) and at[:10] >= r["date"][:10] and (not paid_row or at[:10] == day) else day + ("T00:00:00" if paid_row else "T23:59:59")
+        # Payments come only from card statements (same rule as the app); a paid row from an email is ignored.
+        paid_rows = [r for r in rows if r.get("status") == "paid" and r.get("evidence") == "statement" and isinstance(r.get("amount"), (int, float)) and r["amount"] > 0]
+        paid = sorted(r["date"][:10] for r in paid_rows)
+        last_paid = max((moment(r, True) for r in paid_rows), default="")
+        failed = sorted(r["date"][:10] for r in rows if r.get("status") == "failed" and moment(r, False) >= last_paid)
+        if sub.get("status") in (None, "active", "past_due"):
+            out.append(condition(f"dunning:{sub['id']}", "P4", "bad" if failed else "ok",
+                                 f"{label}: payment failed {failed[0]}" if failed else f"{label}: payments in order",
+                                 f"No successful charge since {failed[0]} (last attempt {failed[-1]}); the plan is past due" if failed else "No open payment failure", len(failed)))
+        if sub.get("status") in ("cancelled", "expired"):
+            end = str(sub.get("ends_at") or "")[:10] or (today - timedelta(days=45)).isoformat()
+            late = [d for d in paid if end < d]
+            out.append(condition(f"charged-cancelled:{sub['id']}", "P4", "bad" if late else "ok",
+                                 f"{label}: charged after cancellation {late[-1]}" if late else f"{label}: no charge after cancellation",
+                                 "A cancelled plan was charged; check the provider and the payment method" if late else "No charge after the end date", len(late)))
+    # A partial read (an unreadable card, a missing receipts file) only raises: an "ok" from it would clear a late charge
+    # or an unpaid invoice that sits in the part that was not read.
+    if not complete:
+        for c in out:
+            c["hold"] = True
+    return [held] + out
+
 
 def reset_conditions(report):
     """Use the app's advice, including its measured paid credit drain."""
@@ -262,6 +341,13 @@ def apply_edges(conditions, state_dir, now):
         rank = {"ok": 0, "warn": 1, "bad": 2}
         level = lambda state, severity: (rank.get(state, 0), 0 if rank.get(state, 0) == 0 else int(str(severity or "P3")[1]))
         before = level(previous.get("state"), previous.get("severity")); after = level(cond["state"], cond["severity"])
+        if cond.pop("hold", False) and after < before:
+            # Held: an incomplete read cannot show that a problem went away (the part not read may hold it). It can still
+            # raise one: statement months keep their last read, so a payment does not go missing with a file.
+            cond["state"], cond["severity"] = previous.get("state"), previous.get("severity")
+            cond["title"] = f"{cond['key']}: still open (billing evidence incomplete)"
+            cond["message"] = "Held at its last state until a complete read of statements and receipts"
+            after = before
         if after != before:
             kind = "recovered" if after[0] == 0 else "raised" if before[0] == 0 else "escalated" if after > before else "eased"
             if after[0] != 0 or not cond["key"].startswith("reset-advisor:"):

@@ -93,3 +93,42 @@ Each subscription gets derived fields that are never written back:
 - `lastCharge`: the newer of the declared last charge and the latest journal charge.
 - `conditions`: `price_change` when the latest charge differs from `amount` by more than 2% in the
   same currency (exactly 2% is no change).
+
+## Renewals: reconciliation from card statements and payment-failure emails — 2026-12-04
+
+`snapshot.billing_evidence` (collector `ai-billing-evidence`) carries `evidence` rows and `unknown` rows. Payments and
+their amounts come only from card statements (structured CSV): `{status: paid, date, amount, currency, evidence:
+statement, source, payment_method}`. Emails are read only for payment failures: `{status: failed, date, at, evidence:
+receipt}`; free text gives no reliable amount, and a payment wrongly read from an email could close a real failure.
+`unknown` lists recurring statement lines that match no rule. A statement must name its currency (a column or the
+config); its decimal mark may be configured (`decimal`), otherwise ambiguous values such as `1.234` are refused, and
+credits (minus, parentheses, `CR`) are never charges; a currency symbol or code in the cell must agree with the
+statement's currency. Statements that mark refunds only in a type column configure `type_column` and `charge_types`.
+A file with a line of more or fewer fields than the header is not read (its month keeps its last read). With a `reference_column`, a reference is
+the transaction itself: its last line (in a later statement month) is in force, so a VOID
+replaces the earlier line. Every statement file is one statement month, named in its file name (`card-a-2026-11.csv`), and a card keeps exactly one
+file per month: a corrected export replaces the file. Two files of one card and month are ambiguous: neither is read,
+the month keeps its last read and the read is incomplete until one file is left. Each month read is kept in the
+collector state, so a month whose file is broken, archived or deleted keeps its last read; a broken or ambiguous month
+with nothing kept gives nothing while the card's other months still count. Payment failures are kept between runs. Any
+unreadable file, duplicate month, stale receipts file or unsaved state makes the read incomplete (`complete: false`):
+alerts can then raise but never clear, and `billing-evidence:incomplete` names the cause. The overview derives on read, nothing is written to the
+journal:
+
+- a subscription's charges come from one place: the statement when a statement rule covers it (`statement_subscriptions`,
+  even with no line at the moment), otherwise the journal (journal
+  charges still count in the accounting totals); paid rows that do not come from a statement are ignored;
+- charges drive renewal roll-forward, last charge and price change; the price check compares the latest statement line
+  together with the same statement's lines of the 3 days before it as a whole (a split charge, or a double charge worth
+  a warning);
+- a failed payment with no successful charge after it sets `payment_failed` and turns an `active` plan into `past_due`
+  (`statusDerived: true`). A statement line has no time: on the day of a failure the failure counts as the later event,
+  so dunning stays open until a payment on a later day (or one with a later time; a tie keeps it open);
+- a charge after `ends_at` of a cancelled or expired plan (without `ends_at`: within 45 days) sets
+  `charged_while_cancelled`;
+- `unknownCharges` lists unmatched recurring charges for the operator (never counted, not shown to viewers).
+
+Evidence attaches only to rows with an explicit `id`; paid evidence for an id that matches no such row is listed in
+`unknownCharges`. Stored records and saved edits are read with today's rules: a payment method (or cancel page) an
+earlier version accepted is dropped from them instead of failing the read. The ntfy `dunning:<id>` alert uses collector
+evidence only (it does not read the journal).

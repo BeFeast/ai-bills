@@ -12,7 +12,9 @@ export type ChargeEvidence = 'receipt' | 'statement' | 'billing_page';
  * a correction is a new charge whose `supersedes` names the charge it replaces; the replaced record stays stored.
  */
 export type FinancialRecord = { id: string; sourceId: string; sourceRecordId: string; accountId: string; provider: string; kind: FinancialKind; amount: number; currency: string; date: string; observedAt: string; note?: string;
-  subscriptionId?: string; paymentMethod?: string; evidence?: ChargeEvidence; supersedes?: string };
+  subscriptionId?: string; paymentMethod?: string; evidence?: ChargeEvidence; supersedes?: string;
+  /** Collector evidence only (never stored): the dated parts of a charge billed in parts. */
+  parts?: { date: string; amount: number }[] };
 export type FinancialInput = Omit<FinancialRecord, 'id' | 'observedAt'>;
 export type DeclaredAccount = { id: string; provider: string; label: string; website_url?: string; operator_note?: string; billing_mode?: 'included' | 'metered' | 'unknown'; origin?: 'external' | 'declared'; source_ids?: string[] };
 export type FinancialSource = {
@@ -39,8 +41,8 @@ const CHARGE_FIELDS = ['subscriptionId', 'paymentMethod', 'evidence', 'supersede
 export function safePaymentMethod(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
-  // Any Unicode decimal digit counts (full-width digits included).
-  return trimmed && trimmed.length <= 80 && (trimmed.match(/\p{Nd}/gu) ?? []).length <= 4 ? trimmed : null;
+  // Any Unicode decimal digit counts; an address is never a payment method label.
+  return trimmed && trimmed.length <= 80 && !trimmed.includes('@') && (trimmed.match(/\p{Nd}/gu) ?? []).length <= 4 ? trimmed : null;
 }
 export class AccountingInputError extends Error {}
 export class AccountingConflictError extends Error {}
@@ -129,7 +131,7 @@ export async function readFinancialJournal(path: string): Promise<FinancialRecor
   let text: string;
   try { text = await readFile(path, 'utf8'); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
   return deduplicateRecords(text.split('\n').filter(Boolean).map(line => {
-    const raw = JSON.parse(line); return validateRecord(raw, typeof raw.observedAt === 'string' ? raw.observedAt : new Date(0).toISOString());
+    const raw = JSON.parse(line); return validateRecord(storedReadable(raw), typeof raw.observedAt === 'string' ? raw.observedAt : new Date(0).toISOString());
   }));
 }
 
@@ -195,7 +197,15 @@ export type JournalInput = { records: FinancialRecord[]; observedAt: string | nu
 
 /** Journal rows as stored in the database → validated records, in insertion order. */
 export function journalRecordsFromRows(rows: { record: unknown; observedAt: Date }[]): FinancialRecord[] {
-  return deduplicateRecords(rows.map(row => validateRecord(row.record, row.observedAt.toISOString())));
+  // A stored record is read with today's rules, except a payment method an earlier version accepted: it is dropped from
+  // the record rather than making the whole journal unreadable.
+  return deduplicateRecords(rows.map(row => validateRecord(storedReadable(row.record), row.observedAt.toISOString())));
+}
+/** A stored record (database or the journal file the boot import reads) without a payment method an earlier version accepted. */
+function storedReadable(stored: unknown): unknown {
+  const record = stored as Record<string, unknown> | null;
+  return record && typeof record === 'object' && record.paymentMethod !== undefined && safePaymentMethod(record.paymentMethod) === null
+    ? Object.fromEntries(Object.entries(record).filter(([key]) => key !== 'paymentMethod')) : stored;
 }
 
 /** Database counterpart of appendFinancialRecords: same validation and conflict rules, rows keyed by the record id. */

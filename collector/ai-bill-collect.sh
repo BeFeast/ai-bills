@@ -195,6 +195,27 @@ SUBSCRIPTIONS='[]'
 if [ -n "${AI_BILLS_SUBSCRIPTIONS_FILE:-}" ]; then
   SUBSCRIPTIONS=$(jq -ce 'if type == "array" then . else error("Expected subscriptions array") end' "$AI_BILLS_SUBSCRIPTIONS_FILE") || { SUBSCRIPTIONS='[]'; PROVIDERS_STATUS=error; }
 fi
+# Renewals: billing evidence from receipt emails (file written by ai-gmail-receipts-refresh on its own schedule)
+# and card statements. Operator config outside the repo maps merchants to subscriptions; unset = no evidence.
+# Passed to jq as a file: a year of evidence is far larger than one command-line argument may be.
+BILLING_EVIDENCE_FILE=$(mktemp); trap 'rm -f "$OUT" "$AUTH_FILES" "$PROXY_QUOTA" "$T3_STATE" "$BILLING_EVIDENCE_FILE"' EXIT
+echo null > "$BILLING_EVIDENCE_FILE"
+if [ -n "${AI_BILLS_RENEWALS_CONFIG:-}" ]; then
+  # Failures are kept between runs by default: a receipts file or a mailbox search that misses them never erases one.
+  AI_BILLS_EVIDENCE_STATE=${AI_BILLS_EVIDENCE_STATE:-$HOME/.local/state/ai-bills/billing-evidence-state.json}
+  # A state directory that cannot be made never stops the collector: the evidence step then fails into its fallback below.
+  mkdir -p "$(dirname "$AI_BILLS_EVIDENCE_STATE")" 2>/dev/null || true
+  BILLING_EVIDENCE_LAST="$AI_BILLS_EVIDENCE_STATE.last-output.json"
+  uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-billing-evidence" --config "$AI_BILLS_RENEWALS_CONFIG" ${AI_BILLS_RECEIPTS_FILE:+--receipts "$AI_BILLS_RECEIPTS_FILE"} ${AI_BILLS_EVIDENCE_STATE:+--state "$AI_BILLS_EVIDENCE_STATE"} > "$BILLING_EVIDENCE_FILE" \
+    && jq -e 'type == "object"' "$BILLING_EVIDENCE_FILE" >/dev/null 2>&1 \
+    && { cp "$BILLING_EVIDENCE_FILE" "$BILLING_EVIDENCE_LAST" 2>/dev/null || true; } \
+    || {
+      # A failed run shows the last good output, marked incomplete, so a known open failure or payment never vanishes;
+      # without one, the empty `unavailable` marker.
+      jq -e 'if type == "object" then .complete = false | .error = "unavailable" | .stale = true else error("no last output") end' "$BILLING_EVIDENCE_LAST" > "$BILLING_EVIDENCE_FILE" 2>/dev/null \
+        || echo '{"error":"unavailable","evidence":[],"unknown":[]}' > "$BILLING_EVIDENCE_FILE"
+    }
+fi
 PAYMENTS_STATUS=fresh
 PAYMENTS=$(uv run --project "$COLLECTOR_DIR" --frozen python -c "
 import yaml, json, sys, os
@@ -239,6 +260,7 @@ jq -n \
   --argjson cost "$COST" --argjson providers "$PROVIDERS" \
   --argjson payments "$PAYMENTS" \
   --argjson subscriptions "$SUBSCRIPTIONS" \
+  --slurpfile billing_evidence "$BILLING_EVIDENCE_FILE" \
   --argjson ledger "$LEDGER" \
   --argjson registry "$REGISTRY" \
   --argjson claude_usage "$CLAUDE_USAGE" \
@@ -256,7 +278,7 @@ jq -n \
     usage_ledger: $ledger, claude_usage: $claude_usage, codex_usage: $codex_usage,
     antigravity_usage: $antigravity_usage, meta_usage: $meta_usage, xai_usage: $xai_usage,
     account_quotas:$account_quotas, account_registry: $registry, alerts: $alerts,
-    model_probe: $model_probe} + (if $t3[0] == null then {} else {t3_orchestration: $t3[0]} end)' > "$OUT"
+    model_probe: $model_probe} + (if $t3[0] == null then {} else {t3_orchestration: $t3[0]} end) + (if $billing_evidence[0] == null then {} else {billing_evidence: $billing_evidence[0]} end)' > "$OUT"
 
 # Hosted instance: PUT the snapshot over HTTPS with a bearer token read from the secret
 # manager at run time. Additive to the SSH/SCP path so both targets can be fed.
