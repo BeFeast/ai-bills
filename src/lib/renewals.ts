@@ -39,8 +39,9 @@ export type SubscriptionCondition =
 export type BillingEvidence = { id: string; subscriptionId: string; status: 'paid' | 'failed'; date: string; at: string | null; paidThrough: string | null; source: string | null; amount: number | null; currency: string | null; evidence: 'receipt' | 'statement'; paymentMethod: string | null; merchant: string };
 /** A paid row from a receipt or statement that matches no merchant rule: shown to the operator, never counted. */
 export type UnknownCharge = { date: string; amount: number; currency: string; merchant: string; evidence: 'receipt' | 'statement' };
-/** Within this many days of a journal charge, evidence in the same currency is that charge (the journal wins). */
+/** Within this many days of a journal charge, evidence of the same amount (±0.5%) and currency is that charge. */
 const SAME_PAYMENT_DAYS = 3;
+const SAME_PAYMENT_GAP = 0.005;
 /** A cancelled plan charged within this many days without a recorded end date still raises the condition. */
 const CANCELLED_LOOKBACK_DAYS = 45;
 export type LastCharge = { at: string; amount: number | null; currency: string | null; source: 'declared' | 'journal' | 'receipt' | 'statement'; paymentMethod: string | null };
@@ -145,13 +146,27 @@ export function evidenceCharges(evidence: BillingEvidence[], today: string): Fin
 /**
  * Journal charges and collector evidence for one subscription. Evidence comes from a single source per subscription
  * (the collector's merchant rules read receipts or a statement, never both), so it is never matched against itself.
- * A journal charge is the operator's record and takes precedence: evidence within SAME_PAYMENT_DAYS of a journal
- * charge in the same currency is dropped, whatever its amount, so a payment entered by hand never counts twice.
+ * A journal charge is the operator's record and takes precedence: it absorbs one evidence row of the same amount
+ * (±0.5%) and currency within SAME_PAYMENT_DAYS of the row's span (a merged receipt spans its parts), the closest first,
+ * so a payment entered by hand never counts twice and a different payment nearby is never hidden.
  */
 export function mergeWithJournal(charges: FinancialRecord[]): FinancialRecord[] {
-  const journal = charges.filter(row => !row.id.startsWith('evidence-'));
-  const evidence = charges.filter(row => row.id.startsWith('evidence-') && !journal.some(entry => entry.currency === row.currency && Math.abs(daysBetween(entry.date, row.date)) <= SAME_PAYMENT_DAYS));
-  return [...journal, ...evidence].sort((a, b) => a.date.localeCompare(b.date) || a.observedAt.localeCompare(b.observedAt));
+  const order = (a: FinancialRecord, b: FinancialRecord) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id);
+  const journal = charges.filter(row => !row.id.startsWith('evidence-')).sort(order);
+  const evidence = charges.filter(row => row.id.startsWith('evidence-')).sort(order);
+  // A merged evidence row spans its parts (`date` to the last part, carried in observedAt's day): distance is to that span.
+  const distance = (entry: FinancialRecord, row: FinancialRecord) => {
+    const last = row.observedAt.slice(0, 10) > row.date ? row.observedAt.slice(0, 10) : row.date;
+    return entry.date < row.date ? daysBetween(entry.date, row.date) : entry.date > last ? daysBetween(last, entry.date) : 0;
+  };
+  const taken = new Set<string>();
+  for (const entry of journal) {
+    const twin = evidence.filter(row => !taken.has(row.id) && row.currency === entry.currency && distance(entry, row) <= SAME_PAYMENT_DAYS
+      && Math.abs(row.amount - entry.amount) <= Math.max(Math.abs(row.amount), Math.abs(entry.amount)) * SAME_PAYMENT_GAP + 1e-9)
+      .sort((a, b) => distance(entry, a) - distance(entry, b) || order(a, b))[0];
+    if (twin) taken.add(twin.id);
+  }
+  return [...journal, ...evidence.filter(row => !taken.has(row.id))].sort((a, b) => a.date.localeCompare(b.date) || a.observedAt.localeCompare(b.observedAt));
 }
 /** When an event happened, for ordering a payment against a failure: its time when known, else the end of its day for a
  * payment and the start of the day for a failure (on a day with an unknown order the payment counts as later). */
@@ -180,8 +195,10 @@ export function priceConditions(plan: Plan, charges: FinancialRecord[]): Subscri
   if (!latest || latest.currency !== plan.currency) return [];
   // A charge split into parts (a card statement shows each part) is compared as a whole: the latest charge plus the
   // charges from the same source in the same currency within the days before it.
-  // Always the whole group: two charges of a $60 plan within three days are $120 billed, which is worth a warning.
-  const parts = paid.filter(charge => charge.sourceId === latest.sourceId && charge.currency === latest.currency && charge.date <= latest.date && daysBetween(charge.date, latest.date) <= SAME_PAYMENT_DAYS);
+  // Statement lines of one statement within three days are compared as a whole (a split charge, or a double charge
+  // worth a warning). Journal entries and receipts are compared one by one: receipts are already merged by the collector.
+  const grouped = latest.id.startsWith('evidence-') && latest.sourceId.startsWith('collector-statement');
+  const parts = grouped ? paid.filter(charge => charge.sourceId === latest.sourceId && charge.currency === latest.currency && charge.date <= latest.date && daysBetween(charge.date, latest.date) <= SAME_PAYMENT_DAYS) : [latest];
   const amount = Math.round(parts.reduce((sum, charge) => sum + charge.amount, 0) * 1e6) / 1e6;
   const change = (amount - plan.amount) / plan.amount;
   // A small tolerance keeps exactly 2% (1.02 against 1.00, float 0.0200000001) from being flagged, at any currency precision.

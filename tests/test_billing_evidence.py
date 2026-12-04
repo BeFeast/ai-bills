@@ -174,16 +174,23 @@ class ReviewRegressionTests(unittest.TestCase):
 class GmailRefreshTests(unittest.TestCase):
     def test_replaces_the_file_only_when_every_account_was_read(self):
         refresh = load('ai-gmail-receipts-refresh')
-        config = {'gmail': [{'endpoint': 'http://cdp.example:1', 'account_index': 0, 'query': 'receipt', 'profile_id': 'one'}, {'endpoint': 'http://cdp.example:2', 'account_index': 0, 'query': 'receipt'}]}
+        config = {'gmail': [{'endpoint': 'http://cdp.example:1', 'account_index': 0, 'query': 'to:owner@example.invalid', 'profile_id': 'one'}, {'endpoint': 'http://cdp.example:2', 'account_index': 0, 'query': 'to:owner@example.invalid'}]}
         ok = lambda code, out='': type('R', (), {'returncode': code, 'stdout': out})()
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'receipts.jsonl'
             output.write_text('old\n')
             calls = []
-            self.assertEqual(refresh.refresh(config, str(output), run=lambda args, **_: (calls.append(args), ok(0, '{"id":"a"}\n'))[1] if len(calls) < 1 else (calls.append(args), ok(1))[1]), 1)
+            def first_ok(args, **kw):
+                calls.append((args, json.loads(kw['input'])))
+                return ok(0, '{"id":"a"}\n') if len(calls) == 1 else ok(1)
+            self.assertEqual(refresh.refresh(config, str(output), run=first_ok), 1)
             self.assertEqual(output.read_text(), 'old\n')
-            self.assertEqual(calls[0][-1], 'one')
-            self.assertEqual(refresh.refresh(config, str(output), run=lambda args, **_: ok(0, '{"id":"%s"}\n' % args[2][-1])), 0)
+            # Settings travel on stdin; the command line names only the reader.
+            self.assertEqual(calls[0][0][-1], '--stdin')
+            self.assertEqual(calls[0][1]['profile_id'], 'one')
+            self.assertNotIn('owner@', ' '.join(calls[0][0]))
+            self.assertNotIn('cdp.example', ' '.join(calls[0][0]))
+            self.assertEqual(refresh.refresh(config, str(output), run=lambda args, **kw: ok(0, '{"id":"%s"}\n' % json.loads(kw['input'])['endpoint'][-1])), 0)
             self.assertEqual(output.read_text(), '{"id":"1"}\n{"id":"2"}\n')
 
 
@@ -336,6 +343,24 @@ class OneSourceTests(unittest.TestCase):
                 result = subprocess.run([system.executable, str(Path(__file__).parents[1] / 'collector' / script), '--config', str(config), *extra], capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 1)
                 self.assertNotIn('owner@', result.stderr + result.stdout)
+
+
+class RoundSevenTests(unittest.TestCase):
+    def test_a_kept_statement_line_stops_counting_once_a_receipt_rule_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 's.csv'; state = str(Path(directory) / 'state.json')
+            path.write_text('date,merchant,amount\n2026-11-07,CHAT SUBSCR,70.00\n')
+            statement_rule = {'subscription_id': 'chat-plus', 'descriptor': 'CHAT SUBSCR'}
+            spec = {'path': str(path), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'ILS'}
+            evidence.collect({'merchants': [statement_rule], 'statements': [spec]}, '', TODAY, state)
+            later = evidence.collect({'merchants': [{'subscription_id': 'chat-plus', 'from': r'@chat\.example'}, statement_rule], 'statements': [spec]},
+                                     mail('c:0', '2026-11-07', 'Chat <noreply@chat.example>', 'Your receipt', 'Amount paid ₪70.00'), TODAY, state)
+            self.assertEqual([(r['evidence'], r['amount']) for r in later['evidence']], [('receipt', 70.0)])
+
+    def test_an_unreadable_paid_amount_never_falls_back_to_the_total(self):
+        self.assertEqual(evidence.receipt_amount('Amount paid | 0.00 | Total $60.00'), (None, None))
+        self.assertEqual(evidence.receipt_amount('Amount paid\nTotal $60.00'), (None, None))
+        self.assertEqual(evidence.classify('Billing', 'Your card could not be charged.'), 'failed')
 
 
 if __name__ == '__main__':

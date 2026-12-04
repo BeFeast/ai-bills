@@ -151,7 +151,13 @@ async function readReceipts(endpoint, accountIndex, query, maxThreads) {
 
 let held = null;
 try {
-  const [endpoint, accountIndex, query, maxThreads, profileId] = process.argv.slice(2);
+  // `--stdin`: settings as JSON on stdin, so the query, endpoint and profile never appear in the process list.
+  let [endpoint, accountIndex, query, maxThreads, profileId] = process.argv.slice(2);
+  if (endpoint === '--stdin') {
+    let text = ''; for await (const chunk of process.stdin) text += chunk;
+    const settings = JSON.parse(text);
+    [endpoint, accountIndex, query, maxThreads, profileId] = [settings.endpoint, String(settings.account_index ?? 0), settings.query, settings.max_threads, settings.profile_id ?? undefined];
+  }
   held = await lease(profileId);
   const messages = await readReceipts(endpoint, accountIndex, query, maxThreads);
   process.stdout.write(messages.map(message => JSON.stringify(message) + '\n').join(''));

@@ -62,10 +62,9 @@ describe('billing evidence from receipts and statements', () => {
     expect(result.summary.knownMonthlyCosts.find(cost => cost.currency === 'ILS')?.amount).toBe(70 + 71);
   });
 
-  it('counts one payment seen in the journal, a receipt and a statement once', () => {
+  it('counts one payment seen in the journal and in a receipt once', () => {
     const manual = validateRecord({ sourceId: 'manual', sourceRecordId: 'm1', accountId: 'fixture', provider: 'Fixture Chat', kind: 'charge', subscriptionId: 'chat-plus', amount: 70, currency: 'ILS', date: '2026-11-08', evidence: 'billing_page' });
-    const twice = { ...billing_evidence, evidence: [...billing_evidence.evidence, ev('s5', 'chat-plus', 'paid', '2026-11-09', 70.04, 'ILS', 'statement')] };
-    const row = byId(build(twice, { charges: [manual] }))['chat-plus'];
+    const row = byId(build(billing_evidence, { charges: [manual] }))['chat-plus'];
     expect(row.lastCharge).toMatchObject({ at: '2026-11-08', amount: 70, source: 'journal' });
     expect(row.renewal?.confirmedBy).toEqual([manual.id]);
   });
@@ -112,8 +111,9 @@ describe('review regressions', () => {
     const manual = validateRecord({ sourceId: 'manual', sourceRecordId: 'm', accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 'chat-plus', amount: 70, currency: 'ILS', date: '2026-11-07', evidence: 'billing_page' });
     const two = { evidence: [ev('r1', 'chat-plus', 'paid', '2026-11-06', 70, 'ILS'), ev('r2', 'chat-plus', 'paid', '2026-11-08', 70, 'ILS')] };
     const row = byId(build(two, { charges: [manual] }))['chat-plus'];
-    // The journal is the operator's record: evidence within three days of it is that payment and is dropped.
-    expect(row.lastCharge).toMatchObject({ at: '2026-11-07', source: 'journal' });
+    // The journal entry is one of the two receipts (the closer, earlier one); the other receipt is a payment of its own.
+    expect(row.lastCharge).toMatchObject({ at: '2026-11-08', source: 'receipt' });
+    expect(row.conditions).toEqual([]);
   });
 
   it('lists evidence for a subscription that no longer exists instead of dropping it, and scrubs merchant labels', () => {
@@ -180,5 +180,29 @@ describe('one evidence source per subscription, the journal first', () => {
     }
     const method = { evidence: [{ ...ev('b', 'chat-plus', 'paid', '2026-11-07', 70, 'ILS'), payment_method: 'PayPal owner@example.invalid' }] };
     expect(byId(build(method))['chat-plus'].lastCharge?.paymentMethod).toBeNull();
+  });
+});
+
+describe('round 7 regressions', () => {
+  const record = (id: string, date: string, amount: number, extra: Record<string, unknown> = {}) => validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 'chat-plus', amount, currency: 'ILS', date, evidence: 'billing_page', ...extra });
+
+  it('reads a stored charge whose payment method an earlier version accepted, dropping only that field', async () => {
+    const { journalRecordsFromRows } = await import('../src/lib/accounting');
+    const stored = { ...record('old', '2026-11-07', 70), paymentMethod: 'PayPal owner@example.invalid' };
+    const [read] = journalRecordsFromRows([{ record: stored, observedAt: new Date('2026-11-07T10:00:00Z') }]);
+    expect(read.paymentMethod).toBeUndefined();
+    expect(read.amount).toBe(70);
+  });
+
+  it('matches a journal charge to a merged receipt by its span, and never hides a different payment nearby', () => {
+    const merged = { evidence: [{ ...ev('m', 'chat-plus', 'paid', '2026-11-04', 70, 'ILS'), paid_through: '2026-11-07' }, { ...ev('s', 'chat-plus', 'paid', '2026-11-09', 55, 'ILS', 'statement'), source: 'card-a' }] };
+    const row = byId(build(merged, { charges: [record('j', '2026-11-08', 70)] }))['chat-plus'];
+    // The ₪70 journal entry is the merged receipt (span 4–7 Nov, one day away); the ₪55 statement line is its own payment.
+    expect(row.lastCharge).toMatchObject({ at: '2026-11-09', amount: 55, source: 'statement' });
+  });
+
+  it('compares journal entries one by one in the price check', () => {
+    const row = byId(build({ evidence: [] }, { charges: [record('a', '2026-11-06', 30), record('b', '2026-11-07', 70)] }))['chat-plus'];
+    expect(row.conditions).toEqual([]);
   });
 });

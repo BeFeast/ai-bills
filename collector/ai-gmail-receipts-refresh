@@ -7,7 +7,7 @@ runs ai-gmail-receipts.mjs for each, one account at a time, and replaces `--outp
 account was read. A failed account leaves the previous file in place and exits 1; the evidence state keeps
 what earlier runs saw, so nothing is lost meanwhile.
 """
-import argparse, os, subprocess, sys, tempfile
+import argparse, json, os, subprocess, sys, tempfile
 from pathlib import Path
 
 import yaml
@@ -21,10 +21,10 @@ def refresh(config, output, run=subprocess.run):
         return 0
     lines = []
     for account in accounts:
-        args = ['node', str(READER), str(account.get('endpoint', '')), str(account.get('account_index', 0)), str(account.get('query', '')),
-                str(account.get('max_threads', 50))] + ([str(account['profile_id'])] if account.get('profile_id') else [])
+        # Endpoint, profile and query go to the reader on stdin, never on the command line (visible in the process list).
+        settings = {key: account.get(key) for key in ('endpoint', 'account_index', 'query', 'max_threads', 'profile_id')}
         try:
-            result = run(args, capture_output=True, text=True, timeout=300)
+            result = run(['node', str(READER), '--stdin'], input=json.dumps(settings), capture_output=True, text=True, timeout=300)
         except Exception:
             # The command line names the endpoint, profile and query: never print it.
             print('Gmail receipts refresh failed; previous file kept', file=sys.stderr)

@@ -26,7 +26,7 @@ import yaml
 
 # Failure wording, read per sentence; a conditional sentence ("if your payment failed ...") is not a failure.
 # Every phrase names the payment or the charge: 'your download could not be completed' is not a failed payment.
-FAILED = re.compile(r"payment (?:has )?failed|payment (?:was )?unsuccessful|unsuccessful payment|payment (?:could not|couldn.t) be (?:processed|completed)|(?:could not|couldn.t) (?:process|complete|collect) (?:your |the )?payment|"
+FAILED = re.compile(r"payment (?:has )?failed|payment (?:was )?unsuccessful|unsuccessful payment|payment (?:could not|couldn.t) be (?:processed|completed)|(?:could not|couldn.t) (?:process|complete|collect) (?:your |the )?payment|card (?:could not|couldn.t) be charged|"
                     r"(?:payment|card|charge) (?:was |has been )?declined|unable to (?:charge|process)|we were unable to collect", re.I)
 CONDITIONAL = re.compile(r"\b(?:if|in case|should)\b", re.I)
 # A paid row needs an explicit success phrase; an invoice that is merely due is not a payment.
@@ -112,13 +112,19 @@ def receipt_amount(text):
     for field in fields:
         if lines and not amounts(lines[-1]) and (PAID_LINE.search(lines[-1]) or TOTAL.search(lines[-1]) or DUE.search(lines[-1])) and BARE_AMOUNT.fullmatch(field) and amounts(field):
             lines[-1] = lines[-1] + ' ' + field
+        elif lines and not amounts(lines[-1]) and PAID_LINE.search(lines[-1]) and re.fullmatch(r'[-−(]?\s*[\d.,\u00a0 ]*\d\s*\)?', field):
+            lines[-1] = lines[-1] + ' ' + field  # a bare number without currency: kept with its label, so it is never lost
         else:
             lines.append(field)
-    for line in reversed(lines):
-        if PAID_LINE.search(line) and not DUE.search(line):
-            found = amounts(line)
-            if found:
-                return found[-1] if found[-1][0] > 0 else (None, None)
+    paid_lines = [line for line in lines if PAID_LINE.search(line) and not DUE.search(line)]
+    for line in reversed(paid_lines):
+        found = amounts(line)
+        if found:
+            return found[-1] if found[-1][0] > 0 else (None, None)
+    # A 'paid' label whose amount cannot be read (no currency, or a zero) means no charge can be stated: never fall back
+    # to the invoice total.
+    if paid_lines:
+        return (None, None)
     if any(DUE.search(line) and any(a[0] > 0 for a in amounts(line)) for line in lines):
         return (None, None)
     for line in reversed(lines):
@@ -360,6 +366,8 @@ def collect(config, receipts_text='', today=None, state_path=None):
     # The state keeps the raw rows; parts are merged after the union, so a part seen in an earlier run and its
     # sibling seen now still become one charge.
     rows = merge_parts(with_state(receipts + statements, state_path, today))
+    # The source rule applies to kept rows too: a statement line saved before a receipt rule was added stops counting.
+    rows = [r for r in rows if not (r.get('evidence') == 'statement' and r.get('subscription_id') in by_receipt)]
     return {'observedAt': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'evidence': rows, 'unknown': unknown + other}
 
 

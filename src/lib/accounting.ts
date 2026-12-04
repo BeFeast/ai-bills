@@ -195,7 +195,14 @@ export type JournalInput = { records: FinancialRecord[]; observedAt: string | nu
 
 /** Journal rows as stored in the database → validated records, in insertion order. */
 export function journalRecordsFromRows(rows: { record: unknown; observedAt: Date }[]): FinancialRecord[] {
-  return deduplicateRecords(rows.map(row => validateRecord(row.record, row.observedAt.toISOString())));
+  // A stored record is read with today's rules, except a payment method an earlier version accepted: it is dropped from
+  // the record rather than making the whole journal unreadable.
+  return deduplicateRecords(rows.map(row => {
+    const stored = row.record as Record<string, unknown> | null;
+    const readable = stored && typeof stored === 'object' && stored.paymentMethod !== undefined && safePaymentMethod(stored.paymentMethod) === null
+      ? Object.fromEntries(Object.entries(stored).filter(([key]) => key !== 'paymentMethod')) : row.record;
+    return validateRecord(readable, row.observedAt.toISOString());
+  }));
 }
 
 /** Database counterpart of appendFinancialRecords: same validation and conflict rules, rows keyed by the record id. */
