@@ -109,9 +109,10 @@ the transaction itself: its last line (in a later statement month) is in force, 
 replaces the earlier line. Every statement file is one statement month, named in its file name (`card-a-2026-11.csv`);
 of several files for the same card and month only the last by name is read (`card-a-2026-11 (1).csv` replaces
 `card-a-2026-11.csv` whole), so a corrected, moved, voided or dropped line never stays counted; a file without a month
-in its name is not read and is counted as unreadable. Statement lines are read fresh every run; files are read in strict CSV
-mode (a quoting error skips the file); only payment failures are kept between runs; an unreadable file is skipped and counted
-(`unreadable_statements`) without hiding the others. The overview derives on read, nothing is written to the
+in its name is not read. Statement lines are read fresh every run, in strict CSV mode; only payment failures are kept
+between runs. A card with any file that cannot be read whole (no month in its name, a quoting error, a line with the
+wrong number of fields, bad encoding) gives no payments at all, since that file could void another month's line: its
+failures stay open, the file is counted in `unreadable_statements`, and other cards are unaffected. The overview derives on read, nothing is written to the
 journal:
 
 - a subscription's charges come from one place: the statement when a statement rule covers it (`statement_subscriptions`,

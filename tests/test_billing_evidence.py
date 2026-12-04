@@ -308,13 +308,16 @@ class RoundThirteenTests(unittest.TestCase):
             rows = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [spec]}, '', TODAY)['evidence']
             self.assertEqual([(r['date'], r['amount']) for r in rows], [('2026-11-10', 65.0)])
 
-    def test_one_unreadable_statement_never_hides_the_rest(self):
+    def test_an_unreadable_statement_drops_its_card_only(self):
         with tempfile.TemporaryDirectory() as directory:
-            good, bad = Path(directory) / 'a-2026-10.csv', Path(directory) / 'b-2026-11.csv'
+            good, old, bad = Path(directory) / 'a-2026-11.csv', Path(directory) / 'b-2026-10.csv', Path(directory) / 'b-2026-11.csv'
             good.write_text('date,merchant,amount\n2026-11-10,MUSICAPP,60.00\n')
+            old.write_text('date,merchant,amount\n2026-10-10,MUSICAPP,60.00\n')
             bad.write_bytes(b'date,merchant,amount\n2026-11-11,MUSICAPP,\xff\xfe60\n')
-            result = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [self.spec(Path(directory) / '*.csv')]}, '', TODAY)
-            self.assertEqual([r['amount'] for r in result['evidence']], [60.0])
+            specs = [{**self.spec(Path(directory) / 'a-*.csv'), 'id': 'card-a'}, {**self.spec(Path(directory) / 'b-*.csv'), 'id': 'card-b'}]
+            result = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': specs}, '', TODAY)
+            # card-b's November file could hold a void of its October line: none of card-b's payments count.
+            self.assertEqual([(r['date'], r['amount']) for r in result['evidence']], [('2026-11-10', 60.0)])
             self.assertEqual(result['unreadable_statements'], 1)
 
     def test_the_state_keeps_only_failures(self):
@@ -440,6 +443,25 @@ class RoundSeventeenTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'card-2026-12.csv').write_text('date,merchant,amount\n2026-12-01,MUSICAPP,"60\n123.45"\n')
             self.assertEqual(self.collect(directory, decimal='.')['evidence'], [])
+
+    def test_the_latest_export_wins_across_paths_of_one_card(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, text in (('card-2026-11.csv', '2026-11-30,MUSICAPP,60.00'), ('card-2026-12 (1).csv', '2026-12-02,COFFEE,3.00'), ('card-2026-12.csv', '2026-12-01,MUSICAPP,60.00')):
+                Path(directory, name).write_text(f'date,merchant,amount\n{text}\n')
+            specs = [self.spec(Path(directory) / name) for name in ('card-2026-11.csv', 'card-2026-12 (1).csv', 'card-2026-12.csv')]
+            rows = evidence.collect({'merchants': self.MERCHANTS, 'statements': specs}, '', date(2026, 12, 4))['evidence']
+            self.assertEqual([r['date'] for r in rows], ['2026-11-30'])
+
+    def test_unicode_line_separators_are_refused_in_amounts(self):
+        for raw in ('60\u2028123.45', '60\u2029123.45', '60\u0085123.45', '60\t123.45'):
+            self.assertEqual(evidence.parse_amount(raw, '.'), (None, None), repr(raw))
+
+    def test_a_malformed_void_line_drops_the_card(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'card-2026-12.csv').write_text('date,merchant,amount,ref,type\n2026-12-01,MUSICAPP,60.00,T-1,PURCHASE\n')
+            Path(directory, 'card-2027-01.csv').write_text('date,merchant,amount,ref,type\n2027-01-02,MUSICAPP,60.00,T-1,VOID,\n')
+            result = evidence.collect({'merchants': self.MERCHANTS, 'statements': [self.spec(Path(directory) / '*.csv', reference_column='ref', type_column='type', charge_types=['PURCHASE'])]}, '', date(2027, 1, 5))
+            self.assertEqual((result['evidence'], result['unreadable_statements']), ([], 1))
 
     def test_amount_structure(self):
         for raw in ('12.34 USD 56', '12.34 56', 'USD 12 USD', '1 23', '12 345.6 7'):

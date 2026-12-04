@@ -59,7 +59,8 @@ def parse_amount(raw, decimal=None):
     besides one ISO currency code refuse the value; the code is returned and must agree with the statement's currency."""
     text = (raw or '').strip()
     # A line break or tab inside a quoted cell is never part of one amount ('60' + newline + '123.45').
-    if not text or re.search(r'[\r\n\t\v\f]', text) or re.search(r'[-−(]', text) or re.search(r'\b(?:CR|DR|credit)\b', text, re.I):
+    # Only plain, no-break and thin spaces may group digits: any other whitespace (tab, line or paragraph separator).
+    if not text or any(char.isspace() and char not in ' \u00a0\u202f\u2009' for char in text) or re.search(r'[-−(]', text) or re.search(r'\b(?:CR|DR|credit)\b', text, re.I):
         return None, None
     codes = re.findall(r'[A-Za-z]+', text)
     if len(codes) > 1 or (codes and to_code(codes[0]) is None):
@@ -212,31 +213,37 @@ def statement_rows(config, today):
     Every file is one statement month, named in its file name ('card-a-2026-11.csv'). Of several files for the same card
     and month, only the last by name is read: a corrected export replaces the earlier one whole, so a line it corrected,
     moved to another date, voided or dropped never stays counted. A file without a month in its name is not read (it
-    is counted as unreadable): two exports of one period could otherwise both count."""
-    seen, rows, failed, latest = set(), {}, [], {}
+    is counted as unreadable): two exports of one period could otherwise both count.
+
+    A card with any file that cannot be read whole (no month in its name, a quoting error, a line with the wrong number
+    of fields, bad encoding) gives no payments at all: that file could hold the void or correction of another month's
+    line. Its failures stay open (the safe direction) and the file is counted as unreadable; other cards are unaffected."""
+    seen, rows, failed, latest, broken = set(), {}, [], {}, set()
     for spec in config.get('statements') or []:
         source = str(spec.get('id') or spec.get('path', ''))
-        # By name without the extension: 'card-2026-11 (1).csv' and 'card-2026-11-v2.csv' come after 'card-2026-11.csv'.
-        for path in sorted(glob.glob(str(Path(spec.get('path', '')).expanduser())), key=lambda value: (Path(value).stem, value)):
+        for path in glob.glob(str(Path(spec.get('path', '')).expanduser())):
             real = os.path.realpath(path)
             if real in seen:
                 continue
             seen.add(real)
             month = STATEMENT_MONTH.search(Path(path).name)
             if not month:
-                failed.append(Path(path).name)
+                failed.append(Path(path).name); broken.add(source)
                 continue
-            # A corrected export is named after the original ('card-2026-11 (1).csv'): the last one is read.
-            latest[(source, month.group(0))] = (path, spec)
+            # The last by name without the extension, across every path of the card: a corrected export named after the
+            # original ('card-2026-11 (1).csv', 'card-2026-11-v2.csv' after 'card-2026-11.csv') is the one read.
+            key, order = (source, month.group(0)), (Path(path).stem, path)
+            if key not in latest or order > latest[key][0]:
+                latest[key] = (order, path, spec)
     # Months in order: a transaction reference seen again in a later month (a void) replaces the earlier line.
-    for (_, month), (path, spec) in sorted(latest.items(), key=lambda item: (item[0][1], item[0][0])):
+    for (source, month), (_, path, spec) in sorted(latest.items(), key=lambda item: (item[0][1], item[0][0])):
         try:
             found = read_statement(path, spec, today)
         except (OSError, UnicodeDecodeError, csv.Error):
-            failed.append(Path(path).name)  # one unreadable file never hides the others; reported, not fatal
+            failed.append(Path(path).name); broken.add(source)
             continue
         rows.update(found)
-    return [row[:3] for row in rows.values() if row is not None and row[0] is not None], failed
+    return [row[:3] for row in rows.values() if row is not None and row[0] is not None and row[3] not in broken], failed
 
 
 def read_statement(path, spec, today):
@@ -251,10 +258,10 @@ def read_statement(path, spec, today):
         occurrences = {}
         # strict: a quoting error ('"12.34"56') fails the file instead of producing a guessed value.
         for row in csv.DictReader(handle, strict=True):
-            # A line with more or fewer fields than the header is malformed (an unquoted '1,234.56' splits the amount):
-            # it is never read as a charge.
+            # A line with more or fewer fields than the header is malformed (an unquoted '1,234.56' splits the amount, a
+            # trailing comma hides a VOID): the file is not read.
             if None in row or any(value is None for value in row.values()):
-                continue
+                raise csv.Error('a line with the wrong number of fields')
             day = parse_date(row.get(spec.get('date_column', 'date'), ''), spec.get('date_format', 'iso'))
             descriptor = (row.get(spec.get('merchant_column', 'merchant')) or '').strip()
             amount, cell_code = parse_amount(row.get(spec.get('amount_column', 'amount')), spec.get('decimal'))
