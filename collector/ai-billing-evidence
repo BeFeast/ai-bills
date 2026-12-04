@@ -58,7 +58,8 @@ def parse_amount(raw, decimal=None):
     spaces, apostrophes or the other mark. A credit marker (minus, parentheses, CR / Cr / credit) or any other letters
     besides one ISO currency code refuse the value; the code is returned and must agree with the statement's currency."""
     text = (raw or '').strip()
-    if not text or re.search(r'[-−(]', text) or re.search(r'\b(?:CR|DR|credit)\b', text, re.I):
+    # A line break or tab inside a quoted cell is never part of one amount ('60' + newline + '123.45').
+    if not text or re.search(r'[\r\n\t\v\f]', text) or re.search(r'[-−(]', text) or re.search(r'\b(?:CR|DR|credit)\b', text, re.I):
         return None, None
     codes = re.findall(r'[A-Za-z]+', text)
     if len(codes) > 1 or (codes and to_code(codes[0]) is None):
@@ -202,31 +203,39 @@ def from_receipts(lines, merchants, today):
     return failures
 
 
+STATEMENT_MONTH = re.compile(r'(?<!\d)(20\d{2})-(0[1-9]|1[0-2])(?!\d)')
+
+
 def statement_rows(config, today):
-    """All statement lines of all configured files; a file matched by two globs is read once."""
-    seen, rows, failed = set(), {}, []
+    """All statement lines of all configured files; a file matched by two globs is read once.
+
+    Every file is one statement month, named in its file name ('card-a-2026-11.csv'). Of several files for the same card
+    and month, only the last by name is read: a corrected export replaces the earlier one whole, so a line it corrected,
+    moved to another date, voided or dropped never stays counted. A file without a month in its name is not read (it
+    is counted as unreadable): two exports of one period could otherwise both count."""
+    seen, rows, failed, latest = set(), {}, [], {}
     for spec in config.get('statements') or []:
-        # Files of one glob in file-name order: a later name (a corrected export) replaces lines with the same id. Name
-        # corrected exports so they sort after the original ('statement (1).csv' sorts before 'statement.csv').
-        for path in sorted(glob.glob(str(Path(spec.get('path', '')).expanduser()))):
+        source = str(spec.get('id') or spec.get('path', ''))
+        # By name without the extension: 'card-2026-11 (1).csv' and 'card-2026-11-v2.csv' come after 'card-2026-11.csv'.
+        for path in sorted(glob.glob(str(Path(spec.get('path', '')).expanduser())), key=lambda value: (Path(value).stem, value)):
             real = os.path.realpath(path)
             if real in seen:
                 continue
             seen.add(real)
-            try:
-                found, span = read_statement(path, spec, today)
-            except (OSError, UnicodeDecodeError, csv.Error):
-                failed.append(Path(path).name)  # one unreadable file never hides the others; reported, not fatal
+            month = STATEMENT_MONTH.search(Path(path).name)
+            if not month:
+                failed.append(Path(path).name)
                 continue
-            # A later file is authoritative for every calendar month it has a line in: all lines of the same card from
-            # earlier files in those months are dropped, with or without a reference (a corrected, moved, voided or removed
-            # line of a re-exported month never stays counted). Export whole months: a part-month file drops the rest of
-            # its month, which can only hide a payment, never count one twice.
-            source = str(spec.get('id') or spec.get('path', ''))
-            for key, row in list(rows.items()):
-                if row[0] is not None and row[3] == source and row[1]['date'][:7] in span:
-                    del rows[key]
-            rows.update(found)
+            # A corrected export is named after the original ('card-2026-11 (1).csv'): the last one is read.
+            latest[(source, month.group(0))] = (path, spec)
+    # Months in order: a transaction reference seen again in a later month (a void) replaces the earlier line.
+    for (_, month), (path, spec) in sorted(latest.items(), key=lambda item: (item[0][1], item[0][0])):
+        try:
+            found = read_statement(path, spec, today)
+        except (OSError, UnicodeDecodeError, csv.Error):
+            failed.append(Path(path).name)  # one unreadable file never hides the others; reported, not fatal
+            continue
+        rows.update(found)
     return [row[:3] for row in rows.values() if row is not None and row[0] is not None], failed
 
 
@@ -234,7 +243,7 @@ def read_statement(path, spec, today):
     """Lines of one statement file by id. A line with a transaction reference is kept even when it is not a charge (a
     void, a refund, an unreadable amount) as None: a later file's version of that transaction then replaces an earlier
     charge with nothing, instead of leaving it counted."""
-    rows, dates = {}, []
+    rows = {}
     source = str(spec.get('id') or spec.get('path', ''))
     with open(path, newline='', encoding='utf-8-sig') as handle:
         # A line's id is its facts plus how many identical lines came before it in the file, never its position:
@@ -264,8 +273,6 @@ def read_statement(path, spec, today):
             # A transaction reference, when the statement has one, identifies the line: a bank correcting or voiding a
             # transaction keeps one line, never two.
             reference = (row.get(spec['reference_column']) or '').strip() if spec.get('reference_column') else ''
-            if day is not None:
-                dates.append(day.isoformat())
             if not reference and not valid:
                 continue
             # A reference is the transaction itself: its last line in the file (and the last file) is the one in force, so
@@ -277,7 +284,7 @@ def read_statement(path, spec, today):
             rows[line_id] = (spec, {'id': line_id, 'source': digest('source', source)[:12], 'status': 'paid', 'date': day.isoformat(), 'at': None,
                                     'amount': amount, 'currency': code, 'evidence': 'statement', 'merchant': scrub(descriptor)}, descriptor, source, bool(reference)) if valid \
                 else (None, None, None, source, True)
-    return rows, {value[:7] for value in dates}
+    return rows
 
 
 def from_statements(config, merchants, today):

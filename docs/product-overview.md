@@ -105,11 +105,11 @@ config); its decimal mark may be configured (`decimal`), otherwise ambiguous val
 credits (minus, parentheses, `CR`) are never charges; a currency symbol or code in the cell must agree with the
 statement's currency. Statements that mark refunds only in a type column configure `type_column` and `charge_types`.
 A line with more or fewer fields than the header is skipped as malformed. With a `reference_column`, a reference is
-the transaction itself: its last line in a file (and in the file whose name sorts later in a
-glob) is in force, so a correction or a VOID replaces the earlier line (name corrected exports so they sort after the
-original). Statement
-lines are read fresh every run; a later file is authoritative for every calendar month it has a line in (all lines of the
-same card from earlier files in those months are dropped, so a re-exported month never counts twice; export whole months); files are read in strict CSV
+the transaction itself: its last line (in a later statement month) is in force, so a VOID
+replaces the earlier line. Every statement file is one statement month, named in its file name (`card-a-2026-11.csv`);
+of several files for the same card and month only the last by name is read (`card-a-2026-11 (1).csv` replaces
+`card-a-2026-11.csv` whole), so a corrected, moved, voided or dropped line never stays counted; a file without a month
+in its name is not read and is counted as unreadable. Statement lines are read fresh every run; files are read in strict CSV
 mode (a quoting error skips the file); only payment failures are kept between runs; an unreadable file is skipped and counted
 (`unreadable_statements`) without hiding the others. The overview derives on read, nothing is written to the
 journal:

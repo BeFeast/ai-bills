@@ -346,7 +346,8 @@ merchants:            # first matching rule wins; a rule reads statements (descr
   - subscription_id: example-cloud
     from: '@billing\.example\.com'      # email sender (regex): payment failures only
 statements:
-  - path: /path/to/statements/*.csv
+  - path: /path/to/statements/card-a-*.csv   # one file per statement month, the month in its name (card-a-2026-11.csv);
+                                              # a corrected export 'card-a-2026-11 (1).csv' replaces it whole
     id: card-a                          # stable per card: line ids derive from it
     date_column: date
     merchant_column: merchant
