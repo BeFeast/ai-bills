@@ -110,8 +110,8 @@ replaces the earlier line. Every statement file is one statement month, named in
 of several files for the same card and month only the last by name is read (`card-a-2026-11 (1).csv` replaces
 `card-a-2026-11.csv` whole), so a corrected, moved, voided or dropped line never stays counted; a file without a month
 in its name is not read. Statement lines are read fresh every run, in strict CSV mode; only payment failures are kept
-between runs. A card with any file that cannot be read whole (no month in its name, a quoting error, a line with the
-wrong number of fields, bad encoding) gives no payments at all, since that file could void another month's line: its
+between runs. A card with any file that cannot be read whole (no month in its name, a quoting error, a quote inside a
+value, a line with the wrong number of fields, a header with a repeated or missing configured column, bad encoding) gives no payments at all, since that file could void another month's line: its
 failures stay open, the file is counted in `unreadable_statements`, and other cards are unaffected. The overview derives on read, nothing is written to the
 journal:
 

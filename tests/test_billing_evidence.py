@@ -463,6 +463,35 @@ class RoundSeventeenTests(unittest.TestCase):
             result = evidence.collect({'merchants': self.MERCHANTS, 'statements': [self.spec(Path(directory) / '*.csv', reference_column='ref', type_column='type', charge_types=['PURCHASE'])]}, '', date(2027, 1, 5))
             self.assertEqual((result['evidence'], result['unreadable_statements']), ([], 1))
 
+    def test_a_symlinked_name_does_not_hide_the_latest_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'card-2026-11.csv').write_text('date,merchant,amount\n2026-11-10,MUSICAPP,60.00\n')
+            Path(directory, 'card-2026-11 (1).csv').write_text('date,merchant,amount\n2026-11-12,COFFEE,3.00\n')
+            Path(directory, 'archived-card-2026-11.csv').symlink_to(Path(directory, 'card-2026-11 (1).csv'))
+            specs = [self.spec(Path(directory) / name) for name in ('archived-card-2026-11.csv', 'card-2026-11 (1).csv', 'card-2026-11.csv')]
+            self.assertEqual(evidence.collect({'merchants': self.MERCHANTS, 'statements': specs}, '', TODAY)['evidence'], [])
+
+    def broken_void(self, header, line):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'card-2026-11.csv').write_text('date,merchant,amount,ref,type\n2026-11-10,MUSICAPP,60.00,T-1,PURCHASE\n')
+            Path(directory, 'card-2026-12.csv').write_text(f'{header}\n{line}\n')
+            spec = self.spec(Path(directory) / '*.csv', reference_column='ref', type_column='type', charge_types=['PURCHASE'])
+            return evidence.collect({'merchants': self.MERCHANTS, 'statements': [spec]}, '', date(2026, 12, 4))
+
+    def test_a_repeated_or_missing_column_fails_the_file(self):
+        for header, line in (('date,merchant,amount,ref,type,ref', '2026-12-02,MUSICAPP,60.00,T-1,VOID,'), ('date,merchant,amount,type', '2026-12-02,MUSICAPP,60.00,VOID')):
+            result = self.broken_void(header, line)
+            self.assertEqual((result['evidence'], result['unreadable_statements']), ([], 1), header)
+
+    def test_a_quote_inside_a_value_fails_the_file(self):
+        result = self.broken_void('date,merchant,amount,ref,type', '2026-12-02,MUSICAPP,60.00,T-1",VOID')
+        self.assertEqual((result['evidence'], result['unreadable_statements']), ([], 1))
+
+    def test_a_separator_at_the_edge_of_an_amount_is_refused(self):
+        for raw in ('60.00\u2029', '\u202860.00', '60.00\u0085', '60.00\n'):
+            self.assertEqual(evidence.parse_amount(raw, '.'), (None, None), repr(raw))
+        self.assertEqual(evidence.parse_amount(' 60.00\u00a0', '.')[0], 60.0)
+
     def test_amount_structure(self):
         for raw in ('12.34 USD 56', '12.34 56', 'USD 12 USD', '1 23', '12 345.6 7'):
             self.assertEqual(evidence.parse_amount(raw, '.'), (None, None), raw)

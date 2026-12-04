@@ -50,6 +50,9 @@ def to_code(value):
     return 'ILS' if value == 'NIS' else value if value in CODES else None
 
 
+SPACES = ' \u00a0\u202f\u2009'
+
+
 def parse_amount(raw, decimal=None):
     """A statement amount, or None when it is not a plain positive charge.
 
@@ -57,10 +60,12 @@ def parse_amount(raw, decimal=None):
     '1.234' or '1,234' (one separator, three digits after it) could be either, so they are refused. Grouping may use
     spaces, apostrophes or the other mark. A credit marker (minus, parentheses, CR / Cr / credit) or any other letters
     besides one ISO currency code refuse the value; the code is returned and must agree with the statement's currency."""
-    text = (raw or '').strip()
-    # A line break or tab inside a quoted cell is never part of one amount ('60' + newline + '123.45').
-    # Only plain, no-break and thin spaces may group digits: any other whitespace (tab, line or paragraph separator).
-    if not text or any(char.isspace() and char not in ' \u00a0\u202f\u2009' for char in text) or re.search(r'[-−(]', text) or re.search(r'\b(?:CR|DR|credit)\b', text, re.I):
+    # Only plain, no-break and thin spaces may appear, anywhere in the cell: any other whitespace (a line break, tab,
+    # line or paragraph separator) is never part of one amount ('60' + newline + '123.45'), even at its edge.
+    if any(char.isspace() and char not in SPACES for char in raw or ''):
+        return None, None
+    text = (raw or '').strip(SPACES)
+    if not text or re.search(r'[-−(]', text) or re.search(r'\b(?:CR|DR|credit)\b', text, re.I):
         return None, None
     codes = re.findall(r'[A-Za-z]+', text)
     if len(codes) > 1 or (codes and to_code(codes[0]) is None):
@@ -215,17 +220,14 @@ def statement_rows(config, today):
     moved to another date, voided or dropped never stays counted. A file without a month in its name is not read (it
     is counted as unreadable): two exports of one period could otherwise both count.
 
-    A card with any file that cannot be read whole (no month in its name, a quoting error, a line with the wrong number
-    of fields, bad encoding) gives no payments at all: that file could hold the void or correction of another month's
+    A card with any file that cannot be read whole (no month in its name, a quoting error, a quote inside a value, a line
+    with the wrong number of fields, a repeated or missing configured column, bad encoding) gives no payments at all: that file could hold the void or correction of another month's
     line. Its failures stay open (the safe direction) and the file is counted as unreadable; other cards are unaffected."""
     seen, rows, failed, latest, broken = set(), {}, [], {}, set()
     for spec in config.get('statements') or []:
         source = str(spec.get('id') or spec.get('path', ''))
+        # Every name a glob matches takes part in choosing the latest export (a symlink too); the chosen file is read once.
         for path in glob.glob(str(Path(spec.get('path', '')).expanduser())):
-            real = os.path.realpath(path)
-            if real in seen:
-                continue
-            seen.add(real)
             month = STATEMENT_MONTH.search(Path(path).name)
             if not month:
                 failed.append(Path(path).name); broken.add(source)
@@ -237,6 +239,10 @@ def statement_rows(config, today):
                 latest[key] = (order, path, spec)
     # Months in order: a transaction reference seen again in a later month (a void) replaces the earlier line.
     for (source, month), (_, path, spec) in sorted(latest.items(), key=lambda item: (item[0][1], item[0][0])):
+        real = os.path.realpath(path)
+        if real in seen:
+            continue  # one file chosen for two cards or months is read once
+        seen.add(real)
         try:
             found = read_statement(path, spec, today)
         except (OSError, UnicodeDecodeError, csv.Error):
@@ -257,11 +263,22 @@ def read_statement(path, spec, today):
         # a later export of the same period with new lines on top keeps the old ids.
         occurrences = {}
         # strict: a quoting error ('"12.34"56') fails the file instead of producing a guessed value.
-        for row in csv.DictReader(handle, strict=True):
+        reader = csv.DictReader(handle, strict=True)
+        header = reader.fieldnames or []
+        # The header must name each column once, and every configured column must be in it: a repeated 'ref' would
+        # overwrite the reference of a VOID with an empty value.
+        needed = [spec.get(key, default) for key, default in (('date_column', 'date'), ('merchant_column', 'merchant'), ('amount_column', 'amount'))]
+        needed += [spec[key] for key in ('reference_column', 'type_column', 'currency_column') if spec.get(key)]
+        if len(set(header)) != len(header) or any(column not in header for column in needed):
+            raise csv.Error('a statement header with a repeated or missing column')
+        for row in reader:
             # A line with more or fewer fields than the header is malformed (an unquoted '1,234.56' splits the amount, a
             # trailing comma hides a VOID): the file is not read.
             if None in row or any(value is None for value in row.values()):
                 raise csv.Error('a line with the wrong number of fields')
+            # A quote inside a value ('T-1"') is a broken export, never a different transaction: the file is not read.
+            if any('"' in value for value in row.values()):
+                raise csv.Error('a quote inside a value')
             day = parse_date(row.get(spec.get('date_column', 'date'), ''), spec.get('date_format', 'iso'))
             descriptor = (row.get(spec.get('merchant_column', 'merchant')) or '').strip()
             amount, cell_code = parse_amount(row.get(spec.get('amount_column', 'amount')), spec.get('decimal'))
