@@ -37,9 +37,11 @@ DUE = re.compile(r"amount due|total due|balance due|payment due|\bdue\b|outstand
 TOTAL = re.compile(r"amount paid|total(?: charged| paid)?|amount charged|you(?:'ve| have)? paid|been charged", re.I)
 SYMBOLS = {'$': 'USD', '₪': 'ILS', '€': 'EUR', '£': 'GBP', '¥': 'JPY'}
 CODES = {'USD', 'ILS', 'EUR', 'GBP', 'CAD', 'AUD', 'CHF', 'JPY', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK', 'INR', 'BRL', 'MXN', 'SGD', 'HKD', 'NZD', 'KWD', 'AED', 'NIS'}
-NUMBER = r"\d{1,3}(?:[ \u00a0]\d{3})+(?:[.,]\d{1,3})?|\d[\d.,]*\d|\d"
+NUMBER = r"\d{1,3}(?:[ \u00a0'’]\d{3})+(?:[.,]\d{1,3})?|\d[\d.,]*\d|\d"
+# Dollar signs with a country prefix (CA$60, A$60, US$60); an unknown prefix leaves the amount unread.
+DOLLAR_PREFIX = {'CA': 'CAD', 'C': 'CAD', 'AU': 'AUD', 'A': 'AUD', 'US': 'USD', 'NZ': 'NZD', 'HK': 'HKD', 'S': 'SGD', 'SG': 'SGD', 'MX': 'MXN', 'R': 'BRL'}
 MONEY = re.compile(
-    r"(?P<neg>[-−(])?\s*(?:(?P<pcode>[A-Z]{3})\s?)?(?P<psym>[$₪€£¥])\s?(?P<a>" + NUMBER + r")(?:\s*(?P<tcode>[A-Z]{3})\b)?"
+    r"(?P<neg>[-−(])?\s*(?:(?P<pcode>[A-Z]{3})\s?)?(?P<dpfx>[A-Z]{1,2}(?=\$))?(?P<psym>[$₪€£¥])\s?(?P<a>" + NUMBER + r")(?:\s*\(?(?P<tcode>[A-Z]{3})\b\)?)?"
     r"|(?P<neg2>[-−(])?\s*(?P<ccode>[A-Z]{3})\s?(?P<b>" + NUMBER + r")"
     r"|(?P<neg3>[-−(])?\s*(?P<c>" + NUMBER + r")\s?(?:(?P<ssym>[$₪€£¥])|(?P<scode>[A-Z]{3})\b)")
 # A field that is only an amount: optional sign or parenthesis, an ISO code or a symbol, the number, a trailing code.
@@ -61,7 +63,7 @@ def to_code(value):
 def parse_number(raw):
     """'1,234.56', '1.234,56', '14,99', '1 234.56' -> float. The last separator followed by 1-3 digits at the end
     is the decimal point only when it is not a thousands group (exactly 3 digits after a comma with more groups)."""
-    raw = re.sub(r'[\s ]', '', raw or '')
+    raw = re.sub(r"[\s\u00a0'’]", '', raw or '')
     if not raw or not re.fullmatch(r'[\d.,]+', raw):
         return None
     if ',' in raw and '.' in raw:
@@ -88,8 +90,13 @@ def amounts(text):
     out = []
     for m in MONEY.finditer(text or ''):
         raw = m.group('a') or m.group('b') or m.group('c')
-        code = to_code(m.group('pcode') or '') or to_code(m.group('tcode') or '') or to_code(m.group('psym') or '') if m.group('a') else \
-            to_code(m.group('ccode')) if m.group('b') else to_code(m.group('ssym') or m.group('scode') or '')
+        if m.group('a'):
+            prefix = m.group('dpfx')
+            if prefix and prefix not in DOLLAR_PREFIX:
+                continue  # an unknown dollar (XX$60): never guess USD
+            code = to_code(m.group('pcode') or '') or to_code(m.group('tcode') or '') or (DOLLAR_PREFIX[prefix] if prefix else to_code(m.group('psym') or ''))
+        else:
+            code = to_code(m.group('ccode')) if m.group('b') else to_code(m.group('ssym') or m.group('scode') or '')
         value = parse_number(raw)
         if code is None or value is None:
             continue
@@ -112,8 +119,9 @@ def receipt_amount(text):
     for field in fields:
         if lines and not amounts(lines[-1]) and (PAID_LINE.search(lines[-1]) or TOTAL.search(lines[-1]) or DUE.search(lines[-1])) and BARE_AMOUNT.fullmatch(field) and amounts(field):
             lines[-1] = lines[-1] + ' ' + field
-        elif lines and not amounts(lines[-1]) and PAID_LINE.search(lines[-1]) and re.fullmatch(r'[-−(]?\s*[\d.,\u00a0 ]*\d\s*\)?', field):
-            lines[-1] = lines[-1] + ' ' + field  # a bare number without currency: kept with its label, so it is never lost
+        elif lines and not re.search(r'\d', lines[-1]) and PAID_LINE.search(lines[-1]) and re.search(r'\d', field) and not re.search(r'[A-Za-z]{2,}', re.sub(r'\b(?:' + '|'.join(sorted(CODES)) + r')\b', '', field)):
+            # The value of a 'paid' label on the next field or line ('$0.00 (USD)', '0.00'): kept with its label, never lost.
+            lines[-1] = lines[-1] + ' ' + field
         else:
             lines.append(field)
     paid_lines = [line for line in lines if PAID_LINE.search(line) and not DUE.search(line)]
@@ -322,7 +330,8 @@ def merge_parts(rows):
     merged, current = [], None
     for row in paid:
         same = current is not None and group(current) == group(row) \
-            and (date.fromisoformat(row['date']) - date.fromisoformat(current['first'])).days <= MERGE_DAYS
+            and (date.fromisoformat(row['date']) - date.fromisoformat(current['first'])).days <= MERGE_DAYS \
+            and row['date'][:7] == current['first'][:7]  # never across a month: month-to-date spend stays in its month
         if same:
             current['amount'] = round(current['amount'] + row['amount'], 3)
             current['id'] = digest(current['id'], row['id'])

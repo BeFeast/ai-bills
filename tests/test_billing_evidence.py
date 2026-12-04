@@ -377,5 +377,20 @@ class RoundEightTests(unittest.TestCase):
             self.assertEqual([(r['evidence'], r['amount']) for r in later['evidence'] if r['status'] == 'paid'], [('statement', 60.0)])
 
 
+class RoundNineTests(unittest.TestCase):
+    def test_a_zero_paid_value_on_the_next_line_is_never_replaced_by_the_total(self):
+        self.assertEqual(evidence.receipt_amount('Amount paid\n$0.00 (USD)\nTotal $60.00'), (None, None))
+        self.assertEqual(evidence.receipt_amount('Amount paid\n$60.00 (USD)'), (60.0, 'USD'))
+
+    def test_receipts_never_merge_across_a_month(self):
+        rows = [{'id': d, 'subscription_id': 's', 'status': 'paid', 'date': d, 'at': None, 'amount': 20.0, 'currency': 'USD', 'evidence': 'receipt'} for d in ('2026-11-30', '2026-12-01')]
+        self.assertEqual(sorted((r['date'], r['amount']) for r in evidence.merge_parts(rows)), [('2026-11-30', 20.0), ('2026-12-01', 20.0)])
+
+    def test_prefixed_dollars_and_apostrophe_thousands(self):
+        self.assertEqual(evidence.receipt_amount('Amount paid CA$60.00'), (60.0, 'CAD'))
+        self.assertEqual(evidence.receipt_amount('Amount paid CHF 1’234.56'), (1234.56, 'CHF'))
+        self.assertEqual(evidence.receipt_amount('Amount paid XX$60.00'), (None, None))
+
+
 if __name__ == '__main__':
     unittest.main()

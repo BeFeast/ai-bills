@@ -129,7 +129,7 @@ export async function readFinancialJournal(path: string): Promise<FinancialRecor
   let text: string;
   try { text = await readFile(path, 'utf8'); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
   return deduplicateRecords(text.split('\n').filter(Boolean).map(line => {
-    const raw = JSON.parse(line); return validateRecord(raw, typeof raw.observedAt === 'string' ? raw.observedAt : new Date(0).toISOString());
+    const raw = JSON.parse(line); return validateRecord(storedReadable(raw), typeof raw.observedAt === 'string' ? raw.observedAt : new Date(0).toISOString());
   }));
 }
 
@@ -197,12 +197,13 @@ export type JournalInput = { records: FinancialRecord[]; observedAt: string | nu
 export function journalRecordsFromRows(rows: { record: unknown; observedAt: Date }[]): FinancialRecord[] {
   // A stored record is read with today's rules, except a payment method an earlier version accepted: it is dropped from
   // the record rather than making the whole journal unreadable.
-  return deduplicateRecords(rows.map(row => {
-    const stored = row.record as Record<string, unknown> | null;
-    const readable = stored && typeof stored === 'object' && stored.paymentMethod !== undefined && safePaymentMethod(stored.paymentMethod) === null
-      ? Object.fromEntries(Object.entries(stored).filter(([key]) => key !== 'paymentMethod')) : row.record;
-    return validateRecord(readable, row.observedAt.toISOString());
-  }));
+  return deduplicateRecords(rows.map(row => validateRecord(storedReadable(row.record), row.observedAt.toISOString())));
+}
+/** A stored record (database or the journal file the boot import reads) without a payment method an earlier version accepted. */
+function storedReadable(stored: unknown): unknown {
+  const record = stored as Record<string, unknown> | null;
+  return record && typeof record === 'object' && record.paymentMethod !== undefined && safePaymentMethod(record.paymentMethod) === null
+    ? Object.fromEntries(Object.entries(record).filter(([key]) => key !== 'paymentMethod')) : stored;
 }
 
 /** Database counterpart of appendFinancialRecords: same validation and conflict rules, rows keyed by the record id. */

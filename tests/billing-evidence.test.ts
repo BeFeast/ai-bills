@@ -192,3 +192,17 @@ describe('charges come from one place per subscription', () => {
     expect(byId(result)['chat-plus']).toMatchObject({ paymentMethod: null, cancelUrl: null });
   });
 });
+
+describe('round 9 regressions', () => {
+  it('the boot import of the journal file tolerates a payment method an earlier version accepted', async () => {
+    const { readFinancialJournal } = await import('../src/lib/accounting');
+    const { mkdtempSync, writeFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const path = join(mkdtempSync(join(tmpdir(), 'journal-')), 'journal.jsonl');
+    writeFileSync(path, JSON.stringify({ sourceId: 'manual', sourceRecordId: 'old', accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 'chat-plus', amount: 70, currency: 'ILS', date: '2026-11-07', evidence: 'receipt', paymentMethod: 'PayPal owner@example.invalid' }) + '\n');
+    const [record] = await readFinancialJournal(path);
+    expect(record).toMatchObject({ amount: 70 });
+    expect(record.paymentMethod).toBeUndefined();
+  });
+});
