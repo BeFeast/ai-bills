@@ -201,6 +201,9 @@ fi
 BILLING_EVIDENCE_FILE=$(mktemp); trap 'rm -f "$OUT" "$AUTH_FILES" "$PROXY_QUOTA" "$T3_STATE" "$BILLING_EVIDENCE_FILE"' EXIT
 echo null > "$BILLING_EVIDENCE_FILE"
 if [ -n "${AI_BILLS_RENEWALS_CONFIG:-}" ]; then
+  # Failures are kept between runs by default: a receipts file or a mailbox search that misses them never erases one.
+  AI_BILLS_EVIDENCE_STATE=${AI_BILLS_EVIDENCE_STATE:-$HOME/.local/state/ai-bills/billing-evidence-state.json}
+  mkdir -p "$(dirname "$AI_BILLS_EVIDENCE_STATE")"
   uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-billing-evidence" --config "$AI_BILLS_RENEWALS_CONFIG" ${AI_BILLS_RECEIPTS_FILE:+--receipts "$AI_BILLS_RECEIPTS_FILE"} ${AI_BILLS_EVIDENCE_STATE:+--state "$AI_BILLS_EVIDENCE_STATE"} > "$BILLING_EVIDENCE_FILE" \
     && jq -e 'type == "object"' "$BILLING_EVIDENCE_FILE" >/dev/null 2>&1 || echo '{"error":"unavailable","evidence":[],"unknown":[]}' > "$BILLING_EVIDENCE_FILE"
 fi

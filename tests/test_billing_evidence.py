@@ -554,6 +554,25 @@ class RoundTwentyThreeTests(unittest.TestCase):
     def states(self, snapshot):
         return {c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}
 
+    def held(self, snapshot, open_key):
+        """Conditions after apply_edges when `open_key` is stored as an open alert: no event for it, and it stays listed."""
+        from datetime import datetime, timezone
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, open_key.replace(':', '_') + '.state').write_text(json.dumps({'state': 'bad', 'severity': 'P4', 'since': '2026-11-20T00:00:00+00:00'}))
+            conditions = alerts.billing_conditions(snapshot, TODAY)
+            events = alerts.apply_edges(conditions, directory, datetime(2026, 11, 29, tzinfo=timezone.utc))
+        self.assertEqual([e['key'] for e in events], ['billing-evidence:incomplete'])
+        return {c['key']: c['state'] for c in conditions}
+
+    def test_a_snapshot_without_completeness_holds_but_raises_nothing(self):
+        from datetime import datetime, timezone
+        late = {'subscriptions': [self.CANCELLED], 'billing_evidence': {'evidence': []}}
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'charged-cancelled_plan-a.state').write_text(json.dumps({'state': 'bad', 'severity': 'P4', 'since': None}))
+            conditions = alerts.billing_conditions(late, TODAY)
+            self.assertEqual(alerts.apply_edges(conditions, directory, datetime(2026, 11, 29, tzinfo=timezone.utc)), [])
+        self.assertEqual({c['key']: c['state'] for c in conditions}, {'billing-evidence:incomplete': 'ok', 'charged-cancelled:plan-a': 'bad'})
+
     def test_an_unreadable_card_clears_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'card-a-2026-11.csv').write_text('date,merchant,amount\n2026-11-10,COFFEE,3.00\n')
@@ -561,13 +580,13 @@ class RoundTwentyThreeTests(unittest.TestCase):
             specs = [{'path': str(Path(directory) / f'{card}-*.csv'), 'id': card, 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD'} for card in ('card-a', 'card-b')]
             billing = evidence.collect({'merchants': [{'subscription_id': 'plan-a', 'descriptor': 'MUSICAPP', 'statement': 'card-b'}], 'statements': specs}, '', TODAY)
         self.assertIs(billing['complete'], False)
-        self.assertEqual(self.states({'subscriptions': [self.CANCELLED], 'billing_evidence': billing}), {'billing-evidence:incomplete': 'warn'})
+        self.assertEqual(self.held({'subscriptions': [self.CANCELLED], 'billing_evidence': billing}, 'charged-cancelled:plan-a'), {'billing-evidence:incomplete': 'warn', 'charged-cancelled:plan-a': 'bad'})
 
     def test_a_missing_receipts_file_is_an_incomplete_read(self):
         self.assertIs(evidence.collect({}, '', TODAY, None, receipts_read=False)['complete'], False)
         self.assertIs(evidence.collect({}, '', TODAY)['complete'], True)
         active = {'id': 'plan-b', 'status': 'active'}
-        self.assertEqual(self.states({'subscriptions': [active], 'billing_evidence': {'complete': True, 'evidence': [], 'complete': False}}), {'billing-evidence:incomplete': 'warn'})
+        self.assertEqual(self.held({'subscriptions': [active], 'billing_evidence': {'evidence': [], 'complete': False}}, 'dunning:plan-b'), {'billing-evidence:incomplete': 'warn', 'dunning:plan-b': 'bad'})
 
     def test_an_incomplete_read_still_raises(self):
         late = {'id': 'x', 'subscription_id': 'plan-a', 'status': 'paid', 'date': '2026-11-12', 'amount': 5.0, 'evidence': 'statement'}
