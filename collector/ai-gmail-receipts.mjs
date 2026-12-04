@@ -2,7 +2,8 @@
 // {id, date, from, subject, text}, for ai-billing-evidence. Read-only: it searches and opens print views,
 // never marks, moves or sends anything. Runs in a disposable background tab of the resident CDP profile.
 //
-// Usage: node ai-gmail-receipts.mjs <cdp-endpoint> <account-index> <gmail-query> [max-threads] [profile-id]
+// Usage: node ai-gmail-receipts.mjs --stdin, with {endpoint, account_index, query, max_threads, profile_id} as JSON on
+// stdin (ai-gmail-receipts-refresh does this), so the query never shows in the process list.
 // The query comes from operator config (e.g. a newer_than window and billing words); nothing is hardcoded.
 // With AI_BILLS_BROWSER_LIFECYCLE_URL/_TOKEN and a profile id, the read holds a lease of the browser lifecycle owner
 // (the same one Zecori's quota reads use), so it never races another automatic read on the profile.
