@@ -148,9 +148,9 @@ export function evidenceCharges(evidence: BillingEvidence[], today: string): Fin
   }));
 }
 /**
- * The charges of one subscription come from one place: its collector evidence when it has any (the collector's merchant
- * rules read receipts or a statement, never both), otherwise the operator's journal. The two are never mixed, so no
- * payment can be counted from both and nothing has to be matched. Journal charges still count in the accounting totals.
+ * The charges of one subscription come from one place: the statement when the collector reports the subscription in
+ * `statement_subscriptions` (even with no line now), else the operator's journal. Payments only come from statements, so
+ * the two are never mixed and nothing has to be matched. Journal charges still count in the accounting totals.
  */
 export function chargesFromOneSource(charges: FinancialRecord[], statementCovered = false): FinancialRecord[] {
   // A subscription the collector reads from a statement takes its charges from the statement alone, even when it holds no
@@ -188,7 +188,7 @@ export function priceConditions(plan: Plan, charges: FinancialRecord[]): Subscri
   // A charge split into parts (a card statement shows each part) is compared as a whole: the latest charge plus the
   // charges from the same source in the same currency within the days before it.
   // Statement lines of one statement within three days are compared as a whole (a split charge, or a double charge
-  // worth a warning). Journal entries and receipts are compared one by one: receipts are already merged by the collector.
+  // worth a warning). Journal entries are compared one by one.
   const grouped = latest.id.startsWith('evidence-') && latest.sourceId.startsWith('collector-statement');
   const parts = grouped ? paid.filter(charge => charge.sourceId === latest.sourceId && charge.currency === latest.currency && charge.date <= latest.date && daysBetween(charge.date, latest.date) <= SAME_PAYMENT_DAYS) : [latest];
   const amount = Math.round(parts.reduce((sum, charge) => sum + charge.amount, 0) * 1e6) / 1e6;

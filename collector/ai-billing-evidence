@@ -69,6 +69,15 @@ def parse_amount(raw, decimal=None):
     if len(symbols) > 1 or (symbols and code and symbols != {code}):
         return None, None
     code = code or (symbols.pop() if symbols else None)
+    # Structure first: one number with at most one code or symbol before and after it, never inside ('12.34 USD 56').
+    shape = re.fullmatch(r"(?:(?:[A-Za-z]{3}|[$₪€£¥])[\s\u00a0\u202f\u2009]*)?(\d[\d.,\s\u00a0\u202f\u2009'’]*?)(?:[\s\u00a0\u202f\u2009]*(?:[A-Za-z]{3}|[$₪€£¥]))?", text)
+    if not shape:
+        return None, None
+    # Spaces and apostrophes only group the whole part in threes ('1 234,56'); '12.34 56' is not a number.
+    tokens = re.split(r"[\s\u00a0\u202f\u2009'’]+", shape.group(1))
+    if len(tokens) > 1 and not (re.fullmatch(r'\d{1,3}', tokens[0]) and all(re.fullmatch(r'\d{3}', t) for t in tokens[1:-1])
+                                and re.fullmatch(r'\d{3}(?:[.,]\d+)?', tokens[-1])):
+        return None, None
     digits = re.sub(r"[\s\u00a0\u202f\u2009'’$₪€£¥A-Za-z]", '', text)
     if not re.fullmatch(r'\d[\d.,]*', digits):
         return None, None
@@ -209,13 +218,14 @@ def statement_rows(config, today):
             except (OSError, UnicodeDecodeError, csv.Error):
                 failed.append(Path(path).name)  # one unreadable file never hides the others; reported, not fatal
                 continue
-            # A later file is authoritative for the dates it covers: lines of the same card without a reference inside its
-            # span are replaced (a corrected, voided or removed line of a re-exported period never stays counted).
+            # A later file is authoritative for every calendar month it has a line in: all lines of the same card from
+            # earlier files in those months are dropped, with or without a reference (a corrected, moved, voided or removed
+            # line of a re-exported month never stays counted). Export whole months: a part-month file drops the rest of
+            # its month, which can only hide a payment, never count one twice.
             source = str(spec.get('id') or spec.get('path', ''))
-            if span:
-                for key, row in list(rows.items()):
-                    if row is not None and row[0] is not None and row[3] == source and not row[4] and span[0] <= row[1]['date'] <= span[1]:
-                        del rows[key]
+            for key, row in list(rows.items()):
+                if row[0] is not None and row[3] == source and row[1]['date'][:7] in span:
+                    del rows[key]
             rows.update(found)
     return [row[:3] for row in rows.values() if row is not None and row[0] is not None], failed
 
@@ -267,7 +277,7 @@ def read_statement(path, spec, today):
             rows[line_id] = (spec, {'id': line_id, 'source': digest('source', source)[:12], 'status': 'paid', 'date': day.isoformat(), 'at': None,
                                     'amount': amount, 'currency': code, 'evidence': 'statement', 'merchant': scrub(descriptor)}, descriptor, source, bool(reference)) if valid \
                 else (None, None, None, source, True)
-    return rows, ((min(dates), max(dates)) if dates else None)
+    return rows, {value[:7] for value in dates}
 
 
 def from_statements(config, merchants, today):

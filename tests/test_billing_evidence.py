@@ -395,5 +395,41 @@ class RoundSixteenTests(unittest.TestCase):
         self.assertEqual(result['statement_subscriptions'], ['m'])
 
 
+
+class RoundSeventeenTests(unittest.TestCase):
+    MERCHANTS = [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}]
+
+    def spec(self, path, **extra):
+        return {'path': str(path), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD', **extra}
+
+    def collect(self, directory, **extra):
+        return evidence.collect({'merchants': self.MERCHANTS, 'statements': [self.spec(Path(directory) / '*.csv', **extra)]}, '', TODAY)
+
+    def test_a_moved_line_of_a_reexported_month_counts_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'a.csv').write_text('date,merchant,amount\n2026-11-10,MUSICAPP,60.00\n')
+            Path(directory, 'b.csv').write_text('date,merchant,amount\n2026-11-11,MUSICAPP,65.00\n')
+            self.assertEqual([(r['date'], r['amount']) for r in self.collect(directory)['evidence']], [('2026-11-11', 65.0)])
+
+    def test_a_referenced_line_missing_from_a_reexported_month_is_dropped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'a.csv').write_text('date,merchant,amount,ref\n2026-11-10,MUSICAPP,60.00,T1\n')
+            Path(directory, 'b.csv').write_text('date,merchant,amount,ref\n2026-11-01,COFFEE,3.00,T0\n2026-11-15,COFFEE,3.00,T2\n')
+            self.assertEqual(self.collect(directory, reference_column='ref')['evidence'], [])
+
+    def test_an_other_month_is_kept(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'a.csv').write_text('date,merchant,amount\n2026-10-10,MUSICAPP,60.00\n')
+            Path(directory, 'b.csv').write_text('date,merchant,amount\n2026-11-11,MUSICAPP,65.00\n')
+            self.assertEqual(len(self.collect(directory)['evidence']), 2)
+
+    def test_amount_structure(self):
+        for raw in ('12.34 USD 56', '12.34 56', 'USD 12 USD', '1 23', '12 345.6 7'):
+            self.assertEqual(evidence.parse_amount(raw, '.'), (None, None), raw)
+        for raw, value in (('USD 12.34', 12.34), ('12.34 USD', 12.34), ('$1 234.50', 1234.5), ("1'234.50", 1234.5), ('1 234', 1234.0)):
+            self.assertEqual(evidence.parse_amount(raw, '.')[0], value, raw)
+        self.assertEqual(evidence.parse_amount('1 234,56 €', ',')[0], 1234.56)
+
+
 if __name__ == '__main__':
     unittest.main()

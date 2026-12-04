@@ -250,3 +250,12 @@ describe('statement coverage', () => {
     expect(byId(build(uncovered, { charges: [journal] }))['chat-plus'].status).toBe('active');
   });
 });
+
+describe('round 17 regressions', () => {
+  it('a declared last charge is not shown for a subscription read from a statement', () => {
+    const declared = [{ ...subscriptions[2], last_charge_at: '2026-11-10', last_charge_amount: 70, last_charge_currency: 'ILS' }];
+    const run = (evidence: unknown) => buildProductOverview(config, { subscriptions: declared, billing_evidence: evidence }, '2026-11', {}, { routing: false }, { today: TODAY }).subscriptions[0];
+    expect(run({ evidence: [], statement_subscriptions: ['chat-plus'] }).lastCharge).toBeNull();
+    expect(run({ evidence: [] }).lastCharge).toMatchObject({ at: '2026-11-10', source: 'declared' });
+  });
+});

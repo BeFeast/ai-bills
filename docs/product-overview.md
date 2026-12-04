@@ -108,8 +108,8 @@ A line with more or fewer fields than the header is skipped as malformed. With a
 the transaction itself: its last line in a file (and in the file whose name sorts later in a
 glob) is in force, so a correction or a VOID replaces the earlier line (name corrected exports so they sort after the
 original). Statement
-lines are read fresh every run; a later file is authoritative for the dates it covers (lines of the same card without a
-reference inside its date span are replaced, so a re-exported period never counts twice); files are read in strict CSV
+lines are read fresh every run; a later file is authoritative for every calendar month it has a line in (all lines of the
+same card from earlier files in those months are dropped, so a re-exported month never counts twice; export whole months); files are read in strict CSV
 mode (a quoting error skips the file); only payment failures are kept between runs; an unreadable file is skipped and counted
 (`unreadable_statements`) without hiding the others. The overview derives on read, nothing is written to the
 journal:

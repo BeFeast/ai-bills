@@ -189,7 +189,10 @@ export function buildProductOverview(config: AppConfig, input: unknown, month = 
     // A failed payment with no later success makes an active plan past due (the provider is retrying).
     if (dunning && value.status === 'active') { value.status = 'past_due'; value.statusDerived = true; }
     value.renewal = deriveRenewal(value, own, today);
-    value.lastCharge = lastCharge({ at: value.lastChargeAt, amount: value.lastChargeAmount, currency: value.lastChargeCurrency }, own);
+    // A subscription read from a statement shows only the statement's lines: an operator's last charge saved before a void
+    // or a correction is never shown as a payment.
+    const declared = billing.covered.has(value.id) ? { at: null, amount: null, currency: null } : { at: value.lastChargeAt, amount: value.lastChargeAmount, currency: value.lastChargeCurrency };
+    value.lastCharge = lastCharge(declared, own);
     const cancelledCharge = chargedWhileCancelled(value, own, today);
     value.conditions = [...priceConditions(value, own), ...(dunning ? [dunning] : []), ...(cancelledCharge ? [cancelledCharge] : [])];
     if (value.kind !== 'subscription') value.monthToDate = monthToDate(own, month);
