@@ -824,6 +824,9 @@ class RoundThirtyFourTests(unittest.TestCase):
     def test_an_attribution_with_an_address_is_a_quote(self):
         text = 'Thanks, your payment went through. On Fri, Nov 27, 2026 at 10:30 AM Stripe Support <support@stripe.com> wrote: Your payment failed.'
         self.assertFalse(evidence.is_failure('Re: Billing', text, first=False))
+        corp = 'Thanks, your payment went through. On Fri, Nov 27, 2026 at 10:30 AM X Corp. <billing@example.com> wrote: Your payment failed.'
+        self.assertFalse(evidence.is_failure('Re: Billing', corp, first=False))
+        self.assertFalse(evidence.is_failure('Re: Billing', 'Paid, thanks.\nOn 27 Nov 2026, at 10:30, Billing Inc. wrote:\nYour payment failed.', first=False))
 
 
 if __name__ == '__main__':

@@ -128,18 +128,35 @@ def stated_failure(sentence):
 
 # Anywhere in the text, not only at a line start: a print view flattens HTML blocks, so a reply attribution can follow
 # the new text on the same line. A bare 'From:' is no quote marker (a store's own 'From: Example Store' header line).
-# The attribution never crosses a sentence end, a '.', '!' or '?' followed by a space ('On December 4, your card was
-# declined. … On Fri, Nov 27, X wrote:' starts at the second 'On'); a dot inside a token is allowed ('stripe.com',
-# '10.30', '27.11').
-QUOTE_START = re.compile(r'\bOn\s(?:[^\n.!?]|[.!?](?=\S)){0,200}?\bwrote:|-{2,}\s*(?:Original|Forwarded) Message\s*-{2,}', re.I)
+# A reply attribution ends in 'wrote:' and starts at the nearest 'On' before it that opens a date ('On Fri, Nov 27, 2026
+# at 10:30 AM X Corp. <a@b.com> wrote:'): the sender's name or address may hold any punctuation, and earlier new text
+# that happens to start with 'On' ('On December 4, your card was declined.') stays the message's own.
+WROTE = re.compile(r'\bwrote:', re.I)
+ATTRIBUTION_ON = re.compile(r'\bOn\s+(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b|\d)', re.I)
+FORWARDED = re.compile(r'-{2,}\s*(?:Original|Forwarded) Message\s*-{2,}', re.I)
+
+
+def quote_start(text):
+    """Where an earlier message starts in the text: a reply attribution or a forwarded header, else None."""
+    starts = []
+    for wrote in WROTE.finditer(text):
+        window = text[max(0, wrote.start() - 300):wrote.start()]
+        opens = list(ATTRIBUTION_ON.finditer(window))
+        if opens:
+            starts.append(wrote.start() - len(window) + opens[-1].start())
+            break
+    forwarded = FORWARDED.search(text)
+    if forwarded:
+        starts.append(forwarded.start())
+    return min(starts) if starts else None
 
 
 def own_text(text):
     """The message's own text: quoted lines ('> ...') and everything after a reply attribution or a forwarded header are
     an older message, never a new event. The attribution may sit mid-line (a flattened HTML blockquote)."""
     text = text or ''
-    start = QUOTE_START.search(text)
-    text = text[:start.start()] if start else text
+    start = quote_start(text)
+    text = text[:start] if start is not None else text
     return '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('>'))
 
 
