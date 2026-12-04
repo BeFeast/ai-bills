@@ -339,10 +339,10 @@ lifecycle lease) and prints one JSON line per message.
 `~/.local/state/ai-bills/billing-evidence-state.json`, so a payment failure survives a missing receipts file) produces
 `snapshot.billing_evidence`. It reports `complete: false` when a configured statement or the receipts file could not be
 read; alerts then raise but never clear (an open one is held and stays listed), and the dashboard shows a notice.
-Each statement month read is kept in the state file: a month whose file is broken or gone gives its last read, and a
-newer file (by modification time, then by name) replaces it, so a re-download under any name wins and an archived
-correction is never undone by an older export. An unreadable state fails the run. While a read is incomplete, payment
-alerts keep their stored state in both directions; `billing-evidence:incomplete` is the alert. A failed evidence
+Keep exactly one file per card and month: a corrected export replaces the file. Two files of one card and month are
+ambiguous: neither is read, the month keeps its last read, and `billing-evidence:incomplete` asks to leave one file.
+Each month read is kept in the state file, so a month whose file is broken, archived or deleted keeps its last read.
+An unreadable state fails the run. While a read is incomplete, payment alerts can raise but never clear. A failed evidence
 run falls back to the last good output marked `error`/`stale`. A receipts file older than `receipts_max_age_hours`
 (config, default 26) counts as an incomplete read: the Gmail refresh keeps the previous file when it fails. The config is
 operator data and stays outside the repo:
@@ -359,7 +359,7 @@ merchants:            # a rule reads statements (descriptor) or emails (from/sub
     from: '@billing\.example\.com'      # email sender (regex): payment failures only
 statements:
   - path: /path/to/statements/card-a-*.csv   # one file per statement month, the month in its name (card-a-2026-11.csv);
-                                              # a corrected export 'card-a-2026-11 (1).csv' replaces it whole
+                                              # a corrected export replaces that file (one file per month)
     id: card-a                          # stable per card: line ids derive from it
     date_column: date
     merchant_column: merchant

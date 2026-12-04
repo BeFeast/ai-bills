@@ -301,7 +301,7 @@ class RoundThirteenTests(unittest.TestCase):
 
     def test_refund_types_and_a_later_export_with_the_same_reference(self):
         with tempfile.TemporaryDirectory() as directory:
-            old, new = Path(directory) / '2026-11-a.csv', Path(directory) / '2026-11-b.csv'
+            old = new = Path(directory) / '2026-11-a.csv'  # a later export replaces the month file
             old.write_text('date,merchant,amount,ref,type\n2026-11-10,MUSICAPP,60.00,T-1,PURCHASE\n2026-11-12,MUSICAPP,60.00,T-2,REFUND\n')
             new.write_text('date,merchant,amount,ref,type\n2026-11-10,MUSICAPP,65.00,T-1,PURCHASE\n')
             spec = self.spec(Path(directory) / '*.csv', reference_column='ref', type_column='type', charge_types=['PURCHASE'])
@@ -380,10 +380,10 @@ class RoundSixteenTests(unittest.TestCase):
     def test_a_later_export_of_a_month_replaces_it_whole(self):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'a-2026-10.csv').write_text('date,merchant,amount\n2026-10-10,MUSICAPP,60.00\n'); Path(directory, 'a-2026-11.csv').write_text('date,merchant,amount\n2026-11-10,MUSICAPP,60.00\n')
-            Path(directory, 'a-2026-11 (1).csv').write_text('date,merchant,amount\n2026-11-01,COFFEE,3.00\n2026-11-10,MUSICAPP,65.00\n')
+            Path(directory, 'a-2026-11.csv').write_text('date,merchant,amount\n2026-11-01,COFFEE,3.00\n2026-11-10,MUSICAPP,65.00\n')
             rows = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [self.spec(Path(directory) / '*.csv')]}, '', TODAY)['evidence']
             self.assertEqual([(r['date'], r['amount']) for r in rows], [('2026-10-10', 60.0), ('2026-11-10', 65.0)])
-            Path(directory, 'a-2026-11 (1).csv').write_text('date,merchant,amount\n2026-11-01,COFFEE,3.00\n2026-11-12,COFFEE,3.00\n')
+            Path(directory, 'a-2026-11.csv').write_text('date,merchant,amount\n2026-11-01,COFFEE,3.00\n2026-11-12,COFFEE,3.00\n')
             rows = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [self.spec(Path(directory) / '*.csv')]}, '', TODAY)['evidence']
             self.assertEqual([(r['date'], r['amount']) for r in rows], [('2026-10-10', 60.0)])
 
@@ -411,7 +411,7 @@ class RoundSeventeenTests(unittest.TestCase):
     def test_a_moved_line_of_a_reexported_month_counts_once(self):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, '2026-11-a.csv').write_text('date,merchant,amount\n2026-11-10,MUSICAPP,60.00\n')
-            Path(directory, '2026-11-b.csv').write_text('date,merchant,amount\n2026-11-11,MUSICAPP,65.00\n')
+            Path(directory, '2026-11-a.csv').write_text('date,merchant,amount\n2026-11-11,MUSICAPP,65.00\n')  # re-exported in place
             self.assertEqual([(r['date'], r['amount']) for r in self.collect(directory)['evidence']], [('2026-11-11', 65.0)])
 
     def test_a_referenced_line_missing_from_a_reexported_month_is_dropped(self):
@@ -430,6 +430,10 @@ class RoundSeventeenTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'card-2026-11.csv').write_text('date,merchant,amount\n2026-11-01,MUSICAPP,65.00\n')
             Path(directory, 'card-2026-11 (1).csv').write_text('date,merchant,amount\n2026-10-31,MUSICAPP,65.00\n')
+            # Two exports of one month are ambiguous: neither is read and the read is incomplete.
+            result = self.collect(directory)
+            self.assertEqual((result['evidence'], result['complete']), ([], False))
+            Path(directory, 'card-2026-11.csv').unlink()
             self.assertEqual([(r['date'], r['amount']) for r in self.collect(directory)['evidence']], [('2026-10-31', 65.0)])
 
     def test_a_file_without_a_month_in_its_name_is_not_read(self):
@@ -446,13 +450,12 @@ class RoundSeventeenTests(unittest.TestCase):
 
     def test_the_latest_export_wins_across_paths_of_one_card(self):
         with tempfile.TemporaryDirectory() as directory:
-            import os, time
-            # Written in this order, the correction '(1)' is the newer export of December.
-            for age, (name, text) in enumerate((('card-2026-12 (1).csv', '2026-12-02,COFFEE,3.00'), ('card-2026-12.csv', '2026-12-01,MUSICAPP,60.00'), ('card-2026-11.csv', '2026-11-30,MUSICAPP,60.00'))):
-                Path(directory, name).write_text(f'date,merchant,amount\n{text}\n'); os.utime(Path(directory, name), (time.time() - 100 * age,) * 2)
+            for name, text in (('card-2026-12 (1).csv', '2026-12-02,COFFEE,3.00'), ('card-2026-12.csv', '2026-12-01,MUSICAPP,60.00'), ('card-2026-11.csv', '2026-11-30,MUSICAPP,60.00')):
+                Path(directory, name).write_text(f'date,merchant,amount\n{text}\n')
+            # Two files of December across two paths of one card are one ambiguous month: the card gives nothing.
             specs = [self.spec(Path(directory) / name) for name in ('card-2026-11.csv', 'card-2026-12 (1).csv', 'card-2026-12.csv')]
-            rows = evidence.collect({'merchants': self.MERCHANTS, 'statements': specs}, '', date(2026, 12, 4))['evidence']
-            self.assertEqual([r['date'] for r in rows], ['2026-11-30'])
+            result = evidence.collect({'merchants': self.MERCHANTS, 'statements': specs}, '', date(2026, 12, 4))
+            self.assertEqual((result['evidence'], result['complete']), ([], False))
 
     def test_unicode_line_separators_are_refused_in_amounts(self):
         for raw in ('60\u2028123.45', '60\u2029123.45', '60\u0085123.45', '60\t123.45'):
@@ -533,7 +536,6 @@ class RoundTwentyOneTests(unittest.TestCase):
 
 class RoundTwentyTwoTests(unittest.TestCase):
     def test_a_unicode_digit_in_a_file_name_is_text(self):
-        self.assertEqual(evidence.natural('card-a-2026-11-v2\u00b2'), evidence.natural('card-a-2026-11-v2\u00b2'))
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'card-a-2026-11-v2\u00b2.csv').write_text('date,merchant,amount\n2026-11-10,MUSICAPP,60.00\n')
             spec = {'path': str(Path(directory) / '*.csv'), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD'}
@@ -625,9 +627,10 @@ class RoundTwentySixTests(unittest.TestCase):
     def test_a_missing_card_file_keeps_its_last_complete_read(self):
         first, second = self.run_twice(lambda statement: statement.unlink())
         self.assertEqual(self.paid(first), [('2026-11-21', 20.0)])
-        self.assertEqual((self.paid(second), second['complete']), ([('2026-11-21', 20.0)], False))
+        # An archived file with a kept read is not a gap: nothing it held is missing.
+        self.assertEqual((self.paid(second), second['complete']), ([('2026-11-21', 20.0)], True))
         snapshot = {'subscriptions': [{'id': 'plan', 'status': 'active'}], 'billing_evidence': second}
-        self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}, {'billing-evidence:incomplete': 'warn', 'dunning:plan': 'ok'})
+        self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}, {'billing-evidence:incomplete': 'ok', 'dunning:plan': 'ok'})
 
     def test_a_readable_file_again_replaces_the_saved_read(self):
         first, second = self.run_twice(lambda statement: statement.write_text('date,merchant,amount\n2026-11-22,MUSICAPP,25.00\n'))
@@ -711,10 +714,11 @@ class RoundTwentyEightTests(unittest.TestCase):
             (d / 'card-a-2026-11.csv').write_text(self.HEADER + '2026-11-20,MUSICAPP,20.00,T1,PURCHASE\n')
             (d / 'card-a-2026-11 (1).csv').write_text(self.HEADER + '2026-11-20,MUSICAPP,20.00,T1,VOID\n')
             config = {'merchants': self.MERCHANTS, 'statements': [{**self.SPEC, 'path': str(d / 'card-a-*.csv')}]}
+            (d / 'card-a-2026-11 (1).csv').replace(d / 'card-a-2026-11.csv')  # the correction replaces the month file
             first = evidence.collect(config, '', TODAY, state)
-            (d / 'card-a-2026-11 (1).csv').unlink()
+            (d / 'card-a-2026-11 (2).csv').write_text(self.HEADER + '2026-11-20,MUSICAPP,20.00,T1,PURCHASE\n')  # old export copied back
             second = evidence.collect(config, '', TODAY, state)
-        self.assertEqual((RoundTwentySevenTests.paid(first), RoundTwentySevenTests.paid(second)), ([], []))
+        self.assertEqual((RoundTwentySevenTests.paid(first), RoundTwentySevenTests.paid(second), second['complete']), ([], [], False))
 
     def test_an_unreadable_state_fails_the_run_and_is_left_as_it_is(self):
         from unittest import mock
@@ -751,15 +755,15 @@ class RoundTwentyEightTests(unittest.TestCase):
 
 
 class RoundTwentyNineTests(unittest.TestCase):
-    def test_an_incomplete_read_raises_nothing_new(self):
+    def test_an_incomplete_read_can_raise(self):
         from datetime import datetime, timezone
         failed = {'id': 'f', 'subscription_id': 'plan', 'status': 'failed', 'date': '2026-11-19', 'evidence': 'receipt'}
         snapshot = {'subscriptions': [{'id': 'plan', 'status': 'active'}], 'billing_evidence': {'evidence': [failed], 'complete': False}}
         with tempfile.TemporaryDirectory() as directory:
             conditions = alerts.billing_conditions(snapshot, TODAY)
             events = alerts.apply_edges(conditions, directory, datetime(2026, 11, 29, tzinfo=timezone.utc))
-        self.assertEqual([e['key'] for e in events], ['billing-evidence:incomplete'])
-        self.assertEqual({c['key']: c['state'] for c in conditions}, {'billing-evidence:incomplete': 'warn', 'dunning:plan': 'ok'})
+        self.assertEqual([e['key'] for e in events], ['billing-evidence:incomplete', 'dunning:plan'])
+        self.assertEqual({c['key']: c['state'] for c in conditions}, {'billing-evidence:incomplete': 'warn', 'dunning:plan': 'bad'})
 
 
 if __name__ == '__main__':

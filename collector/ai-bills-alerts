@@ -325,13 +325,11 @@ def apply_edges(conditions, state_dir, now):
         rank = {"ok": 0, "warn": 1, "bad": 2}
         level = lambda state, severity: (rank.get(state, 0), 0 if rank.get(state, 0) == 0 else int(str(severity or "P3")[1]))
         before = level(previous.get("state"), previous.get("severity")); after = level(cond["state"], cond["severity"])
-        if cond.pop("hold", False) and after != before:
-            # Held: an incomplete read can neither show that a problem went away nor prove a new one (a payment that would
-            # close it may be in the part not read). The stored state stays, visibly; `billing-evidence:incomplete` is the
-            # alert for this run.
-            cond["state"], cond["severity"] = previous.get("state") or "ok", previous.get("severity")
-            held_open = before[0] != 0
-            cond["title"] = f"{cond['key']}: {'still open' if held_open else 'not evaluated'} (billing evidence incomplete)"
+        if cond.pop("hold", False) and after < before:
+            # Held: an incomplete read cannot show that a problem went away (the part not read may hold it). It can still
+            # raise one: statement months keep their last read, so a payment does not go missing with a file.
+            cond["state"], cond["severity"] = previous.get("state"), previous.get("severity")
+            cond["title"] = f"{cond['key']}: still open (billing evidence incomplete)"
             cond["message"] = "Held at its last state until a complete read of statements and receipts"
             after = before
         if after != before:
