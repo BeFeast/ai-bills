@@ -135,9 +135,27 @@ WARN/CRIT for the same account suppresses SURPLUS and clears its hysteresis.
 An alert for another account does not suppress that account's surplus.
 
 State retains 26 hours of series and reset-separated archives, 5h/weekly latches,
-per-account surplus state and `updated_at`. Baseline `series`/`latch` state is
-accepted; `updated_at` appears after the first successful alert run. Run one alert
-writer at a time. State replaces a projection cache, never an append-only ledger.
+per-account surplus state, a pool-signal flag and `updated_at`. Baseline
+`series`/`latch` state is accepted; `updated_at` appears after the first successful
+alert run. Run one alert writer at a time. State replaces a projection cache, never
+an append-only ledger.
+
+## Pool-exhausted signal
+
+A single edge-triggered Telegram message, separate from the push monitors above:
+one send when every canonical Claude seat is simultaneously at 100% of its current
+weekly window, one recovery send when any seat has weekly capacity again, nothing
+while the flag holds. The flag is part of the persisted alert state, so it survives
+a restart and never repeats for an unchanged pool. A missing or unknown seat
+observation (as opposed to a confirmed 100%) never counts toward "every seat
+exhausted" and never clears an existing fire either; a reset window is not a
+renewal and quotas that are not comparable are never summed for this check.
+
+The sender is off by default. It activates only when both `AI_BILLS_TELEGRAM_BOT_TOKEN`
+and `AI_BILLS_TELEGRAM_CHAT_ID` are set in the process environment (the same
+credentials the renewal loop uses); neither value is read from the config file or
+the repo. Missing either leaves the signal computed but undelivered, with no other
+change in behaviour.
 
 ## PreToolUse hook
 
@@ -199,7 +217,10 @@ deadlines,
 rollovers, stale/missing/malformed/NaN inputs, dry-run, hook override and a blocked
 stdin deadline. CLI functional tests allow startup slack under host contention; dedicated deadline
 tests separately verify blocked stdin and slow module import. Production collectors
-are never test fixtures.
+are never test fixtures. `tests/test_seat_pool_signal.py` covers the pool-exhausted
+signal: fire on the all-exhausted edge, no repeat while unchanged, recovery on the
+leaving edge, no fire or false recovery on missing/malformed evidence, the sender
+off without both Telegram env vars, and a swallowed send failure.
 
 An operational package must specify target files and new-session settings,
 separate weekly monitor/token creation, retained history, backups and rollback.

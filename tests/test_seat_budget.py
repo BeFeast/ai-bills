@@ -259,7 +259,9 @@ class CliTests(unittest.TestCase):
             (self.directory / name).write_text(json.dumps(data))
 
     def run_cli(self, entry, payload=None, extra=(), env=None):
-        environment = {k: v for k, v in os.environ.items() if k not in ('SEAT_BUDGET_CONFIG', 'SEAT_RUNWAY_OVERRIDE')}
+        environment = {k: v for k, v in os.environ.items() if k not in (
+            'SEAT_BUDGET_CONFIG', 'SEAT_RUNWAY_OVERRIDE',
+            'AI_BILLS_TELEGRAM_BOT_TOKEN', 'AI_BILLS_TELEGRAM_CHAT_ID')}
         environment.update(env or {})
         return subprocess.run([sys.executable, str(ROOT / 'ops' / entry), '--config', str(self.directory / 'config.json'), *extra],
                               input=payload, text=True, capture_output=True, timeout=15, env=environment)
