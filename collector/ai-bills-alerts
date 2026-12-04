@@ -325,18 +325,49 @@ def fetch_reset_conditions(url, token, open_url=urllib.request.urlopen):
     return reset_conditions(report)
 
 
+def _safe_name(key):
+    return re.sub(r"[^A-Za-z0-9._@-]", "_", key)
+
+def state_path(state_dir, key):
+    """One file per exact key: a readable prefix plus a digest of the key, so keys that sanitise alike
+    ('dunning:team/a', 'dunning:team_a') never share a file."""
+    return Path(state_dir) / f"{_safe_name(key)[:96]}~{hashlib.sha256(key.encode()).hexdigest()[:16]}.state"
+
+def legacy_state_path(state_dir, key):
+    """Pre-#156 name: the sanitised key alone, shared by every key that sanitises alike."""
+    return Path(state_dir) / (_safe_name(key) + ".state")
+
+def read_state(path):
+    """Stored state, or None when missing or unreadable: a bad file must not stop the alert run."""
+    try:
+        stored = json.loads(path.read_text())
+    except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
+        return None
+    return stored if isinstance(stored, dict) else None
+
 def apply_edges(conditions, state_dir, now):
     """Compare each condition with its stored state; return the events to notify."""
     root = Path(state_dir); root.mkdir(parents=True, exist_ok=True)
     events = []
+    # A legacy file is adopted only by the one key of this run that maps to it. When several do, it held whichever
+    # wrote last, so it goes to none of them. Either way it is removed once read, so it cannot be handed out later.
+    legacy_owners = {}
     for cond in conditions:
-        path = root / (re.sub(r"[^A-Za-z0-9._@-]", "_", cond["key"]) + ".state")
+        legacy_owners.setdefault(legacy_state_path(root, cond["key"]), set()).add(cond["key"])
+    consulted = set()
+    for cond in conditions:
+        path = state_path(root, cond["key"])
         previous = {"state": "ok", "severity": None, "since": None}
+        migrate = False
         if path.exists():
-            try:
-                previous = json.loads(path.read_text())
-            except ValueError:
-                pass
+            previous = read_state(path) or previous
+        else:
+            legacy = legacy_state_path(root, cond["key"])
+            if legacy != path and os.path.exists(legacy):  # os.path.exists: a too-long legacy name is just absent
+                consulted.add(legacy)
+                stored = read_state(legacy) if len(legacy_owners[legacy]) == 1 else None
+                if stored is not None:
+                    previous, migrate = stored, True
         # Level = (state rank, severity): exhausted (bad/P5) after low (bad/P4) is a real escalation.
         rank = {"ok": 0, "warn": 1, "bad": 2}
         level = lambda state, severity: (rank.get(state, 0), 0 if rank.get(state, 0) == 0 else int(str(severity or "P3")[1]))
@@ -357,6 +388,13 @@ def apply_edges(conditions, state_dir, now):
             path.write_text(json.dumps({"state": cond["state"], "severity": cond["severity"], "since": cond["since"]}))
         else:
             cond["since"] = previous.get("since")
+            if migrate:
+                path.write_text(json.dumps({"state": previous.get("state"), "severity": previous.get("severity"), "since": previous.get("since")}))
+    for legacy in consulted:
+        try:
+            legacy.unlink()
+        except OSError as exc:
+            print(f"could not remove legacy alert state {legacy.name}: {exc}", file=sys.stderr)
     return events
 
 NTFY_PRIORITY = {"urgent": 5, "high": 4, "default": 3}

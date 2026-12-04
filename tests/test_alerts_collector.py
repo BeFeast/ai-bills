@@ -162,6 +162,52 @@ class EdgeTests(unittest.TestCase):
             self.assertTrue(all('since' in c for c in report['conditions']))
             self.assertIsNone(next(c['since'] for c in conditions if c['key'] == 'quota:codex:personal@example.invalid'))
 
+    def test_state_files_keep_keys_that_sanitise_alike_apart(self):
+        # Issue #156: 'dunning:team/a' and 'dunning:team_a' used to share dunning_team_a.state.
+        def cond(key, state):
+            return {'key': key, 'state': state, 'severity': 'P4' if state == 'bad' else None, 'title': key, 'message': '', 'value': None}
+        with tempfile.TemporaryDirectory() as directory:
+            first = alerts.apply_edges([cond('dunning:team/a', 'bad'), cond('dunning:team_a', 'ok')], directory, NOW)
+            self.assertEqual([(e['key'], e['kind']) for e in first], [('dunning:team/a', 'raised')])
+            for _ in range(2):
+                self.assertEqual(alerts.apply_edges([cond('dunning:team/a', 'bad'), cond('dunning:team_a', 'ok')], directory, NOW), [])
+            self.assertNotEqual(alerts.state_path(directory, 'dunning:team/a'), alerts.state_path(directory, 'dunning:team_a'))
+
+    def test_legacy_state_moves_to_its_one_key_without_refiring(self):
+        def cond(key, state):
+            return {'key': key, 'state': state, 'severity': 'P4' if state == 'bad' else None, 'title': key, 'message': '', 'value': None}
+        legacy = {'state': 'bad', 'severity': 'P4', 'since': '2026-09-01T00:00:00+00:00'}
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'quota_codex_personal@example.invalid.state').write_text(json.dumps(legacy))
+            conditions = [cond('quota:codex:personal@example.invalid', 'bad')]
+            self.assertEqual(alerts.apply_edges(conditions, directory, NOW), [])
+            self.assertEqual(conditions[0]['since'], legacy['since'])
+            self.assertFalse((Path(directory) / 'quota_codex_personal@example.invalid.state').exists())
+            self.assertEqual(json.loads(alerts.state_path(directory, 'quota:codex:personal@example.invalid').read_text()), legacy)
+            recovered = alerts.apply_edges([cond('quota:codex:personal@example.invalid', 'ok')], directory, NOW)
+            self.assertEqual([(e['key'], e['kind']) for e in recovered], [('quota:codex:personal@example.invalid', 'recovered')])
+
+    def test_ambiguous_legacy_state_goes_to_neither_colliding_key(self):
+        def cond(key, state):
+            return {'key': key, 'state': state, 'severity': 'P4' if state == 'bad' else None, 'title': key, 'message': '', 'value': None}
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'dunning_team_a.state').write_text(json.dumps({'state': 'bad', 'severity': 'P4', 'since': None}))
+            events = alerts.apply_edges([cond('dunning:team/a', 'bad'), cond('dunning:team_a', 'ok')], directory, NOW)
+            # Neither key inherits the shared file: no false 'recovered' for the ok key.
+            self.assertEqual([(e['key'], e['kind']) for e in events], [('dunning:team/a', 'raised')])
+            self.assertFalse((Path(directory) / 'dunning_team_a.state').exists())
+
+    def test_unreadable_legacy_or_current_state_does_not_stop_the_run(self):
+        def cond(key, state):
+            return {'key': key, 'state': state, 'severity': 'P4' if state == 'bad' else None, 'title': key, 'message': '', 'value': None}
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'balance_openrouter.state').write_bytes(b'\xff\xfe not json')
+            (Path(directory) / 'source_payments.state').write_text('[1, 2]')
+            alerts.state_path(directory, 'source:snapshot').write_text('{broken')
+            events = alerts.apply_edges([cond('balance:openrouter', 'bad'), cond('source:payments', 'bad'), cond('source:snapshot', 'bad')], directory, NOW)
+            self.assertEqual(sorted((e['key'], e['kind']) for e in events), [('balance:openrouter', 'raised'), ('source:payments', 'raised'), ('source:snapshot', 'raised')])
+            self.assertEqual(alerts.apply_edges([cond('balance:openrouter', 'bad'), cond('source:payments', 'bad'), cond('source:snapshot', 'bad')], directory, NOW), [])
+
     def test_main_dry_run_never_touches_state_or_notifies(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(alerts, 'notify') as notify, patch.object(alerts, 'utc_now', return_value=NOW):
             snapshot = Path(directory) / 'snapshot.json'; snapshot.write_text(json.dumps(SNAPSHOT))
