@@ -835,5 +835,12 @@ class RoundThirtySixTests(unittest.TestCase):
         self.assertTrue(evidence.is_failure('Billing update', 'Your payment failed. We will retry on Monday.', first=False))
 
 
+class RoundThirtySevenTests(unittest.TestCase):
+    def test_a_cursor_style_failure_is_read(self):
+        self.assertTrue(evidence.is_failure('$37.13 payment to Cursor was unsuccessful', 'Hello.', first=True))
+        self.assertTrue(evidence.is_failure('Billing', 'We were unable to charge your Visa ending in 1234 for your Cursor subscription.', first=False))
+        self.assertFalse(evidence.is_failure('Your payment to Cursor was successful', 'Thanks.', first=True))
+
+
 if __name__ == '__main__':
     unittest.main()

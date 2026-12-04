@@ -34,7 +34,7 @@ import yaml
 # Failure wording, read per sentence; a conditional sentence ('if your payment failed ...') is not a failure.
 # Every phrase names the payment or the charge: 'your download could not be completed' is not a failed payment.
 FAILED = re.compile(r"payment (?:has )?failed|(?:bank|card issuer) (?:has )?(?:rejected|declined) (?:the |your )?payment|payment (?:was |has been )?rejected|payment (?:was )?unsuccessful|unsuccessful payment|payment (?:could not|couldn.t) be (?:processed|completed)|(?:could not|couldn.t) (?:process|complete|collect) (?:your |the )?payment|card (?:could not|couldn.t) be charged|"
-                    r"(?:payment|card|charge) (?:was |has been )?declined|unable to (?:charge (?:your |the )?(?:[\w-]+ )?(?:card|account|payment method)|process (?:your |the )?(?:[\w-]+ )?(?:payment|card|charge))|we were unable to collect", re.I)
+                    r"(?:payment|card|charge) (?:was |has been )?declined|unable to (?:charge\b|process (?:your |the )?(?:[\w-]+ )?(?:payment|card|charge))|payment (?:to|for) [^.!?\n]{1,40}? (?:was |has been |has )?(?:unsuccessful|failed|declined|rejected)|we were unable to collect", re.I)
 # A sentence about a refund or a credit is never a failed payment ('we were unable to process your refund').
 # Only money coming back counts here: "credit limit" or "credit card" in a declined-payment sentence is still a failure.
 NOT_A_CHARGE = re.compile(r"\b(?:refund|payout|withdrawal)s?\b|\b(?:store|account) credit\b|\bcredit note\b|\bcredited\b", re.I)
