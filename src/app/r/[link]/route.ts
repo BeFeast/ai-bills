@@ -33,10 +33,11 @@ const about = (subscription: ProductSubscription) => {
 const dashboard = (request: Request) => new URL('/?view=subscriptions', process.env.AI_BILLS_PUBLIC_ORIGIN || request.url).toString();
 
 /** The card this link belongs to was reserved for sending: a `card_sent` with its nonce and schedule version. */
-const reserved = (events: RenewalEvent[], claims: LinkClaims) => events.some(event => event.kind === 'card_sent' && event.subscriptionId === claims.s
+const reservationIndex = (events: RenewalEvent[], claims: LinkClaims) => events.findIndex(event => event.kind === 'card_sent' && event.subscriptionId === claims.s
   && event.period === claims.p && event.detail.nonce === claims.n && (event.detail.anchor ?? null) === (claims.a ?? null));
-/** The decision this card's nonce was already used for (any of its four buttons), if any. */
-const answered = (events: RenewalEvent[], claims: LinkClaims) => events.find(event => event.kind === 'decision' && event.nonce === claims.n) ?? null;
+// The store reads events in insertion order. A dashboard decision can close a card without using its nonce.
+const answered = (events: RenewalEvent[], claims: LinkClaims, cardIndex: number) =>
+  events.slice(cardIndex + 1).filter(event => event.kind === 'decision' && event.subscriptionId === claims.s && event.period === claims.p).at(-1);
 /** Still before the end of the charge date: checked when the link is opened and again under the lock, right before the insert. */
 const unexpired = (claims: LinkClaims) => claims.e * 1000 > Date.now();
 
@@ -53,12 +54,14 @@ async function linkState(db: Db, claims: LinkClaims) {
   const seen = await store.versions(claims.s);
   const subscription = (await productOverview(loadConfig(), { id: tenant.id, slug: tenant.slug })).subscriptions.find(value => value.id === claims.s);
   const events = await store.read();
-  const used = answered(events, claims);
+  const cardIndex = reservationIndex(events, claims);
+  if (cardIndex < 0) return { state: 'dead' as const };
+  const used = answered(events, claims, cardIndex);
   if (used) return { state: 'used' as const, choice: used.choice };
   // A link for a date that is no longer the subscription's (corrected since the card went out), for a row this tenant does
   // not own, or of a card that was never sent records nothing.
   const ownsConfig = tenant.slug === defaultTenantSlug();
-  if (!subscription?.stableId || !decisionHolds(subscription, claims.p, claims.a, claims.c) || (subscription.origin === 'config' && !ownsConfig) || !reserved(events, claims))
+  if (!subscription?.stableId || !decisionHolds(subscription, claims.p, claims.a, claims.c) || (subscription.origin === 'config' && !ownsConfig))
     return { state: 'dead' as const };
   return { state: 'open' as const, store, seen, subscription, ownsConfig };
 }
@@ -98,7 +101,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ lin
         detail: { anchor: claims.a ?? null, ...decisionTargets(config, claims.s, claims.c, { ownsConfig: state.ownsConfig }) } },
       // Expiry again under the lock: a tap that arrived before the end of the charge date but waited for the lock past
       // it records nothing (the default Keep may already stand for that date).
-      (events, now) => unexpired(claims) && sameVersions(state.seen, now) && reserved(events, claims));
+      (events, now) => {
+        const cardIndex = reservationIndex(events, claims);
+        return cardIndex >= 0 && !answered(events, claims, cardIndex) && unexpired(claims) && sameVersions(state.seen, now);
+      });
     recorded = result.event;
   } catch { recorded = null; }
   // A null insert is a used nonce: the card was already answered (from this button or another one).

@@ -2,7 +2,7 @@ import { loadConfig, type AppConfig } from './config';
 import { defaultTenantSlug } from './db';
 import { currentMonth, journalRecordsFromRows, safePaymentMethod, type FinancialRecord } from './accounting';
 import { BILLABLE_STATUSES, SUBSCRIPTION_BILLING_FIELDS, chargedWhileCancelled, evidenceCharges, chargesFromOneSource, parseEvidence, paymentFailure, type UnknownCharge, SUBSCRIPTION_CATEGORIES, SUBSCRIPTION_KINDS, chargesBySubscription, deriveRenewal, lastCharge, localDate, monthToDate, priceConditions, scheduleAnchor, type LastCharge, type Renewal, type SubscriptionCategory, type SubscriptionCondition, type SubscriptionKind } from './renewals';
-import { readSubscriptionOverrides, type SubscriptionOverride } from './subscription-overrides';
+import { overrideScheduleVersion, readSubscriptionOverrides, type SubscriptionOverride } from './subscription-overrides';
 import { journalStoreFor, overridesStoreFor, readSnapshot, type Scope } from './storage';
 import { credentialSafeName } from './redact';
 
@@ -174,13 +174,15 @@ const safeOverride = (override: SubscriptionOverride): SubscriptionOverride => {
 /** Product projection: subscriptions are commercial plans, never credential rows. */
 /** `charges` are the tenant's journal records (other kinds are ignored); `today` is the tenant-local date the renewals are judged against. */
 export type RenewalInput = { charges?: FinancialRecord[]; today?: string };
-/** Fields that define what renews and when: an edit of any of them is a new schedule version for decisions. */
-const SCHEDULE_FIELDS = ['renewsAt', 'endsAt', 'period', 'amount', 'currency'] as const;
 /** `configAccounts`: resolve account keys through the instance configuration's accounts (its emails). Only the tenant
  * that owns the configuration (the default tenant) may: another tenant's snapshot can name a colliding key.
  * `configSubscriptions`: include the instance configuration's subscriptions (their billing accounts, prices, cards). The
  * same rule: they are the default tenant's rows, never shown to another tenant nor displacing its own rows. */
 export type OverviewOptions = { configAccounts?: boolean; configSubscriptions?: boolean };
+function savedScheduleVersion(override: SubscriptionOverride, inventoryVersion: string | null | undefined) {
+  const version = overrideScheduleVersion(override);
+  return version === null ? inventoryVersion : `${version}|${inventoryVersion ?? ''}`;
+}
 export function buildProductOverview(config: AppConfig, input: unknown, month = currentMonth(config.server.timezone), overrides: Record<string, SubscriptionOverride> = {}, features: ProductOverview['features'] = { routing: routingConfigured() }, renewals: RenewalInput = {}, options: OverviewOptions = {}): ProductOverview {
   const snapshot = row(input);
   const configured = options.configSubscriptions === false ? [] : config.subscriptions ?? [];
@@ -195,7 +197,7 @@ export function buildProductOverview(config: AppConfig, input: unknown, month = 
   const subscriptions = [...authoritative, ...rows(snapshot.providers).filter(value => !coveredProviders.has(key(text(value.provider))) && (text(value.billing).toLowerCase().includes('subscription') || text(value.status) === 'cancelled')).map(legacyProvider)];
   const unique = [...new Map(subscriptions.map(value => [value.id, value])).values()].map(value => overrides[value.id] ? { ...value, ...safeOverride(value.stableId ? overrides[value.id] : withoutRenewalFields(overrides[value.id])), stableId: value.stableId,
     // Both versions count: an edit of the date and a later inventory change of the period are each a new schedule.
-    scheduleVersion: `${SCHEDULE_FIELDS.some(field => field in overrides[value.id]) ? overrides[value.id].updatedAt : ''}|${value.scheduleVersion ?? ''}`,
+    scheduleVersion: savedScheduleVersion(overrides[value.id], value.scheduleVersion),
     costEvidence: overrides[value.id].costEvidence ?? value.costEvidence, sourceNote: `${value.sourceNote} Manual update saved ${overrides[value.id].updatedAt}.`, observedAt: overrides[value.id].updatedAt } : value);
   const accountEmails = new Map(options.configAccounts === false ? [] : (config.accounts ?? []).map(account => [account.key, account.email?.trim()]));
   for (const value of unique) {

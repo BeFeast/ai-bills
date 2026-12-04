@@ -104,21 +104,24 @@ export function deriveRenewal(plan: Plan, charges: FinancialRecord[], today: str
   const none: Renewal = { state: 'none', nextRenewsAt: null, derived: false, unconfirmedSince: null, confirmedBy: [] };
   if (plan.kind !== 'subscription' || !BILLABLE_STATUSES.has(plan.status) || !plan.renewsAt) return none;
   const recorded = plan.renewsAt.slice(0, 10);
-  if (recorded >= today) return { ...none, state: 'scheduled', nextRenewsAt: recorded };
+  if (recorded > today) return { ...none, state: 'scheduled', nextRenewsAt: recorded };
   // A charge dated after today is not evidence yet (a typo or a pending posting).
   const unused = charges.filter(charge => charge.amount > 0 && charge.date <= today);
   const near = (due: string) => unused.map((charge, index) => ({ index, gap: Math.abs(daysBetween(due, charge.date)) })).filter(entry => entry.gap <= CHARGE_MATCH_DAYS).sort((a, b) => a.gap - b.gap)[0];
   if (plan.period === 'unknown') {
     // Without a period no next date exists; without a charge the passed date is still unconfirmed.
     const match = near(recorded);
-    return match ? { ...none, state: 'period_unknown', nextRenewsAt: recorded, confirmedBy: [unused[match.index].id] } : { ...none, state: 'not_confirmed', nextRenewsAt: recorded, unconfirmedSince: recorded };
+    if (match) return { ...none, state: 'period_unknown', nextRenewsAt: recorded, confirmedBy: [unused[match.index].id] };
+    return recorded === today ? { ...none, state: 'scheduled', nextRenewsAt: recorded }
+      : { ...none, state: 'not_confirmed', nextRenewsAt: recorded, unconfirmedSince: recorded };
   }
   const confirmedBy: string[] = [];
   for (let step = 0; step < MAX_PERIODS; step++) {
     const due = addPeriods(recorded, plan.period, step);
-    if (due >= today) return { state: 'scheduled', nextRenewsAt: due, derived: step > 0, unconfirmedSince: null, confirmedBy };
+    if (due > today) return { state: 'scheduled', nextRenewsAt: due, derived: step > 0, unconfirmedSince: null, confirmedBy };
     // The closest unused charge confirms this date; each charge confirms one renewal at most.
     const match = near(due);
+    if (!match && due === today) return { state: 'scheduled', nextRenewsAt: due, derived: step > 0, unconfirmedSince: null, confirmedBy };
     if (!match) return { state: 'not_confirmed', nextRenewsAt: due, derived: step > 0, unconfirmedSince: due, confirmedBy };
     confirmedBy.push(unused[match.index].id); unused.splice(match.index, 1);
   }

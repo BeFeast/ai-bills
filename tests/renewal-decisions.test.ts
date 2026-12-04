@@ -43,7 +43,7 @@ const event = (value: Partial<RenewalEvent>): RenewalEvent => {
   return ['decision', 'card_sent', 'card_delivered', 'reminder_sent', 'reminder_delivered'].includes(base.kind) && !('anchor' in base.detail) ? { ...base, detail: { ...base.detail, anchor: ANCHORS[base.subscriptionId] } } : base;
 };
 
-describe('signed one-tap links', () => {
+describe('signed links', () => {
   const claims = { v: 1 as const, t: 'tenant', s: 'pro-a', p: '2026-12-07', c: 'cancel' as const, n: 'nonce-nonce-nonce-1', e: linkExpiry('2026-12-07', 'Asia/Jerusalem') };
   it('verify the signed claims until the end of the charge date in the tenant timezone', () => {
     const token = signLink(claims, SECRET);
@@ -212,7 +212,7 @@ describe('renewal_events in the database', () => {
   });
 });
 
-describe('one-tap link route', () => {
+describe('confirmation link route', () => {
   it('records on POST only, once, and sends used or forged links to the dashboard', async () => {
     process.env.AI_BILLS_DECISION_SECRET = SECRET; process.env.AI_BILLS_PUBLIC_ORIGIN = 'https://zecori.example';
     const { resetConfigCache } = await import('../src/lib/config');
@@ -629,7 +629,7 @@ describe('review round 9', () => {
     expect(decisionTargets(loadConfig(), 'pro-a', 'downgrade', { ownsConfig: false, requestedPlan: 'Free' })).toEqual({ targetPlan: 'Free' });
     const tenant = await ensureTenant(db, 'round9-other-tenant'); await snapshotFor(tenant.id, { subscriptions: [row] });
     const store = dbDecisionStore(db, tenant.id);
-    // One-tap link of another tenant.
+    // Confirmation link of another tenant.
     await store.add({ subscriptionId: 'pro-a', period: '2099-01-07', kind: 'card_sent', choice: null, source: 'collector', actor: 'collector', nonce: null, detail: { nonce: 'nonce-round9-move-0001', anchor: anchor() } });
     const token = signLink({ v: 1, t: tenant.id, s: 'pro-a', p: '2099-01-07', c: 'move', n: 'nonce-round9-move-0001', e: linkExpiry('2099-01-07'), a: anchor() }, SECRET);
     const route = await import('../src/app/r/[link]/route');
@@ -750,6 +750,115 @@ describe('review round 9', () => {
     // Expired, or cancelled with an end before the Move's date: nothing holds.
     expect(decisionHolds(build({ ...base, status: 'expired' }, '2026-12-08').subscriptions[0], '2026-12-07', decided, 'move')).toBe(false);
     expect(decisionHolds(build({ ...base, status: 'cancelled', ends_at: '2026-12-01' }, '2026-12-08').subscriptions[0], '2026-12-07', decided, 'move')).toBe(false);
+  });
+
+  it('keeps an accepted Move after the dashboard saves Cancelled with unchanged billing fields', async () => {
+    await env();
+    const tenant = await ensureTenant(db, 'dashboard-cancelled-move');
+    await snapshotFor(tenant.id, { subscriptions: [row] });
+    current.tenant = { id: tenant.id, slug: tenant.slug, role: 'owner', userId: 'user', email: null, access: 'session' };
+    const dashboard = await import('../src/app/api/renewals/route');
+    const overviewRoute = await import('../src/app/api/overview/route');
+    const save = (changes: Record<string, unknown>) => overviewRoute.PATCH(new Request('https://zecori.example/api/overview', {
+      method: 'PATCH', body: JSON.stringify({ id: 'pro-a', amount: 200, currency: 'USD', period: 'month', renewsAt: row.renews_at, endsAt: row.renews_at, status: 'cancelled', ...changes }),
+    }));
+    const decision = await dashboard.POST(new Request('https://zecori.example/api/renewals', {
+      method: 'POST', body: JSON.stringify({ subscriptionId: 'pro-a', period: row.renews_at, choice: 'move', anchor: anchor() }),
+    }));
+    expect(decision.status).toBe(200);
+
+    const saved = await save({});
+    expect(saved.status).toBe(200);
+    const data = await saved.json();
+    const events = await dbDecisionStore(db, tenant.id).read();
+    expect(data.decisions['pro-a'][0]).toMatchObject({ choice: 'move', stale: false });
+    expect(plan(data, events, '2099-01-08', link).actions.map(action => [action.choice, action.periodEnded])).toEqual([['move', true]]);
+
+    const changed = await save({ amount: 201 });
+    expect(changed.status).toBe(200);
+    expect((await changed.json()).decisions['pro-a'][0]).toMatchObject({ choice: 'move', stale: true });
+  });
+
+  it('closes a Telegram Confirm page when the dashboard records Keep before the locked write', async () => {
+    await env();
+    const tenant = await ensureTenant(db, 'dashboard-answers-card');
+    await snapshotFor(tenant.id, { subscriptions: [row] });
+    current.tenant = { id: tenant.id, slug: tenant.slug, role: 'owner', userId: 'user', email: null, access: 'session' };
+    const decisions = await import('../src/lib/decisions');
+    const store = decisions.dbDecisionStore(db, tenant.id);
+    const nonce = 'nonce-dashboard-keep-01';
+    await store.add({ subscriptionId: 'pro-a', period: row.renews_at, kind: 'card_sent', choice: null, source: 'collector', actor: 'collector', nonce: null, detail: { nonce, anchor: anchor() } });
+    const token = signLink({ v: 1, t: tenant.id, s: 'pro-a', p: row.renews_at, c: 'cancel', n: nonce, e: linkExpiry(row.renews_at), a: anchor() }, SECRET);
+    const route = await import('../src/app/r/[link]/route');
+    const url = `https://zecori.example/r/${token}`;
+    const params = { params: Promise.resolve({ link: token }) };
+    const get = async () => (await route.GET(new Request(url), params)).text();
+    expect(await get()).toContain('Confirm Cancel');
+
+    const dashboard = await import('../src/app/api/renewals/route');
+    let dashboardStatus: number | undefined;
+    const interleave = vi.spyOn(decisions, 'dbDecisionStore').mockReturnValueOnce({
+      ...store,
+      async addChecked(event, check) {
+        const response = await dashboard.POST(new Request('https://zecori.example/api/renewals', {
+          method: 'POST', body: JSON.stringify({ subscriptionId: 'pro-a', period: row.renews_at, choice: 'keep', anchor: anchor() }),
+        }));
+        dashboardStatus = response.status;
+        return store.addChecked(event, check);
+      },
+    });
+    try {
+      const posted = await route.POST(new Request(url, { method: 'POST' }), params);
+      expect(dashboardStatus).toBe(200);
+      expect(posted.status).toBe(303);
+    } finally { interleave.mockRestore(); }
+
+    expect(await get()).toContain('Already answered');
+    expect(await get()).not.toContain('Confirm Cancel');
+    expect((await store.read()).filter(event => event.kind === 'decision').map(event => [event.choice, event.source, event.nonce]))
+      .toEqual([['keep', 'dashboard', null]]);
+  });
+
+  it('keeps an unfinished Move when the next period receives an automatic Keep', () => {
+    const first = '2026-12-07';
+    const next = '2027-01-07';
+    const today = '2027-01-08';
+    const data = build({ ...row, renews_at: first }, today, [charge('pro-a', 'first', first)]);
+    const move = event({ period: first, choice: 'move', source: 'dashboard' });
+    const nextCard = event({ period: next, kind: 'card_sent' });
+    const result = plan(data, [move, nextCard], today, link);
+    expect(result.defaults.map(item => [item.period, item.source, item.choice])).toEqual([[next, 'default', 'keep']]);
+    expect(result.actions.map(action => action.decisionId)).toEqual([move.id]);
+    expect(result.lapsed).toEqual([]);
+    const savedDefault = event(result.defaults[0]);
+    expect(plan(data, [move, nextCard, savedDefault], today, link).actions.map(action => action.decisionId)).toEqual([move.id]);
+  });
+
+  it.each(['cancel', 'downgrade'] as const)('marks %s as missed and refuses execution on the charge day', async choice => {
+    await env();
+    const { localDate, addPeriods } = await import('../src/lib/renewals');
+    const { productOverview } = await import('../src/lib/overview');
+    const { loadConfig } = await import('../src/lib/config');
+    const { dbJournalStore } = await import('../src/lib/storage');
+    const due = localDate(loadConfig().server.timezone);
+    const tenant = await ensureTenant(db, `charge-day-${choice}`);
+    await snapshotFor(tenant.id, { subscriptions: [{ ...row, renews_at: due }] });
+    ingest(tenant);
+    const store = dbDecisionStore(db, tenant.id);
+    const before = (await productOverview(loadConfig(), tenant)).subscriptions.find(value => value.id === 'pro-a')!;
+    const decision = await store.add({ subscriptionId: 'pro-a', period: due, kind: 'decision', choice, source: 'dashboard', actor: 'user', nonce: null, detail: { anchor: anchorOf(before) } });
+    const paid = charge('pro-a', 'charge-day', due, 200);
+    await dbJournalStore(db, tenant.id).add([{ recordId: paid.id, record: paid, observedAt: new Date() }]);
+
+    const data = await productOverview(loadConfig(), tenant);
+    expect(data.subscriptions.find(value => value.id === 'pro-a')?.renewal).toMatchObject({
+      nextRenewsAt: addPeriods(due, 'month', 1), confirmedBy: [paid.id],
+    });
+    const result = plan(data, await store.read(), due, link);
+    expect(result.actions).toEqual([]);
+    expect(result.lapsed).toMatchObject([{ decisionId: decision!.id, choice, lapse: 'missed' }]);
+    const started = await post({ kind: 'execution', period: due, detail: { decisionId: decision!.id, state: 'started', anchor: anchorOf(before) } });
+    expect(started.status).toBe(409);
   });
 
   it('a: the Confirm page names the provider, plan and price, never an account email', async () => {

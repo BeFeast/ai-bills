@@ -8,7 +8,7 @@ import { BILLABLE_STATUSES, addPeriods, scheduleAnchor } from './renewals';
 
 /**
  * Renewal decision loop (Renewals PR 3). Five days before a charge (`decisionDays`), one Telegram card per subscription
- * with one-tap signed links Keep / Downgrade / Cancel / Move; a reminder one day before; Keep by default once the charge
+ * with signed links that open a Confirm page for Keep / Downgrade / Cancel / Move; a reminder one day before; Keep by default once the charge
  * date passes unanswered. Zecori records the decision; the collector-side executor acts on it (a task for an agent for
  * Cancel/Downgrade, `launch pools --disable` at the period end for Move). Nothing here touches a provider.
  *
@@ -26,7 +26,7 @@ export class DecisionInputError extends Error {}
 
 // ---------------------------------------------------------------- signed links
 
-/** A one-tap link: tenant, subscription, period and choice, a nonce shared by the card's four buttons, and an expiry. */
+/** A signed link: tenant, subscription, period and choice, a nonce shared by the card's four buttons, and an expiry. */
 /** `a` is the subscription's schedule version (`anchorOf`) when the card went out: a link stops working once it changed. */
 export type LinkClaims = { v: 1; t: string; s: string; p: string; c: Choice; n: string; e: number; a?: string };
 const b64 = (value: Buffer | string) => Buffer.from(value).toString('base64url');
@@ -188,13 +188,16 @@ export type Lapse = 'missed' | 'superseded';
 export function decisionLapse(events: RenewalEvent[], subscription: ProductSubscription | undefined, decision: Pick<RenewalEvent, 'subscriptionId' | 'period' | 'choice'>): Lapse | null {
   if ((decision.choice === 'cancel' || decision.choice === 'downgrade') && charged(subscription, decision.period)) return 'missed';
   const later = new Set(events.filter(event => event.kind === 'decision' && event.subscriptionId === decision.subscriptionId && event.period > decision.period).map(event => event.period));
-  for (const period of later) if (decisionInForce(events, subscription, decision.subscriptionId, period)) return 'superseded';
+  for (const period of later) {
+    const next = decisionInForce(events, subscription, decision.subscriptionId, period);
+    if (next?.source === 'link' || next?.source === 'dashboard') return 'superseded';
+  }
   return null;
 }
 /** The charge of `period` was confirmed: the derived renewal is past it (only a matching charge moves it past a date). */
 function charged(subscription: ProductSubscription | undefined, period: string): boolean {
   const renewal = subscription?.renewal;
-  return Boolean(renewal && renewal.state !== 'none' && renewal.confirmedBy.length && renewal.nextRenewsAt && period < renewal.nextRenewsAt);
+  return Boolean(renewal && renewal.state !== 'none' && renewal.confirmedBy.length && renewal.nextRenewsAt && (period < renewal.nextRenewsAt || (renewal.state === 'period_unknown' && period === renewal.nextRenewsAt)));
 }
 
 /** The text of a card. API-equivalent value is shown on its own line and is never added to the price. */

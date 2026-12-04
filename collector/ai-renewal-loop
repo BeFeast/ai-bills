@@ -4,7 +4,7 @@
 1. POST {AI_BILLS_RENEWAL_URL}/api/renewals/plan with the tenant's ingest token: Zecori records default Keeps and
    answers the cards and reminders due, cards to acknowledge and decisions to execute.
 2. Sends each card to Telegram (sendMessage only, never getUpdates: the bot's updates belong to another consumer)
-   with four URL buttons, the signed one-tap links. Reserves card_sent / reminder_sent before sending and reports
+   with four URL buttons, signed links that open a Confirm page (two taps). Reserves card_sent / reminder_sent before sending and reports
    card_delivered / reminder_delivered with the message ref after (through a local spool, AI_BILLS_RENEWAL_SPOOL).
    Sending an undelivered message again is reserved too (`resend`, attempt n): of two passes only one sends it.
    Telegram has no idempotency key, so a send that may have reached it (a timeout or a dropped connection after the
@@ -49,6 +49,10 @@ class RateLimited(Exception):
     """Telegram asked to slow down: stop this pass, the next one continues."""
 
 
+class TelegramRefused(RuntimeError):
+    """Telegram explicitly refused the request, or no connection opened."""
+
+
 class DeliveryUnknown(Exception):
     """The request may have reached Telegram (a timeout or a dropped connection after it went out): sending it again
     could make a second message."""
@@ -61,13 +65,18 @@ def telegram_json(url, body, opener=None):
     try:
         return http_json(url, body, opener=opener)
     except urllib.error.HTTPError as error:
+        if not 400 <= error.code < 500:
+            raise DeliveryUnknown() from None
         try:
-            return json.loads(error.read().decode() or '{}')
-        except ValueError:
-            return {'ok': False, 'error_code': error.code}
+            answer = json.load(error)
+        except Exception:
+            raise DeliveryUnknown() from None
+        if not isinstance(answer, dict) or answer.get('ok') is not False or answer.get('error_code') != error.code:
+            raise DeliveryUnknown() from None
+        return answer
     except urllib.error.URLError as error:
         if isinstance(error.reason, (ConnectionRefusedError, socket.gaierror)):
-            raise RuntimeError('Telegram unreachable') from None
+            raise TelegramRefused('Telegram unreachable') from None
         raise DeliveryUnknown() from None
     except Exception:
         raise DeliveryUnknown() from None
@@ -169,8 +178,11 @@ class Telegram:
         answer = self.request(self.base + '/sendMessage', {'chat_id': self.chat_id, 'text': text, 'reply_markup': {'inline_keyboard': keyboard}, 'disable_web_page_preview': True})
         if answer.get('error_code') == 429:
             raise RateLimited()
-        if not answer.get('ok'):
-            raise RuntimeError('Telegram refused the card')
+        if answer.get('ok') is not True:
+            code = answer.get('error_code')
+            if answer.get('ok') is False and isinstance(code, int) and 400 <= code < 500:
+                raise TelegramRefused('Telegram refused the card')
+            raise DeliveryUnknown()
         return {'chat_id': self.chat_id, 'message_id': answer['result']['message_id']}
 
     def acknowledge(self, ref, text):
@@ -262,11 +274,11 @@ def run_pass(zecori, telegram, task_cmd, dry_run=False, run=subprocess.run, log=
                 ref = telegram.send(card_text(card), card['buttons'])
             except RateLimited:
                 spool.remove(unknown); raise
-            except DeliveryUnknown:
+            except TelegramRefused:
+                spool.remove(unknown); log(f"card not sent: {card['subscriptionId']}"); continue
+            except Exception:
                 # It may have arrived: never sent again automatically (see the module note).
                 log(f"card delivery unknown: {card['subscriptionId']}"); spool.post(zecori, unknown); continue
-            except Exception:
-                spool.remove(unknown); log(f"card not sent: {card['subscriptionId']}"); continue
             spool.remove(unknown)
             spool.report(zecori, deliver, card['subscriptionId'], card['period'], {**ref, **version})
             done['cards'] += 1

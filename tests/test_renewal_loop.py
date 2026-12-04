@@ -35,7 +35,7 @@ class FakeTelegram:
 
     def send(self, text, buttons):
         if self.fail:
-            raise RuntimeError('down')
+            raise loop.TelegramRefused('down')
         self.sent.append((text, buttons)); return {'chat_id': '1', 'message_id': len(self.sent)}
 
     def acknowledge(self, ref, text):
@@ -316,6 +316,32 @@ class ReviewRoundNineTests(unittest.TestCase):
             loop.http_json = original
         self.assertEqual(zecori.events, [('card_sent', 'pro-a', '2026-12-07', {'nonce': 'nonce-nonce-nonce-1', 'anchor': '2026-12-07@v1'}),
                                          ('card_delivered', 'pro-a', '2026-12-07', {'unknown': True, 'anchor': '2026-12-07@v1'})])
+        self.assertEqual(spool.load(), [])
+
+    def test_a_gateway_502_after_acceptance_is_reported_unknown_and_never_resent(self):
+        import io, urllib.error
+        from unittest.mock import patch
+
+        accepted = []
+        def gateway_error(url, body=None, token=None, opener=None):
+            accepted.append(body)
+            raise urllib.error.HTTPError(url, 502, 'Bad Gateway', {}, io.BytesIO(b'{"ok":false,"error_code":502}'))
+
+        class DeliveryAwareZecori(FakeZecori):
+            def plan(self, dry_run=False):
+                if any(event[0] == 'card_delivered' for event in self.events):
+                    return {'cards': []}
+                return super().plan(dry_run)
+
+        zecori = DeliveryAwareZecori({'cards': [CARD]})
+        spool = loop.Spool(None)
+        with patch.object(loop, 'http_json', gateway_error):
+            telegram = loop.Telegram('TOKEN', '1')
+            loop.run_pass(zecori, telegram, '', spool=spool, log=lambda _: None)
+            zecori.answer = {'cards': [{**CARD, 'resend': True, 'attempt': 1}]}
+            loop.run_pass(zecori, telegram, '', spool=spool, log=lambda _: None)
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(zecori.events[-1], ('card_delivered', 'pro-a', '2026-12-07', {'unknown': True, 'anchor': CARD['anchor']}))
         self.assertEqual(spool.load(), [])
 
     def test_a_send_that_never_left_is_retried_later(self):
