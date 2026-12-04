@@ -13,6 +13,8 @@ import { ZecoriMark } from './Brand';
 import { fmtMoney, fmtTokens, fmtDate } from './format';
 import { ProviderIcon } from './ProviderIcon';
 import { AccountBrowserAccess } from './AccountBrowserAccess';
+import { RenewalHistory } from './RenewalHistory';
+import type { HistoryEntry } from '@/lib/decisions';
 import type { RegistryAccount } from '@/lib/accounts';
 import { planDrift } from '@/lib/plans';
 import { Button, ButtonLink, Card, Cell, Dialog, Input, Notice, Panel, Pill, Progress, Select, StatTile, Table, TileGrid, type Column } from './ui';
@@ -45,6 +47,8 @@ export function formDiffers(form: SubscriptionDraft, s: ProductSubscription) {
 const nextDate = (s: ProductSubscription) => s.renewal?.nextRenewsAt ?? s.renewsAt;
 const statusOptions = [{ value: 'active', label: 'Active' }, { value: 'past_due', label: 'Past due (payment failed)' }, { value: 'cancelled', label: 'Cancelled' }, { value: 'expired', label: 'Expired' }, { value: 'unknown', label: 'Unknown' }];
 const moneyList = (rows: { currency: string; amount: number }[]) => rows.map(row => money(row.amount, row.currency)).join(' + ');
+/** The stable address of a subscription's renewal history: the Subscriptions view with `sub` set. */
+export const historyHref = (subscriptionId: string) => `?${new URLSearchParams({ view: 'subscriptions', sub: subscriptionId }).toString()}`;
 const money = (amount: number | null, currency = 'USD') => amount === null ? 'Price not recorded' : new Intl.NumberFormat('en', { style: 'currency', currency }).format(amount);
 function date(value: string | null) { return value && Number.isFinite(Date.parse(value)) ? new Date(value.length === 10 ? `${value}T12:00:00Z` : value).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Jerusalem' }) : null; }
 /** Client ids are free-form; map the known CLIs onto a provider mark, a display name and a share-bar colour. */
@@ -104,7 +108,9 @@ const subscriptionColumns: Column<'sub' | 'plan' | 'cost' | 'renew' | 'access'>[
   { key: 'sub', label: 'Subscription / account' }, { key: 'plan', label: 'Plan' }, { key: 'cost', label: 'Cost' }, { key: 'renew', label: 'Renewal or expiry' }, { key: 'access', label: 'Access' },
 ];
 
-export function ProductOverviewPanel({ data, accounts, registry = [], view, onView, onUpdated, error, now = Date.now(), guardNotes }: { data: ProductOverview | null; accounts: ProviderUsage[]; registry?: RegistryAccount[]; view: View; onView: (view: View) => void; onUpdated?: () => void | Promise<void>; error?: string; now?: number; guardNotes?: Record<string, string[]> }) {
+export function ProductOverviewPanel({ data, accounts, registry = [], view, onView, onUpdated, error, now = Date.now(), guardNotes, historyFor = null, onHistory, initialHistory }: { data: ProductOverview | null; accounts: ProviderUsage[]; registry?: RegistryAccount[]; view: View; onView: (view: View) => void; onUpdated?: () => void | Promise<void>; error?: string; now?: number; guardNotes?: Record<string, string[]>;
+  /** The subscription whose renewal history is open (`?sub=<id>` on the Subscriptions view), and how to open or close it. */
+  historyFor?: string | null; onHistory?: (subscriptionId: string | null) => void; initialHistory?: HistoryEntry[] }) {
   const readOnly = useDashboardReadOnly();
   const [draft, setDraft] = useState<SubscriptionDraft | null>(null);
   const [saving, setSaving] = useState(false);
@@ -183,7 +189,7 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
         return <Cell main={<span className="tabular">{money(s.amount, s.currency)}{change ? <> <Pill tone="warn" title={`Charged ${money(change.chargeAmount, change.currency)} on ${date(change.chargeDate)}; recorded price ${money(change.expectedAmount, change.currency)}`}>price {change.changePercent > 0 ? '+' : ''}{change.changePercent}%</Pill></> : null}</span>} sub={sub || null} />;
       }
       case 'renew': return renewalCell(s);
-      case 'access': return <AccountBrowserAccess subscription={s}>{s.cancelUrl && !readOnly && view === 'subscriptions' ? <ButtonLink variant="ghost" size="sm" href={s.cancelUrl} target="_blank" rel="noreferrer" aria-label={`Cancel page for ${s.label}`}>Cancel page ↗</ButtonLink> : null}{!readOnly && view === 'subscriptions' ? <Button variant="ghost" size="sm" aria-label={`Edit ${s.label} subscription`} onClick={() => editSubscription(s)}>Edit</Button> : null}</AccountBrowserAccess>;
+      case 'access': return <AccountBrowserAccess subscription={s}>{s.cancelUrl && !readOnly && view === 'subscriptions' ? <ButtonLink variant="ghost" size="sm" href={s.cancelUrl} target="_blank" rel="noreferrer" aria-label={`Cancel page for ${s.label}`}>Cancel page ↗</ButtonLink> : null}{!readOnly && view === 'subscriptions' ? <Button variant="ghost" size="sm" aria-label={`Edit ${s.label} subscription`} onClick={() => editSubscription(s)}>Edit</Button> : null}{view === 'subscriptions' && onHistory ? <ButtonLink variant="ghost" size="sm" href={historyHref(s.id)} aria-label={`Renewal history of ${s.label}`} onClick={event => { if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return; event.preventDefault(); onHistory(s.id); }}>History</ButtonLink> : null}</AccountBrowserAccess>;
     }
   }
 
@@ -256,6 +262,7 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
       <StatTile label="Next renewal / expiry" value={upcoming[0] ? date(nextDate(upcoming[0]) || upcoming[0].endsAt) : 'Dates need checking'} note={upcoming[0] ? `${upcoming[0].provider} · ${upcoming[0].label}` : 'Open billing beside each plan'} onClick={() => onView('subscriptions')} />
     </TileGrid> : null}
 
+    {view === 'subscriptions' && historyFor && onHistory ? <RenewalHistory subscriptionId={historyFor} subscription={data.subscriptions.find(s => s.id === historyFor)} onClose={() => onHistory(null)} initial={initialHistory} /> : null}
     {view === 'overview' || view === 'subscriptions' ? <Card id="subscriptions" title="Subscriptions" subtitle="What you pay, when it renews, and where to manage it." actions={view === 'overview' ? <Button variant="secondary" size="sm" onClick={() => onView('subscriptions')}>All plans →</Button> : null}>
       <Table className="subs-table" columns={subscriptionColumns} rows={shownSubscriptions} rowKey={s => s.id} renderCell={subscriptionCell} empty="No subscriptions recorded yet." />
       {view === 'overview' && subscriptions.length > 4 ? <p style={{ marginTop: 12 }}><button type="button" className="text-link" onClick={() => onView('subscriptions')}>Show all {subscriptions.length} plan entries →</button></p> : null}
@@ -402,7 +409,8 @@ export function ProductOverviewPanel({ data, accounts, registry = [], view, onVi
           // Decision history, kept whole (append-only): a decision about an earlier date stays listed after the date moved.
           const history = (data?.decisions?.[draft.id] ?? []).slice(-6).reverse();
           return history.length ? <div className="stack stack--tight" style={{ marginTop: 12 }}><p className="t-small">Decision history</p><ul className="t-small">{history.map(item =>
-            <li key={`${item.period}-${item.at}`}>{date(item.period)}: {choiceLabel[item.choice]} {sourceLabel[item.source] ?? ''}{item.executed ? ` · ${item.executed.replace(/_/g, ' ')}` : ''}{item.stale ? ' · outdated (the subscription was edited since)' : ''}{item.lapse ? ` · ${lapseNote(item)}` : ''}</li>)}</ul></div> : null;
+            <li key={`${item.period}-${item.at}`}>{date(item.period)}: {choiceLabel[item.choice]} {sourceLabel[item.source] ?? ''}{item.executed ? ` · ${item.executed.replace(/_/g, ' ')}` : ''}{item.stale ? ' · outdated (the subscription was edited since)' : ''}{item.lapse ? ` · ${lapseNote(item)}` : ''}</li>)}</ul>
+            {onHistory ? <div><button type="button" className="text-link" onClick={() => { const id = draft.id; setDraft(null); onHistory(id); }}>Full renewal history →</button></div> : null}</div> : null;
         })()}
         {saveError ? <p role="alert" className="bf-hint bf-hint--error" style={{ marginTop: 10 }}>{saveError}</p> : null}
         <div className="bf-dialog__footer"><Button variant="secondary" disabled={saving} onClick={() => setDraft(null)}>Cancel</Button><Button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save subscription'}</Button></div>
