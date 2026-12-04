@@ -34,7 +34,9 @@ import yaml
 # Failure wording, read per sentence; a conditional sentence ('if your payment failed ...') is not a failure.
 # Every phrase names the payment or the charge: 'your download could not be completed' is not a failed payment.
 FAILED = re.compile(r"payment (?:has )?failed|(?:bank|card issuer) (?:has )?(?:rejected|declined) (?:the |your )?payment|payment (?:was |has been )?rejected|payment (?:was )?unsuccessful|unsuccessful payment|payment (?:could not|couldn.t) be (?:processed|completed)|(?:could not|couldn.t) (?:process|complete|collect) (?:your |the )?payment|card (?:could not|couldn.t) be charged|"
-                    r"(?:payment|card|charge) (?:was |has been )?declined|unable to (?:charge|process)|we were unable to collect", re.I)
+                    r"(?:payment|card|charge) (?:was |has been )?declined|unable to (?:charge (?:your |the )?(?:card|account|payment method)|process (?:your |the )?(?:payment|card|charge))|we were unable to collect", re.I)
+# A sentence about a refund or a credit is never a failed payment ('we were unable to process your refund').
+NOT_A_CHARGE = re.compile(r"\b(?:refund|credit|payout|withdrawal)s?\b", re.I)
 CONDITIONAL = re.compile(r"\b(?:if|in case|should)\b", re.I)
 # A paid row needs an explicit success phrase; an invoice that is merely due is not a payment.
 SYMBOLS = {'$': 'USD', '₪': 'ILS', '€': 'EUR', '£': 'GBP', '¥': 'JPY'}
@@ -120,15 +122,17 @@ def parse_amount(raw, decimal=None):
 def stated_failure(sentence):
     """A failure phrase that is stated, not hypothetical: no 'if / in case / should' before it in its sentence."""
     found = FAILED.search(sentence)
-    return bool(found) and not CONDITIONAL.search(sentence[:found.start()])
+    return bool(found) and not CONDITIONAL.search(sentence[:found.start()]) and not NOT_A_CHARGE.search(sentence)
 
 
-QUOTE_START = re.compile(r'^\s*(?:On\b.{0,200}\bwrote:|-{2,}\s*(?:Original|Forwarded) Message\s*-{2,}|From:\s)', re.I | re.M)
+# Anywhere in the text, not only at a line start: a print view flattens HTML blocks, so a reply attribution can follow
+# the new text on the same line. A bare 'From:' is no quote marker (a store's own 'From: Example Store' header line).
+QUOTE_START = re.compile(r'\bOn\b[^\n]{0,200}?\bwrote:|-{2,}\s*(?:Original|Forwarded) Message\s*-{2,}', re.I)
 
 
 def own_text(text):
     """The message's own text: quoted lines ('> ...') and everything after a reply attribution or a forwarded header are
-    an older message, never a new event."""
+    an older message, never a new event. The attribution may sit mid-line (a flattened HTML blockquote)."""
     text = text or ''
     start = QUOTE_START.search(text)
     text = text[:start.start()] if start else text
@@ -466,7 +470,8 @@ def collect(config, receipts_text='', today=None, state_path=None, receipts_read
             **({'unreadable_statements': len(unreadable)} if unreadable else {}),
             # Card and month with more than one file (no file names, which can hold account digits).
             **({'duplicate_statement_months': len(duplicates)} if duplicates else {}),
-            **({} if receipts_read else {'receipts_stale': True})}
+            **({} if receipts_read else {'receipts_stale': True}),
+            **({} if state_saved else {'state_unsaved': True})}
 
 
 def main():

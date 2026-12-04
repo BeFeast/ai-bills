@@ -220,6 +220,8 @@ def incomplete_reason(billing):
         reasons.append("the Gmail receipts file is missing or not refreshed")
     if billing.get("error"):
         reasons.append("the evidence run failed (showing the last good read)")
+    if billing.get("state_unsaved"):
+        reasons.append("the billing evidence state could not be saved")
     if not reasons:
         reasons.append("a statement file could not be read")
     return "; ".join(dict.fromkeys(reasons)) + ". Payment alerts can raise but not clear until it is fixed"

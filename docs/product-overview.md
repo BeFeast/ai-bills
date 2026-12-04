@@ -106,13 +106,13 @@ credits (minus, parentheses, `CR`) are never charges; a currency symbol or code 
 statement's currency. Statements that mark refunds only in a type column configure `type_column` and `charge_types`.
 A line with more or fewer fields than the header is skipped as malformed. With a `reference_column`, a reference is
 the transaction itself: its last line (in a later statement month) is in force, so a VOID
-replaces the earlier line. Every statement file is one statement month, named in its file name (`card-a-2026-11.csv`);
-of several files for the same card and month only the last by name is read (`card-a-2026-11 (1).csv` replaces
-`card-a-2026-11.csv` whole), so a corrected, moved, voided or dropped line never stays counted; a file without a month
-in its name is not read. Statement lines are read fresh every run, in strict CSV mode; only payment failures are kept
-between runs. A card with any file that cannot be read whole (no month in its name, a quoting error, a quote inside a
-value, a line with the wrong number of fields, a header with a repeated or missing configured column, bad encoding) gives no payments at all, since that file could void another month's line: its
-failures stay open, the file is counted in `unreadable_statements`, and other cards are unaffected. The overview derives on read, nothing is written to the
+replaces the earlier line. Every statement file is one statement month, named in its file name (`card-a-2026-11.csv`), and a card keeps exactly one
+file per month: a corrected export replaces the file. Two files of one card and month are ambiguous: neither is read,
+the month keeps its last read and the read is incomplete until one file is left. Each month read is kept in the
+collector state, so a month whose file is broken, archived or deleted keeps its last read; a broken or ambiguous month
+with nothing kept gives nothing while the card's other months still count. Payment failures are kept between runs. Any
+unreadable file, duplicate month, stale receipts file or unsaved state makes the read incomplete (`complete: false`):
+alerts can then raise but never clear, and `billing-evidence:incomplete` names the cause. The overview derives on read, nothing is written to the
 journal:
 
 - a subscription's charges come from one place: the statement when a statement rule covers it (`statement_subscriptions`,

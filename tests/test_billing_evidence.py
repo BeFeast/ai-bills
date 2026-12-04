@@ -793,5 +793,22 @@ class RoundThirtyOneTests(unittest.TestCase):
         self.assertTrue(evidence.is_failure('Receipt', 'Your payment failed.\nOn Nov 27 we wrote:\n> Thanks', first=False))
 
 
+class RoundThirtyTwoTests(unittest.TestCase):
+    def test_a_flattened_html_quote_is_not_a_new_failure(self):
+        self.assertFalse(evidence.is_failure('Receipt', 'Your payment went through.On Fri, Nov 27, Billing wrote:Your payment failed.', first=False))
+
+    def test_a_from_line_never_hides_a_real_failure(self):
+        self.assertTrue(evidence.is_failure('Billing update', 'From: Example Store\nYour payment failed.', first=False))
+
+    def test_a_refund_that_could_not_be_processed_is_not_a_failed_payment(self):
+        for text in ('We were unable to process your refund.', 'Your refund payment failed.', 'We were unable to process the credit.'):
+            self.assertFalse(evidence.is_failure('Billing', text, first=False), text)
+        for text in ('We were unable to process your payment.', 'We were unable to charge your card.'):
+            self.assertTrue(evidence.is_failure('Billing', text, first=False), text)
+
+    def test_an_unsaved_state_is_named(self):
+        self.assertIn('state could not be saved', alerts.incomplete_reason({'complete': False, 'state_unsaved': True}))
+
+
 if __name__ == '__main__':
     unittest.main()
