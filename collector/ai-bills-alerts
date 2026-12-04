@@ -212,16 +212,22 @@ def evaluate(snapshot, rules, now):
     return out
 
 def billing_conditions(snapshot, today):
-    evidence = (snapshot.get("billing_evidence") or {}).get("evidence") or []
+    billing = snapshot.get("billing_evidence")
+    # Without a usable evidence read nothing is known: emitting "ok" would clear a real failure or late charge.
+    if not isinstance(billing, dict) or billing.get("error") or not isinstance(billing.get("evidence"), list):
+        return []
+    evidence = billing["evidence"]
     by_sub = {}
     for row in evidence:
         if isinstance(row, dict) and isinstance(row.get("subscription_id"), str) and isinstance(row.get("date"), str) and row["date"][:10] <= today.isoformat():
             by_sub.setdefault(row["subscription_id"], []).append(row)
     out = []
     for sub in snapshot.get("subscriptions") or []:
-        if not isinstance(sub, dict) or not sub.get("id") or sub["id"] not in by_sub:
+        if not isinstance(sub, dict) or not sub.get("id"):
             continue
-        rows = by_sub[sub["id"]]; label = sub.get("label") or sub.get("provider") or sub["id"]
+        # A subscription with no evidence now still gets its conditions ("ok"): when a void removes its only line, a
+        # stored "bad" must clear, or the next late charge would read bad -> bad and never alert.
+        rows = by_sub.get(sub["id"], []); label = sub.get("label") or sub.get("provider") or sub["id"]
         # Same rules as the app: a paid row needs an amount; events order by time when known, and on a day with an
         # unknown order the failure counts as the later event (dunning stays open).
         def moment(r, paid_row):

@@ -529,5 +529,24 @@ class RoundTwentyOneTests(unittest.TestCase):
         self.assertEqual(self.card_b_payment([{'subscription_id': 'plan-a', 'descriptor': 'MUSICAPP', 'statement': 'card-a'}]), [])
 
 
+class RoundTwentyTwoTests(unittest.TestCase):
+    def test_a_unicode_digit_in_a_file_name_is_text(self):
+        self.assertEqual(evidence.natural('card-a-2026-11-v2\u00b2'), evidence.natural('card-a-2026-11-v2\u00b2'))
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'card-a-2026-11-v2\u00b2.csv').write_text('date,merchant,amount\n2026-11-10,MUSICAPP,60.00\n')
+            spec = {'path': str(Path(directory) / '*.csv'), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD'}
+            rows = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [spec]}, '', TODAY)['evidence']
+            self.assertEqual([r['amount'] for r in rows], [60.0])
+
+    def test_a_voided_late_charge_clears_so_the_next_one_alerts(self):
+        subscription = {'id': 'plan-a', 'status': 'cancelled', 'ends_at': '2026-11-10'}
+        snapshot = {'subscriptions': [subscription], 'billing_evidence': {'evidence': []}}
+        self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}, {'charged-cancelled:plan-a': 'ok'})
+
+    def test_an_unavailable_evidence_read_clears_nothing(self):
+        snapshot = {'subscriptions': [{'id': 'plan-a', 'status': 'cancelled', 'ends_at': '2026-11-10'}], 'billing_evidence': {'error': 'unavailable', 'evidence': []}}
+        self.assertEqual(alerts.billing_conditions(snapshot, TODAY), [])
+
+
 if __name__ == '__main__':
     unittest.main()

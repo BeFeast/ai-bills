@@ -339,9 +339,12 @@ lifecycle lease) and prints one JSON line per message.
 operator data and stays outside the repo:
 
 ```yaml
-merchants:            # first matching rule wins; a rule reads statements (descriptor) or emails (from/subject)
+merchants:            # a rule reads statements (descriptor) or emails (from/subject)
+  # Statement lines: rules bound to the line's card (`statement` = the statement spec's `id`) win over unbound rules;
+  # a line that rules of two different subscriptions match at the same level is ambiguous and stays unmatched.
   - subscription_id: example-cloud
     descriptor: 'EXAMPLE CLOUD'         # card statement merchant text (regex): payments
+    statement: card-a                   # optional: only lines of the statement with `id: card-a`
     payment_method: Visa 1234           # last four digits at most
   - subscription_id: example-cloud
     from: '@billing\.example\.com'      # email sender (regex): payment failures only
