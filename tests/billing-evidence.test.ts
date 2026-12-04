@@ -173,3 +173,41 @@ describe('round 3 regressions', () => {
     expect(build(odd).unknownCharges?.[0].merchant).toBe('PAY STREAM');
   });
 });
+
+describe('round 4 regressions', () => {
+  it('matches an exact twin before a close amount', async () => {
+    const { dedupeCharges } = await import('../src/lib/renewals');
+    const row = (id: string, source: string, date: string, amount: number) => ({ ...validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount, currency: 'USD', date, evidence: 'billing_page' }), id, sourceId: source });
+    const rows = [row('r1', 'collector-receipt', '2026-11-13', 1019), row('s0', 'collector-statement', '2026-11-10', 1000), row('s1', 'collector-statement', '2026-11-14', 1019), row('j', 'manual', '2026-11-10', 1000)];
+    for (const order of [rows, [...rows].reverse()]) expect(dedupeCharges(order).map(value => value.amount).sort()).toEqual([1000, 1019]);
+  });
+
+  it('drops every digit from a merchant label with more than four', () => {
+    const odd = { evidence: [{ ...ev('a', 'removed', 'paid', '2026-11-10', 9, 'USD'), merchant: 'PAY 4111    1111    1111    1111 STREAM' }] };
+    expect(build(odd).unknownCharges?.[0].merchant).toBe('PAY STREAM');
+  });
+});
+
+describe('minCostMatching', () => {
+  it('equals a brute-force maximum matching of least cost on random small cases', async () => {
+    const { minCostMatching } = await import('../src/lib/renewals');
+    let seed = 7; const random = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+    const brute = (n: number, m: number, edges: Map<string, number>) => {
+      let best = { size: 0, cost: 0 };
+      const walk = (i: number, used: Set<number>, size: number, cost: number) => {
+        if (i === n) { if (size > best.size || (size === best.size && cost < best.cost - 1e-9)) best = { size, cost }; return; }
+        walk(i + 1, used, size, cost);
+        for (let j = 0; j < m; j++) if (!used.has(j) && edges.has(`${i},${j}`)) { used.add(j); walk(i + 1, used, size + 1, cost + edges.get(`${i},${j}`)!); used.delete(j); }
+      };
+      walk(0, new Set(), 0, 0); return best;
+    };
+    for (let round = 0; round < 300; round++) {
+      const n = 1 + Math.floor(random() * 5); const m = 1 + Math.floor(random() * 5); const edges = new Map<string, number>();
+      for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) if (random() < 0.5) edges.set(`${i},${j}`, Math.floor(random() * 20));
+      const pairs = minCostMatching(n, m, edges);
+      expect(new Set(pairs.map(([, j]) => j)).size).toBe(pairs.length);
+      const expected = brute(n, m, edges);
+      expect([pairs.length, pairs.reduce((total, [i, j]) => total + edges.get(`${i},${j}`)!, 0)]).toEqual([expected.size, expected.cost]);
+    }
+  });
+});

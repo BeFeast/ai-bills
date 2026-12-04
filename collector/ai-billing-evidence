@@ -103,7 +103,7 @@ def receipt_amount(text):
     'total' line counts only when no amount is still due."""
     # Receipts often put several labelled amounts on one line ("Amount paid $60.00 | Amount due $0.00"): each field
     # between separators is read on its own, so one label never claims another field's amount.
-    lines = [field.strip() for line in (text or '').splitlines() for field in re.split(r'\s[|\u00a6\t]\s|\t', line)]
+    lines = [field.strip() for line in (text or '').splitlines() for field in re.split(r'[|\u00a6\t]', line)]
     for line in reversed(lines):
         if PAID_LINE.search(line) and not DUE.search(line):
             found = amounts(line)
@@ -162,7 +162,9 @@ def scrub(label):
     """A merchant label safe for the snapshot: no address, no long number, at most 40 characters."""
     label = re.sub(r'\S+@\S+', '', str(label or ''))
     # Any run of more than four digits, whatever separates them (spaces, dots, dashes, slashes).
-    label = re.sub(r'\d(?:[\W_]{0,3}\d){4,}', '', label)
+    # More than four digits anywhere could be a card or account number in any layout: then every word holding a digit goes.
+    if len(re.findall(r'\d', label)) > 4:
+        label = re.sub(r'\S*\d\S*', '', label)
     return re.sub(r'\s+', ' ', label).strip()[:40] or 'unknown'
 
 
@@ -245,7 +247,8 @@ def statement_rows(config, today):
                     occurrences[fact] = occurrences.get(fact, 0) + 1
                     # Namespaced by the statement source: its `id`, else its path glob (a later export into the same glob keeps
                     # its ids; give each card its own `id` to rename paths freely). Never the display name of the card.
-                    rows.append((spec, {'id': digest('statement', spec.get('id') or spec.get('path', ''), *fact, occurrences[fact]), 'status': 'paid', 'date': day.isoformat(), 'at': None,
+                    source = str(spec.get('id') or spec.get('path', ''))
+                    rows.append((spec, {'id': digest('statement', source, *fact, occurrences[fact]), 'source': digest('source', source)[:12], 'status': 'paid', 'date': day.isoformat(), 'at': None,
                                         'amount': amount, 'currency': code, 'evidence': 'statement', 'merchant': scrub(descriptor)}, descriptor))
     return rows
 
@@ -277,11 +280,12 @@ def recurring(rows):
 def merge_parts(rows):
     """Paid parts of one subscription from one source in one currency, within MERGE_DAYS of the first part, are one
     charge: a plan change or a split charge bills in parts."""
-    paid = sorted((r for r in rows if r['status'] == 'paid' and r['amount'] is not None),
-                  key=lambda r: (r['subscription_id'], r['evidence'], r['currency'] or '', r['date'], r['id']))
+    # Parts merge only within one source (the receipts, or one statement): two cards charged the same day are two payments.
+    group = lambda r: (r['subscription_id'], r['evidence'], r.get('source', ''), r['currency'] or '')
+    paid = sorted((r for r in rows if r['status'] == 'paid' and r['amount'] is not None), key=lambda r: (*group(r), r['date'], r['id']))
     merged, current = [], None
     for row in paid:
-        same = current is not None and (current['subscription_id'], current['evidence'], current['currency']) == (row['subscription_id'], row['evidence'], row['currency']) \
+        same = current is not None and group(current) == group(row) \
             and (date.fromisoformat(row['date']) - date.fromisoformat(current['first'])).days <= MERGE_DAYS
         if same:
             current['amount'] = round(current['amount'] + row['amount'], 3)

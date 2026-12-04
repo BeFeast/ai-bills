@@ -104,10 +104,12 @@ async function readReceipts(endpoint, accountIndex, query, maxThreads) {
     if (!ready || typeof ready.ik !== 'string') throw new Error('Gmail not signed in');
 
     const { result } = await evaluate(sessionId, `(async () => {
-      const ids = [...document.querySelectorAll('tr.zA [data-legacy-thread-id]')].map(node => node.getAttribute('data-legacy-thread-id'))
-        .filter(id => /^[0-9a-f]{8,24}$/.test(id || '')).slice(0, ${limit});
-      // Result rows without a readable thread id mean the page changed: fail rather than report an empty mailbox.
-      if (${ready.rows} > 0 && !ids.length) throw new Error('thread ids unreadable');
+      // Every result row must carry a readable thread id: a row without one means the page changed, and a partial
+      // list would replace the previous receipts file with fewer messages. Fail instead.
+      const rows = [...document.querySelectorAll('tr.zA')];
+      const ids = rows.map(row => row.querySelector('[data-legacy-thread-id]')?.getAttribute('data-legacy-thread-id') || '');
+      if (ids.some(id => !/^[0-9a-f]{8,24}$/.test(id))) throw new Error('thread ids unreadable');
+      ids.splice(${limit});
       const out = [];
       for (const id of [...new Set(ids)]) {
         const url = '/mail/u/${accountIndex}/?ik=' + ${JSON.stringify(ready.ik)} + '&view=pt&search=all&th=' + id;

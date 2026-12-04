@@ -254,7 +254,7 @@ class RoundTwoTests(unittest.TestCase):
             # Refused before any request: neither the lifecycle owner nor the CDP endpoint was contacted.
             self.assertEqual((result.returncode, result.stdout, hits), (1, '', []))
         finally:
-            server.shutdown()
+            server.shutdown(); server.server_close()
 
     def test_fields_on_one_line_are_read_separately(self):
         self.assertEqual(evidence.receipt_amount('Total $60.00\nAmount paid $60.00 | Amount due $0.00'), (60.0, 'USD'))
@@ -279,6 +279,46 @@ class RoundTwoTests(unittest.TestCase):
         rows = [paid('r1', 'receipt', '2026-11-01', 100), paid('r2', 'receipt', '2026-11-06', 101), paid('s1', 'statement', '2026-11-03', 101), paid('s2', 'statement', '2026-11-07', 102)]
         for order in (rows, list(reversed(rows))):
             self.assertEqual(sorted(r['amount'] for r in alerts.dedupe_paid(order)), [100, 101])
+
+
+class RoundFourTests(unittest.TestCase):
+    def test_any_label_with_more_than_four_digits_loses_all_digits(self):
+        self.assertEqual(evidence.scrub('PAY 4111    1111    1111    1111 STREAM'), 'PAY STREAM')
+        self.assertEqual(evidence.scrub('STORE 1234'), 'STORE 1234')
+
+    def test_bars_without_spaces_split_fields(self):
+        self.assertEqual(evidence.receipt_amount('Amount paid $0.00|Total $60.00'), (None, None))
+        self.assertEqual(evidence.receipt_amount('Amount paid $60.00|Amount due $0.00'), (60.0, 'USD'))
+
+    def test_same_day_charges_from_two_statements_stay_two_payments(self):
+        rows = [{'id': i, 'source': src, 'subscription_id': 's', 'status': 'paid', 'date': '2026-11-10', 'at': None, 'amount': 60.0, 'currency': 'USD', 'evidence': 'statement'}
+                for i, src in (('a', 'card-a'), ('b', 'card-b'))]
+        self.assertEqual(sorted(r['amount'] for r in evidence.merge_parts(rows)), [60.0, 60.0])
+
+    def test_exact_twins_are_matched_before_close_amounts(self):
+        def paid(id, source, day, amount):
+            return {'id': id, 'subscription_id': 'a', 'status': 'paid', 'evidence': source, 'date': day, 'amount': amount, 'currency': 'USD'}
+        rows = [paid('s1', 'statement', '2026-11-10', 1000), paid('r1', 'receipt', '2026-11-13', 1019), paid('s2', 'statement', '2026-11-14', 1019)]
+        for order in (rows, list(reversed(rows))):
+            self.assertEqual(sorted(r['amount'] for r in alerts.dedupe_paid(order)), [1000, 1019])
+
+
+class MatchingTests(unittest.TestCase):
+    def test_min_cost_matching_equals_brute_force(self):
+        import itertools, random
+        rng = random.Random(7)
+        for _ in range(300):
+            n, m = rng.randint(1, 5), rng.randint(1, 5)
+            edges = {(i, j): rng.randint(0, 19) for i in range(n) for j in range(m) if rng.random() < 0.5}
+            pairs = alerts.min_cost_matching(n, m, edges)
+            self.assertEqual(len({j for _, j in pairs}), len(pairs))
+            best = (0, 0)
+            for size in range(min(n, m), 0, -1):
+                costs = [sum(edges[(i, j)] for i, j in zip(left, right)) for left in itertools.combinations(range(n), size)
+                         for right in itertools.permutations(range(m), size) if all((i, j) in edges for i, j in zip(left, right))]
+                if costs:
+                    best = (size, min(costs)); break
+            self.assertEqual((len(pairs), sum(edges[p] for p in pairs)), best)
 
 
 if __name__ == '__main__':

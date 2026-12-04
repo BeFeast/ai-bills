@@ -106,7 +106,9 @@ const isDay = (value: unknown): value is string => typeof value === 'string' && 
 /** Merchant labels as the collector scrubs them, checked again here: no address, no long number, 40 characters. */
 const label = (value: unknown): string => {
   if (typeof value !== 'string') return 'unknown';
-  const clean = value.replace(/\S+@\S+/g, '').replace(/\p{Nd}(?:[^\p{L}\p{Nd}]{0,3}\p{Nd}){4,}/gu, '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  const unaddressed = value.replace(/\S+@\S+/g, '');
+  // More than four digits anywhere could be a card or account number in any layout: then every word holding a digit goes.
+  const clean = ((unaddressed.match(/\p{Nd}/gu) ?? []).length > 4 ? unaddressed.replace(/\S*\p{Nd}\S*/gu, '') : unaddressed).replace(/\s+/g, ' ').trim().slice(0, 40);
   return clean || 'unknown';
 };
 export function parseEvidence(input: unknown, safeMethod: (value: unknown) => string | null): { evidence: BillingEvidence[]; unknown: UnknownCharge[] } {
@@ -141,30 +143,22 @@ export function evidenceCharges(evidence: BillingEvidence[], today: string): Fin
 /** One payment seen in several places (journal, receipt, statement) counts once; the journal wins, then the receipt. */
 export function dedupeCharges(charges: FinancialRecord[]): FinancialRecord[] {
   const rank = (row: FinancialRecord) => row.sourceId === 'collector-statement' ? 2 : row.sourceId === 'collector-receipt' ? 1 : 0;
-  // Source by source (receipts, then statements) against what is kept: pairs form a maximum one-to-one matching
-  // (augmenting paths), candidates tried closest first with ties broken by date and id, never by position, so the
-  // result does not depend on row order. The collector's alerts use the same rule (ai-bills-alerts `dedupe_paid`).
+  // Source by source (receipts, then statements) against what is kept: pairs form a maximum one-to-one matching of
+  // least total difference (closest amounts, then closest dates). Rows are sorted by date and id first, so the result
+  // does not depend on row order. The collector's alerts use the same rule (ai-bills-alerts `dedupe_paid`).
   const order = (a: FinancialRecord, b: FinancialRecord) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id) || a.amount - b.amount;
   const kept: { row: FinancialRecord; absorbed: Set<number> }[] = charges.filter(row => rank(row) === 0).sort(order).map(row => ({ row, absorbed: new Set<number>() }));
   const gapOf = (a: FinancialRecord, b: FinancialRecord) => Math.abs(a.amount - b.amount) / Math.max(Math.abs(a.amount), Math.abs(b.amount));
   for (const level of [1, 2]) {
     const rows = charges.filter(row => rank(row) === level).sort(order);
-    const options = rows.map(row => kept.map((other, index) => ({ other, index })).filter(({ other }) => other.row.currency === row.currency
-      && Math.abs(daysBetween(other.row.date, row.date)) <= SAME_PAYMENT_DAYS && gapOf(other.row, row) <= PRICE_CHANGE_THRESHOLD + 1e-9)
-      .sort((a, b) => gapOf(a.other.row, row) - gapOf(b.other.row, row) || Math.abs(daysBetween(a.other.row.date, row.date)) - Math.abs(daysBetween(b.other.row.date, row.date)) || order(a.other.row, b.other.row))
-      .map(({ index }) => index));
-    const owner = new Map<number, number>();
-    const augment = (row: number, seen: Set<number>): boolean => {
-      for (const target of options[row]) {
-        if (seen.has(target)) continue;
-        seen.add(target);
-        if (!owner.has(target) || augment(owner.get(target)!, seen)) { owner.set(target, row); return true; }
-      }
-      return false;
-    };
-    rows.forEach((_, index) => augment(index, new Set()));
-    const matched = new Set(owner.values());
-    for (const target of owner.keys()) kept[target].absorbed.add(level);
+    const edges = new Map<string, number>();
+    rows.forEach((row, i) => kept.forEach((other, j) => {
+      const days = Math.abs(daysBetween(other.row.date, row.date)); const gap = gapOf(other.row, row);
+      if (other.row.currency === row.currency && days <= SAME_PAYMENT_DAYS && gap <= PRICE_CHANGE_THRESHOLD + 1e-9) edges.set(`${i},${j}`, gap * 1e6 + days);
+    }));
+    const pairs = minCostMatching(rows.length, kept.length, edges);
+    const matched = new Set(pairs.map(([i]) => i));
+    for (const [, j] of pairs) kept[j].absorbed.add(level);
     kept.push(...rows.filter((_, index) => !matched.has(index)).map(row => ({ row, absorbed: new Set<number>() })));
   }
   return kept.map(entry => entry.row).sort((a, b) => a.date.localeCompare(b.date) || a.observedAt.localeCompare(b.observedAt));
@@ -172,6 +166,46 @@ export function dedupeCharges(charges: FinancialRecord[]): FinancialRecord[] {
 /** When an event happened, for ordering a payment against a failure: its time when known, else the end of its day for a
  * payment and the start of the day for a failure (on a day with an unknown order the payment counts as later). */
 const moment = (date: string, at: string | null | undefined, paid: boolean) => at && at.slice(0, 10) >= date ? at : `${date}T${paid ? '23:59:59.999' : '00:00:00.000'}Z`;
+/**
+ * Maximum-cardinality matching of minimum total cost between `n` left and `m` right nodes; `edges` maps "i,j" to a
+ * cost. Successive shortest augmenting paths (Bellman-Ford over the residual graph); a handful of payments per
+ * subscription. Mirrors ai-bills-alerts `min_cost_matching`.
+ */
+export function minCostMatching(n: number, m: number, edges: Map<string, number>): [number, number][] {
+  const matchLeft = Array<number>(n).fill(-1); const matchRight = Array<number>(m).fill(-1);
+  const adjacency = Array.from({ length: n }, (_, i) => Array.from({ length: m }, (_, j) => j).filter(j => edges.has(`${i},${j}`)));
+  const cost = (i: number, j: number) => edges.get(`${i},${j}`)!;
+  for (;;) {
+    const best = matchLeft.map(value => value === -1 ? 0 : Infinity);
+    const via: ([number, number] | null)[] = Array(n).fill(null);
+    for (let round = 0; round <= n; round++) {
+      let changed = false;
+      for (let i = 0; i < n; i++) {
+        if (best[i] === Infinity) continue;
+        for (const j of adjacency[i]) {
+          const k = matchRight[j];
+          if (matchLeft[i] === j || k === -1) continue;
+          const next = best[i] + cost(i, j) - cost(k, j);
+          if (next < best[k] - 1e-9) { best[k] = next; via[k] = [i, j]; changed = true; }
+        }
+      }
+      if (!changed) break;
+    }
+    let end: [number, number] | null = null; let endCost = Infinity;
+    for (let i = 0; i < n; i++) {
+      if (best[i] === Infinity) continue;
+      for (const j of adjacency[i]) if (matchRight[j] === -1 && matchLeft[i] !== j && best[i] + cost(i, j) < endCost - 1e-9) { end = [i, j]; endCost = best[i] + cost(i, j); }
+    }
+    if (!end) return matchLeft.flatMap((j, i) => j === -1 ? [] : [[i, j] as [number, number]]);
+    let [i, j] = end;
+    for (;;) {
+      const previous = matchLeft[i];
+      matchLeft[i] = j; matchRight[j] = i;
+      if (!via[i] || previous === -1) break;
+      [i, j] = via[i]!;
+    }
+  }
+}
 /** Dunning: the latest failure has no successful charge on or after it. `since` is the first failure of that run. */
 export function paymentFailure(failures: BillingEvidence[], charges: FinancialRecord[], today: string): SubscriptionCondition | null {
   // Collector charges carry their time in `observedAt`; a journal charge's `observedAt` is when it was recorded, not paid.
