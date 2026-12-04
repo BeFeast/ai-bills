@@ -262,24 +262,29 @@ def statement_rows(config, today, saved=None):
             if not month:
                 failed.append(Path(path).name)
                 continue
-            # The last by name without the extension, across every path of the card: a corrected export named after the
-            # original ('card-2026-11 (1).csv', 'card-2026-11-v2.csv' after 'card-2026-11.csv') is the one read. Numbers
-            # compare as numbers: a browser's '(10)' download follows '(9)'.
-            key, order = (source, month.group(0)), (natural(Path(path).stem), path)
+            # The latest export of the month across every path of the card: the newest file (a download or a copy of a
+            # correction is newer, a rename keeps its time), then the last by name ('(10)' after '(9)', numbers as numbers).
+            try:
+                mtime = os.stat(path).st_mtime
+            except OSError:
+                failed.append(Path(path).name)
+                continue
+            key, order = (source, month.group(0)), (mtime, natural(Path(path).stem), path)
             if key not in latest or order > latest[key][0]:
                 latest[key] = (order, path, spec)
     read_now = {}
-    for (source, month), (_, path, spec) in sorted(latest.items(), key=lambda item: (item[0][1], item[0][0])):
+    for (source, month), (order, path, spec) in sorted(latest.items(), key=lambda item: (item[0][1], item[0][0])):
         real = os.path.realpath(path)
         if real in seen:
             continue  # one file chosen for two cards or months is read once
         seen.add(real)
         kept = (saved.get(source) or {}).get(month)
         kept = kept if isinstance(kept, dict) and isinstance(kept.get('lines'), dict) and isinstance(kept.get('name'), str) else None
-        name = Path(path).stem
-        # The kept read came from a later export than any file there now (the correction was archived or deleted): the
-        # earlier export never replaces it, or a voided payment would count again.
-        if kept and natural(name) < natural(kept['name']):
+        name, mtime = Path(path).stem, order[0]
+        # The kept read came from a later export than any file there now (the correction was archived or deleted): an
+        # older export never replaces it, or a voided payment would count again. A newer file (a fresh download, under
+        # any name) always does.
+        if kept and (mtime, natural(name)) < (float(kept.get('mtime') or 0), natural(kept['name'])):
             continue
         try:
             found = read_statement(path, spec, today)
@@ -288,7 +293,7 @@ def statement_rows(config, today, saved=None):
             if not kept:
                 broken.add(source)
             continue
-        read_now.setdefault(source, {})[month] = {'name': name, 'lines': {line_id: [row[1], row[2], row[4]] for line_id, row in found.items()}}
+        read_now.setdefault(source, {})[month] = {'name': name, 'mtime': mtime, 'lines': {line_id: [row[1], row[2], row[4]] for line_id, row in found.items()}}
     horizon = (today - timedelta(days=KEEP_DAYS)).strftime('%Y-%m')
     for source in specs:
         kept = {m: read for m, read in (saved.get(source) or {}).items() if isinstance(m, str) and m >= horizon
@@ -443,6 +448,10 @@ def collect(config, receipts_text='', today=None, state_path=None, receipts_read
     rules = [r for r in config.get('merchants') or [] if rule_source(r)]
     failures = from_receipts(receipts_text.splitlines(), [r for r in rules if rule_source(r) == 'receipt'], today)
     kept_failures, saved_months, state_read = read_state(state_path)
+    if not state_read:
+        # Without its kept failures and statement months a run can show a failure without the payment that closed it, or
+        # lose one: the run fails, and the collector shows the last good output marked incomplete instead.
+        raise OSError('billing evidence state unreadable')
     payments, unknown, unreadable, months = from_statements(config, [r for r in rules if rule_source(r) == 'statement'], today, saved_months)
     # Failures are kept between runs (emails fall out of the bounded mailbox search). Statement months are kept as their
     # last read (see statement_rows); a readable file always replaces its month, so a correction or a void still counts.

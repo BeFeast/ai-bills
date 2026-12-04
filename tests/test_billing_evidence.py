@@ -446,8 +446,10 @@ class RoundSeventeenTests(unittest.TestCase):
 
     def test_the_latest_export_wins_across_paths_of_one_card(self):
         with tempfile.TemporaryDirectory() as directory:
-            for name, text in (('card-2026-11.csv', '2026-11-30,MUSICAPP,60.00'), ('card-2026-12 (1).csv', '2026-12-02,COFFEE,3.00'), ('card-2026-12.csv', '2026-12-01,MUSICAPP,60.00')):
-                Path(directory, name).write_text(f'date,merchant,amount\n{text}\n')
+            import os, time
+            # Written in this order, the correction '(1)' is the newer export of December.
+            for age, (name, text) in enumerate((('card-2026-12 (1).csv', '2026-12-02,COFFEE,3.00'), ('card-2026-12.csv', '2026-12-01,MUSICAPP,60.00'), ('card-2026-11.csv', '2026-11-30,MUSICAPP,60.00'))):
+                Path(directory, name).write_text(f'date,merchant,amount\n{text}\n'); os.utime(Path(directory, name), (time.time() - 100 * age,) * 2)
             specs = [self.spec(Path(directory) / name) for name in ('card-2026-11.csv', 'card-2026-12 (1).csv', 'card-2026-12.csv')]
             rows = evidence.collect({'merchants': self.MERCHANTS, 'statements': specs}, '', date(2026, 12, 4))['evidence']
             self.assertEqual([r['date'] for r in rows], ['2026-11-30'])
@@ -674,10 +676,13 @@ class RoundTwentySevenTests(unittest.TestCase):
         self.assertEqual((self.paid(first), self.paid(second), second['complete']), ([('2026-10-21', 20.0)], [], False))
 
     def test_a_state_that_cannot_be_written_never_stops_the_read(self):
+        from unittest import mock
         with tempfile.TemporaryDirectory() as directory:
-            Path(directory, 'state.json').mkdir()
-            result = evidence.collect({'merchants': self.MERCHANTS}, mail('f:0', '2026-11-20', 'a@billing.example', 'Your payment failed', 'x'), TODAY, str(Path(directory, 'state.json')))
-        self.assertIn('evidence', result)
+            state = Path(directory, 'state.json')
+            with mock.patch.object(evidence.os, 'replace', side_effect=OSError(5, 'EIO')):
+                result = evidence.collect({'merchants': self.MERCHANTS}, mail('f:0', '2026-11-20', 'a@billing.example', 'Your payment failed', 'x'), TODAY, str(state))
+            leftovers = list(Path(directory).iterdir())
+        self.assertEqual((result['complete'], leftovers), (False, []))
 
 
     def test_a_receipts_file_the_refresh_stopped_updating_is_incomplete(self):
@@ -711,7 +716,7 @@ class RoundTwentyEightTests(unittest.TestCase):
             second = evidence.collect(config, '', TODAY, state)
         self.assertEqual((RoundTwentySevenTests.paid(first), RoundTwentySevenTests.paid(second)), ([], []))
 
-    def test_an_unreadable_state_is_incomplete_and_left_as_it_is(self):
+    def test_an_unreadable_state_fails_the_run_and_is_left_as_it_is(self):
         from unittest import mock
         failed = mail('f:0', '2026-11-20', 'a@billing.example', 'Your payment failed', 'x')
         with tempfile.TemporaryDirectory() as directory:
@@ -723,17 +728,38 @@ class RoundTwentyEightTests(unittest.TestCase):
                 if self == state:
                     raise OSError(5, 'EIO')
                 return real(self, *args, **kwargs)
-            with mock.patch.object(Path, 'read_text', broken):
-                result = evidence.collect({'merchants': self.MERCHANTS}, '', TODAY, str(state))
-            self.assertEqual((result['complete'], state.read_text()), (False, before))
-        snapshot = {'subscriptions': [{'id': 'plan', 'status': 'active'}], 'billing_evidence': result}
-        self.assertTrue(all(c.get('hold') for c in alerts.billing_conditions(snapshot, TODAY) if c['key'].startswith('dunning:')))
+            with mock.patch.object(Path, 'read_text', broken), self.assertRaises(OSError):
+                evidence.collect({'merchants': self.MERCHANTS}, '', TODAY, str(state))
+            self.assertEqual(state.read_text(), before)
 
-    def test_a_state_that_cannot_be_saved_is_incomplete(self):
+    def test_a_re_download_under_the_original_name_replaces_a_kept_correction(self):
+        import os, time
         with tempfile.TemporaryDirectory() as directory:
-            Path(directory, 'state.json').mkdir()
-            result = evidence.collect({'merchants': self.MERCHANTS}, '', TODAY, str(Path(directory, 'state.json')))
-        self.assertIs(result['complete'], False)
+            d = Path(directory); state = str(d / 'state.json'); now = time.time()
+            original, correction = d / 'card-a-2026-11.csv', d / 'card-a-2026-11 (1).csv'
+            original.write_text(self.HEADER + '2026-11-20,MUSICAPP,20.00,T1,PURCHASE\n'); os.utime(original, (now - 300,) * 2)
+            correction.write_text(self.HEADER + '2026-11-20,MUSICAPP,20.00,T1,VOID\n'); os.utime(correction, (now - 200,) * 2)
+            config = {'merchants': self.MERCHANTS, 'statements': [{**self.SPEC, 'path': str(d / 'card-a-*.csv')}]}
+            evidence.collect(config, '', TODAY, state)
+            correction.unlink()
+            original.write_text(self.HEADER + '2026-11-20,MUSICAPP,25.00,T1,PURCHASE\n'); os.utime(original, (now - 100,) * 2)
+            redownloaded = evidence.collect(config, '', TODAY, state)
+            renamed = d / 'card-a-2026-11-old.csv'
+            original.rename(renamed); os.utime(renamed, (now - 400,) * 2)
+            old_renamed = evidence.collect(config, '', TODAY, state)
+        self.assertEqual((RoundTwentySevenTests.paid(redownloaded), RoundTwentySevenTests.paid(old_renamed)), ([('2026-11-20', 25.0)], [('2026-11-20', 25.0)]))
+
+
+class RoundTwentyNineTests(unittest.TestCase):
+    def test_an_incomplete_read_raises_nothing_new(self):
+        from datetime import datetime, timezone
+        failed = {'id': 'f', 'subscription_id': 'plan', 'status': 'failed', 'date': '2026-11-19', 'evidence': 'receipt'}
+        snapshot = {'subscriptions': [{'id': 'plan', 'status': 'active'}], 'billing_evidence': {'evidence': [failed], 'complete': False}}
+        with tempfile.TemporaryDirectory() as directory:
+            conditions = alerts.billing_conditions(snapshot, TODAY)
+            events = alerts.apply_edges(conditions, directory, datetime(2026, 11, 29, tzinfo=timezone.utc))
+        self.assertEqual([e['key'] for e in events], ['billing-evidence:incomplete'])
+        self.assertEqual({c['key']: c['state'] for c in conditions}, {'billing-evidence:incomplete': 'warn', 'dunning:plan': 'ok'})
 
 
 if __name__ == '__main__':
