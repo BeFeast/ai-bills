@@ -223,3 +223,10 @@ describe('payments only from statements', () => {
     expect(row.renewal?.state).toBe('not_confirmed');
   });
 });
+
+describe('legacy email rows', () => {
+  it('never lists an unmatched row an email produced', () => {
+    const legacy = { evidence: [], unknown: [{ merchant: 'OLD MAIL', date: '2026-11-05', amount: 30, currency: 'ILS', evidence: 'receipt' }, { merchant: 'STREAMING CO', date: '2026-11-05', amount: 30, currency: 'ILS', evidence: 'statement' }] };
+    expect(build(legacy).unknownCharges?.map(row => row.merchant)).toEqual(['STREAMING CO']);
+  });
+});

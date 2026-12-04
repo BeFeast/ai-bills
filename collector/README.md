@@ -351,7 +351,9 @@ statements:
     date_column: date
     merchant_column: merchant
     amount_column: amount
-    currency: USD
+    currency: USD                       # required (or currency_column)
+    decimal: '.'                        # optional; without it ambiguous values (1.234) are refused
+    reference_column: reference         # optional transaction id: a corrected line keeps its identity
     date_format: dmy                    # iso | dmy | mdy
     payment_method: Visa 1234
 ```

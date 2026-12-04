@@ -130,7 +130,7 @@ export function parseEvidence(input: unknown, safeMethod: (value: unknown) => st
     return [{ id: row.id, subscriptionId: row.subscription_id, status, date: row.date, at, paidThrough, source: sourceTag, parts: parts && parts.length > 1 ? parts : null, amount: money(row.amount), currency: code(row.currency), evidence: source(row.evidence),
       paymentMethod: safeMethod(row.payment_method), merchant: label(row.merchant) }];
   });
-  const unknown = list(root.unknown).flatMap((row): UnknownCharge[] => isDay(row.date) && money(row.amount) !== null && code(row.currency) && label(row.merchant) !== 'unknown'
+  const unknown = list(root.unknown).flatMap((row): UnknownCharge[] => row.evidence === 'statement' && isDay(row.date) && money(row.amount) !== null && code(row.currency) && label(row.merchant) !== 'unknown'
     ? [{ date: row.date, amount: money(row.amount)!, currency: code(row.currency)!, merchant: label(row.merchant), evidence: source(row.evidence) }] : []);
   return { evidence, unknown };
 }

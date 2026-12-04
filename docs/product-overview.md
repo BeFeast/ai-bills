@@ -100,7 +100,10 @@ Each subscription gets derived fields that are never written back:
 their amounts come only from card statements (structured CSV): `{status: paid, date, amount, currency, evidence:
 statement, source, payment_method}`. Emails are read only for payment failures: `{status: failed, date, at, evidence:
 receipt}`; free text gives no reliable amount, and a payment wrongly read from an email could close a real failure.
-`unknown` lists recurring statement lines that match no rule. The overview derives on read, nothing is written to the
+`unknown` lists recurring statement lines that match no rule. A statement must name its currency (a column or the
+config); its decimal mark may be configured (`decimal`), otherwise ambiguous values such as `1.234` are refused, and
+credits (minus, parentheses, `CR`) are never charges. With a `reference_column`, a line the bank corrected keeps its id.
+Statement lines are read fresh from the files every run; only payment failures are kept between runs. The overview derives on read, nothing is written to the
 journal:
 
 - a subscription's charges come from one place: its statement evidence when it has any, otherwise the journal (journal

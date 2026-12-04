@@ -229,7 +229,8 @@ def billing_conditions(snapshot, today):
             at = r.get("at")
             return at[:19] if isinstance(at, str) and at[:10] >= r["date"][:10] and (not paid_row or at[:10] == day) else day + ("T23:59:59" if paid_row else "T00:00:00")
         # Each subscription's paid evidence comes from one source (receipts or a statement), so nothing is deduplicated here.
-        paid_rows = [r for r in rows if r.get("status") == "paid" and isinstance(r.get("amount"), (int, float)) and r["amount"] > 0]
+        # Payments come only from card statements (same rule as the app); a paid row from an email is ignored.
+        paid_rows = [r for r in rows if r.get("status") == "paid" and r.get("evidence") == "statement" and isinstance(r.get("amount"), (int, float)) and r["amount"] > 0]
         paid = sorted(r["date"][:10] for r in paid_rows)
         last_paid = max((moment(r, True) for r in paid_rows), default="")
         failed = sorted(r["date"][:10] for r in rows if r.get("status") == "failed" and moment(r, False) > last_paid)

@@ -111,6 +111,7 @@ class FailureWordingTests(unittest.TestCase):
         self.assertTrue(evidence.is_failure('Payment unsuccessful', 'Update your card to keep your plan.'))
         self.assertTrue(evidence.is_failure('Billing', 'Your card could not be charged.'))
         self.assertTrue(evidence.is_failure('Billing', 'Your payment could not be completed.'))
+        self.assertTrue(evidence.is_failure('Billing', 'Your bank rejected the payment.'))
         self.assertFalse(evidence.is_failure('Your receipt', 'Amount paid $60.00. If your payment failed, update your card.'))
         self.assertFalse(evidence.is_failure('Your receipt', 'Payment successful. Your download could not be completed.'))
         # The thread subject is read only for the thread's first message.
@@ -150,11 +151,35 @@ class StatementTests(unittest.TestCase):
             later = evidence.collect(self.config(path, spec={'payment_method': 'Business Visa 1234'}), '', TODAY, state)
             self.assertEqual([r['amount'] for r in later['evidence']], [60.0])
 
-    def test_numbers_with_separators(self):
-        self.assertEqual(evidence.parse_number('1’234.56'), 1234.56)
-        self.assertEqual(evidence.parse_number('1.234,56'), 1234.56)
-        self.assertEqual(evidence.parse_number('14,99'), 14.99)
-        self.assertEqual(evidence.parse_number('1,234'), 1234.0)
+    def test_statement_amounts(self):
+        cases = {('60.00', None): (60.0, None), ('1’234.56', None): (1234.56, None), ('1.234,56', None): (1234.56, None), ('14,99', None): (14.99, None),
+                 ('1.234.567', None): (1234567.0, None), ('EUR 60.00', None): (60.0, 'EUR'), ('$60.00', None): (60.0, None),
+                 ('1,234', None): (None, None), ('1.234', None): (None, None), ('1.234', ','): (1234.0, None), ('1,234', '.'): (1234.0, None),
+                 ('60.00 CR', None): (None, None), ('60.00 Cr', None): (None, None), ('USD -60.00', None): (None, None), ('(60.00)', None): (None, None),
+                 ('60.00 XYZ', None): (None, None), ('0.00', None): (None, None)}
+        for (raw, decimal), expected in cases.items():
+            self.assertEqual(evidence.parse_amount(raw, decimal), expected, raw)
+
+    def test_currency_is_required_and_must_agree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 's.csv'
+            path.write_text('date,merchant,amount\n2026-11-10,MUSICAPP,EUR 60.00\n2026-11-11,MUSICAPP,60.00\n')
+            no_currency = {'merchants': [{'subscription_id': 'music-app', 'descriptor': 'MUSICAPP'}], 'statements': [{'path': str(path), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount'}]}
+            self.assertEqual([(r['amount'], r['currency']) for r in evidence.collect(no_currency, '', TODAY)['evidence']], [(60.0, 'EUR')])
+            usd = {**no_currency, 'statements': [{**no_currency['statements'][0], 'currency': 'USD'}]}
+            self.assertEqual([(r['amount'], r['currency']) for r in evidence.collect(usd, '', TODAY)['evidence']], [(60.0, 'USD')])
+
+    def test_a_corrected_line_with_a_reference_counts_once_and_statements_are_never_kept_in_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 's.csv'; state = str(Path(directory) / 'state.json')
+            spec = {'path': str(path), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD', 'reference_column': 'ref'}
+            merchants = [{'subscription_id': 'music-app', 'descriptor': 'MUSICAPP'}]
+            path.write_text('date,merchant,amount,ref\n2026-11-10,MUSICAPP,60.00,T-1\n')
+            evidence.collect({'merchants': merchants, 'statements': [spec]}, '', TODAY, state)
+            path.write_text('date,merchant,amount,ref\n2026-11-10,MUSICAPP,65.00,T-1\n')
+            self.assertEqual([r['amount'] for r in evidence.collect({'merchants': merchants, 'statements': [spec]}, '', TODAY, state)['evidence']], [65.0])
+            # A rule removed: its lines stop counting at once.
+            self.assertEqual(evidence.collect({'merchants': [], 'statements': [spec]}, '', TODAY, state)['evidence'], [])
 
     def test_paid_rows_kept_from_an_earlier_version_reading_emails_stop_counting(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -199,6 +224,12 @@ class AlertOrderTests(unittest.TestCase):
         snapshot = {'billing_evidence': {'evidence': rows}, 'subscriptions': [{'id': 'a', 'status': 'active'}, {'id': 'b', 'status': 'active'}]}
         # A statement line has no time: on the same day the payment counts as the later event.
         self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}, {'dunning:a': 'ok', 'dunning:b': 'bad'})
+
+    def test_a_paid_row_from_an_email_never_closes_a_failure(self):
+        rows = [{'subscription_id': 'a', 'status': 'failed', 'evidence': 'receipt', 'date': '2026-11-20'},
+                {'subscription_id': 'a', 'status': 'paid', 'evidence': 'receipt', 'date': '2026-11-21', 'amount': 60, 'currency': 'USD'}]
+        snapshot = {'billing_evidence': {'evidence': rows}, 'subscriptions': [{'id': 'a', 'status': 'active'}]}
+        self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}, {'dunning:a': 'bad'})
 
 
 class GmailRefreshTests(unittest.TestCase):
