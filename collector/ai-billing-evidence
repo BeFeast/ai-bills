@@ -25,7 +25,7 @@ Output JSON: {observedAt, evidence: [...], unknown: [...], statement_subscriptio
 Privacy: ids are digests; no address, message id or long number leaves this script (merchant labels are scrubbed,
 payment methods pass the last-four guard).
 """
-import argparse, csv, glob, hashlib, json, os, re, sys, tempfile
+import argparse, csv, glob, hashlib, json, os, re, sys, tempfile, time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -231,37 +231,44 @@ def from_receipts(lines, merchants, today):
 STATEMENT_MONTH = re.compile(r'(?<!\d)(20\d{2})-(0[1-9]|1[0-2])(?!\d)')
 
 
-def statement_rows(config, today):
-    """All statement lines of all configured files; a file matched by two globs is read once.
+def statement_rows(config, today, saved=None):
+    """All statement lines of all configured cards, and each month as read now (to be kept as its last read).
 
     Every file is one statement month, named in its file name ('card-a-2026-11.csv'). Of several files for the same card
     and month, only the last by name is read: a corrected export replaces the earlier one whole, so a line it corrected,
     moved to another date, voided or dropped never stays counted. A file without a month in its name is not read (it
     is counted as unreadable): two exports of one period could otherwise both count.
 
-    A card with any file that cannot be read whole (no month in its name, a quoting error, a quote inside a value, a line
-    with the wrong number of fields, a repeated or missing configured column, bad encoding) gives no payments at all: that file could hold the void or correction of another month's
-    line. Its failures stay open (the safe direction) and the file is counted as unreadable; other cards are unaffected."""
-    seen, rows, failed, latest, broken = set(), {}, [], {}, set()
+    Each month read is kept (`saved`: card -> month -> lines). A month that cannot be read now (a broken file) or whose
+    file is gone gives its last read, so a payment never disappears because a file is briefly missing, broken or
+    cleaned up; a readable month always replaces its kept read. Months merge in order, so a transaction reference in a
+    later month (a void) replaces the earlier line whichever way each month was obtained.
+
+    A broken month with no earlier read could hold the void or correction of another month's line: then the card gives
+    no payments at all (its failures stay open, the safe direction). Every broken or missing file counts as unreadable."""
+    saved = saved if isinstance(saved, dict) else {}
+    seen, failed, latest, broken, specs, months = set(), [], {}, set(), {}, {}
     for spec in config.get('statements') or []:
+        if not isinstance(spec, dict):
+            continue
         source = str(spec.get('id') or spec.get('path', ''))
+        specs.setdefault(source, spec)
         # Every name a glob matches takes part in choosing the latest export (a symlink too); the chosen file is read once.
         paths = glob.glob(str(Path(spec.get('path', '')).expanduser()))
         if not paths:
-            # A configured card with no file at all (moved, deleted, a mount gone) is an incomplete read, not an empty card.
-            failed.append(source); broken.add(source)
+            failed.append(source)  # a card with no file at all (moved, a mount gone): incomplete, its kept months stand
         for path in paths:
             month = STATEMENT_MONTH.search(Path(path).name)
             if not month:
-                failed.append(Path(path).name); broken.add(source)
+                failed.append(Path(path).name)
                 continue
             # The last by name without the extension, across every path of the card: a corrected export named after the
-            # original ('card-2026-11 (1).csv', 'card-2026-11-v2.csv' after 'card-2026-11.csv') is the one read. Numbers compare as
-            # numbers: a browser's '(10)' download follows '(9)'.
+            # original ('card-2026-11 (1).csv', 'card-2026-11-v2.csv' after 'card-2026-11.csv') is the one read. Numbers
+            # compare as numbers: a browser's '(10)' download follows '(9)'.
             key, order = (source, month.group(0)), (natural(Path(path).stem), path)
             if key not in latest or order > latest[key][0]:
                 latest[key] = (order, path, spec)
-    # Months in order: a transaction reference seen again in a later month (a void) replaces the earlier line.
+    read_now = {}
     for (source, month), (_, path, spec) in sorted(latest.items(), key=lambda item: (item[0][1], item[0][0])):
         real = os.path.realpath(path)
         if real in seen:
@@ -270,10 +277,25 @@ def statement_rows(config, today):
         try:
             found = read_statement(path, spec, today)
         except (OSError, UnicodeDecodeError, csv.Error):
-            failed.append(Path(path).name); broken.add(source)
+            failed.append(Path(path).name)
+            if not isinstance((saved.get(source) or {}).get(month), dict):
+                broken.add(source)
             continue
-        rows.update(found)
-    return [row[:4] for row in rows.values() if row is not None and row[0] is not None and row[3] not in broken], failed, broken
+        read_now.setdefault(source, {})[month] = {line_id: [row[1], row[2], row[4]] for line_id, row in found.items()}
+    horizon = (today - timedelta(days=KEEP_DAYS)).strftime('%Y-%m')
+    for source in specs:
+        kept = {m: lines for m, lines in (saved.get(source) or {}).items() if isinstance(lines, dict) and isinstance(m, str) and m >= horizon}
+        months[source] = {**kept, **read_now.get(source, {})}
+    rows = {}
+    for source, by_month in months.items():
+        if source in broken:
+            continue
+        for month in sorted(by_month):
+            for line_id, line in by_month[month].items():
+                if isinstance(line, list) and len(line) == 3:
+                    rows[line_id] = (specs[source], line[0], line[1], source) if isinstance(line[0], dict) else None
+    lines = [row for row in rows.values() if row is not None]
+    return lines, failed, months
 
 
 def read_statement(path, spec, today):
@@ -336,26 +358,16 @@ def read_statement(path, spec, today):
 
 
 def from_statements(config, merchants, today, saved=None):
-    """Payments and unmatched lines of every card. A card that cannot be read now gives its last complete read instead
-    (`saved`, by card): a payment never disappears because a file is briefly missing or broken, which would reopen a
-    paid failure. Returns the cards read now too, to be saved as their last complete read."""
-    lines, failed, broken = statement_rows(config, today)
-    cards = {str(spec.get('id') or spec.get('path', '')): {'evidence': [], 'unmatched': []} for spec in config.get('statements') or [] if isinstance(spec, dict)}
+    """Payments and unmatched lines of every card; also each card's months, to be kept as their last read."""
+    lines, failed, months = statement_rows(config, today, saved)
+    evidence, unmatched = [], []
     for spec, row, descriptor, source in lines:
         rule = statement_match(merchants, descriptor, source)
-        card = cards.setdefault(source, {'evidence': [], 'unmatched': []})
         if rule:
-            card['evidence'].append({**row, 'subscription_id': rule['subscription_id'], 'payment_method': safe_method(rule.get('payment_method') or spec.get('payment_method'))})
+            evidence.append({**row, 'subscription_id': rule['subscription_id'], 'payment_method': safe_method(rule.get('payment_method') or spec.get('payment_method'))})
         else:
-            card['unmatched'].append(row)
-    read_now = {source: card for source, card in cards.items() if source not in broken}
-    for source in broken & set(cards):
-        last = (saved or {}).get(source)
-        if isinstance(last, dict):
-            cards[source] = {key: [r for r in last.get(key) or [] if isinstance(r, dict) and isinstance(r.get('id'), str) and isinstance(r.get('date'), str)] for key in ('evidence', 'unmatched')}
-    evidence = [row for card in cards.values() for row in card['evidence']]
-    unmatched = [row for card in cards.values() for row in card['unmatched']]
-    return evidence, recurring(unmatched), failed, read_now
+            unmatched.append(row)
+    return evidence, recurring(unmatched), failed, months
 
 
 def recurring(rows):
@@ -381,7 +393,7 @@ def read_state(state_path):
                 if isinstance(row, dict) and isinstance(row.get('id'), str):
                     kept[row['id']] = row
             cards = doc.get('statements') if isinstance(doc.get('statements'), dict) else {}
-        except (ValueError, AttributeError, UnicodeDecodeError):
+        except (OSError, ValueError, AttributeError, UnicodeDecodeError):
             kept, cards = {}, {}
     return kept, cards
 
@@ -399,10 +411,19 @@ def with_state(fresh, state_path, today, kept=None, cards=None):
     horizon = (today - timedelta(days=KEEP_DAYS)).isoformat()
     rows = sorted((r for r in kept.values() if str(r.get('date', '')) >= horizon), key=lambda r: (r['date'], r['id']))
     if state_path:
-        handle, temporary = tempfile.mkstemp(dir=str(Path(state_path).parent), prefix='.evidence-')
-        with os.fdopen(handle, 'w', encoding='utf-8') as out:
-            json.dump({'evidence': rows, 'statements': cards or {}}, out)
-        os.replace(temporary, state_path)
+        # A state that cannot be written never stops this read: its output is still fresh (failures and months read now
+        # are in it); the next run then starts from the older state. Only a fixed diagnostic, never the path.
+        temporary = None
+        try:
+            handle, temporary = tempfile.mkstemp(dir=str(Path(state_path).parent), prefix='.evidence-')
+            with os.fdopen(handle, 'w', encoding='utf-8') as out:
+                json.dump({'evidence': rows, 'statements': cards or {}}, out)
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, state_path)
+        except OSError:
+            if temporary and os.path.exists(temporary):
+                os.unlink(temporary)
+            print('billing evidence state not saved', file=sys.stderr)
     return rows
 
 
@@ -410,14 +431,11 @@ def collect(config, receipts_text='', today=None, state_path=None, receipts_read
     today = today or datetime.now(timezone.utc).date()
     rules = [r for r in config.get('merchants') or [] if rule_source(r)]
     failures = from_receipts(receipts_text.splitlines(), [r for r in rules if rule_source(r) == 'receipt'], today)
-    kept_failures, saved_cards = read_state(state_path)
-    payments, unknown, unreadable, read_now = from_statements(config, [r for r in rules if rule_source(r) == 'statement'], today, saved_cards)
-    # Failures are kept between runs (emails fall out of the bounded mailbox search). Payments are read fresh from the
-    # statement files every run, so a corrected statement or a removed rule never leaves an old line counting; only a card
-    # that cannot be read now falls back to its last complete read. Cards no longer configured are dropped.
-    configured = {str(s.get('id') or s.get('path', '')) for s in config.get('statements') or [] if isinstance(s, dict)}
-    cards = {source: card for source, card in {**saved_cards, **read_now}.items() if source in configured}
-    kept = [r for r in with_state(failures, state_path, today, kept_failures, cards) if r.get('status') == 'failed']
+    kept_failures, saved_months = read_state(state_path)
+    payments, unknown, unreadable, months = from_statements(config, [r for r in rules if rule_source(r) == 'statement'], today, saved_months)
+    # Failures are kept between runs (emails fall out of the bounded mailbox search). Statement months are kept as their
+    # last read (see statement_rows); a readable file always replaces its month, so a correction or a void still counts.
+    kept = [r for r in with_state(failures, state_path, today, kept_failures, months) if r.get('status') == 'failed']
     rows = sorted(kept + payments, key=lambda r: (r['date'], r['id']))
     # Subscriptions whose payments come from a statement: the app takes their charges from the statement alone, even when
     # it currently holds no line for them (never from older journal entries).
@@ -438,8 +456,11 @@ def main():
     args = parser.parse_args()
     try:
         config = yaml.safe_load(Path(args.config).read_text(encoding='utf-8')) or {}
-        receipts_read = not args.receipts or Path(args.receipts).exists()
-        receipts = Path(args.receipts).read_text(encoding='utf-8') if args.receipts and receipts_read else ''
+        # A receipts file that the refresh stopped updating (an expired Gmail session keeps the previous file) is not a
+        # complete read: new failures would stay unseen. Its age limit is `receipts_max_age_hours` (default 26).
+        max_age = float(config.get('receipts_max_age_hours') or 26) * 3600
+        receipts_read = not args.receipts or (Path(args.receipts).exists() and time.time() - Path(args.receipts).stat().st_mtime <= max_age)
+        receipts = Path(args.receipts).read_text(encoding='utf-8') if args.receipts and Path(args.receipts).exists() else ''
         print(json.dumps(collect(config, receipts, date.fromisoformat(args.today) if args.today else None, args.state, receipts_read)))
     except Exception:
         # Config and mailbox text can hold addresses and queries: a fixed diagnostic only, never a traceback.

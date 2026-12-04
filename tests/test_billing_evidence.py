@@ -642,5 +642,58 @@ class RoundTwentySixTests(unittest.TestCase):
         self.assertEqual({c['key']: c['state'] for c in conditions}, {'billing-evidence:incomplete': 'warn', 'dunning:plan': 'bad'})
 
 
+class RoundTwentySevenTests(unittest.TestCase):
+    SPEC = {'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD', 'reference_column': 'ref', 'type_column': 'type', 'charge_types': ['PURCHASE']}
+    MERCHANTS = [{'subscription_id': 'plan', 'descriptor': 'MUSICAPP'}]
+
+    def two_runs(self, files, change):
+        with tempfile.TemporaryDirectory() as directory:
+            state = str(Path(directory, 'state.json'))
+            for name, text in files.items():
+                Path(directory, name).write_text('date,merchant,amount,ref,type\n' + text + '\n')
+            config = {'merchants': self.MERCHANTS, 'statements': [{**self.SPEC, 'path': str(Path(directory) / 'card-a-*.csv')}]}
+            first = evidence.collect(config, '', TODAY, state)
+            change(Path(directory))
+            return first, evidence.collect(config, '', TODAY, state)
+
+    @staticmethod
+    def paid(result):
+        return sorted((r['date'], r['amount']) for r in result['evidence'] if r['status'] == 'paid')
+
+    def test_a_removed_month_file_keeps_its_payments(self):
+        files = {'card-a-2026-10.csv': '2026-10-21,MUSICAPP,20.00,T0,PURCHASE', 'card-a-2026-11.csv': '2026-11-21,MUSICAPP,20.00,T1,PURCHASE'}
+        first, second = self.two_runs(files, lambda d: (d / 'card-a-2026-11.csv').unlink())
+        self.assertEqual(self.paid(second), self.paid(first))
+
+    def test_a_readable_void_wins_over_a_kept_month(self):
+        files = {'card-a-2026-10.csv': '2026-10-21,MUSICAPP,20.00,T1,PURCHASE', 'card-a-2026-11.csv': '2026-11-02,COFFEE,3.00,T2,PURCHASE'}
+        def change(d):
+            (d / 'card-a-2026-10.csv').write_text('wrong,header\n')
+            (d / 'card-a-2026-11.csv').write_text('date,merchant,amount,ref,type\n2026-11-02,MUSICAPP,20.00,T1,VOID\n')
+        first, second = self.two_runs(files, change)
+        self.assertEqual((self.paid(first), self.paid(second), second['complete']), ([('2026-10-21', 20.0)], [], False))
+
+    def test_a_state_that_cannot_be_written_never_stops_the_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'state.json').mkdir()
+            result = evidence.collect({'merchants': self.MERCHANTS}, mail('f:0', '2026-11-20', 'a@billing.example', 'Your payment failed', 'x'), TODAY, str(Path(directory, 'state.json')))
+        self.assertIn('evidence', result)
+
+
+    def test_a_receipts_file_the_refresh_stopped_updating_is_incomplete(self):
+        import contextlib, io, os, sys, time
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as directory:
+            config, receipts = Path(directory, 'c.yaml'), Path(directory, 'r.jsonl')
+            config.write_text('merchants: []\n'); receipts.write_text('')
+            results = []
+            for age_hours in (1, 30):
+                os.utime(receipts, (time.time() - age_hours * 3600,) * 2)
+                out = io.StringIO()
+                with mock.patch.object(sys, 'argv', ['x', '--config', str(config), '--receipts', str(receipts), '--today', '2026-11-29']), contextlib.redirect_stdout(out):
+                    evidence.main()
+                results.append(json.loads(out.getvalue())['complete'])
+        self.assertEqual(results, [True, False])
+
 if __name__ == '__main__':
     unittest.main()

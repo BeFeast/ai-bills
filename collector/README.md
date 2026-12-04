@@ -339,8 +339,10 @@ lifecycle lease) and prints one JSON line per message.
 `~/.local/state/ai-bills/billing-evidence-state.json`, so a payment failure survives a missing receipts file) produces
 `snapshot.billing_evidence`. It reports `complete: false` when a configured statement or the receipts file could not be
 read; alerts then raise but never clear (an open one is held and stays listed), and the dashboard shows a notice.
-A card that cannot be read falls back to its last complete read (kept in the state file), and a failed evidence run
-falls back to the last good output marked `error`/`stale`, so a known payment or failure never vanishes for one run. The config is
+Each statement month read is kept in the state file: a month whose file is broken or gone gives its last read, and a
+readable file always replaces its month (so a correction or a void in a later month still counts). A failed evidence
+run falls back to the last good output marked `error`/`stale`. A receipts file older than `receipts_max_age_hours`
+(config, default 26) counts as an incomplete read: the Gmail refresh keeps the previous file when it fails. The config is
 operator data and stays outside the repo:
 
 ```yaml
