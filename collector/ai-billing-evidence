@@ -3,7 +3,9 @@
 
 Inputs are local files only; this never reads a mailbox or a bank itself.
 - `--config FILE`: operator YAML/JSON, kept outside the repo:
-    merchants:   [{subscription_id, descriptor: regex, payment_method?}]          -- statement lines: payments
+    merchants:   [{subscription_id, descriptor: regex, statement?: card id, payment_method?}] -- statement lines: payments
+                 (a rule naming `statement` reads only that card and wins over rules without one; a line that two
+                 subscriptions' rules match is ambiguous and stays unmatched, so it never closes another plan's failure)
                  [{subscription_id, from?: regex, subject?: regex}]               -- emails: payment failures only
     statements:  [{path: glob, id (stable, one per card), date_column, merchant_column, amount_column,
                    currency_column | currency (required), decimal?: '.'|',', reference_column?, type_column? with
@@ -182,6 +184,22 @@ def match(merchants, **fields):
     return None
 
 
+def statement_match(merchants, descriptor, source):
+    """The rule a statement line belongs to: rules bound to its card first, then rules for any card. A line two
+    subscriptions claim at the same level is ambiguous and matches none: a payment for one plan must never close the
+    failure of another."""
+    rules = [rule for rule in merchants if rule_source(rule) == 'statement' and rule_matches(rule, descriptor=descriptor)]
+    for level in ([r for r in rules if str(r.get('statement') or '') == source], [r for r in rules if not r.get('statement')]):
+        if level:
+            return level[0] if len({str(r['subscription_id']) for r in level}) == 1 else None
+    return None
+
+
+def natural(name):
+    """A file name as text and number runs: 'x (10)' sorts after 'x (9)'."""
+    return tuple((0, int(part), '') if part.isdigit() else (1, 0, part) for part in re.split(r'(\d+)', name) if part)
+
+
 def from_receipts(lines, merchants, today):
     """Payment failures only. A failure names no amount and no card."""
     failures = []
@@ -233,8 +251,9 @@ def statement_rows(config, today):
                 failed.append(Path(path).name); broken.add(source)
                 continue
             # The last by name without the extension, across every path of the card: a corrected export named after the
-            # original ('card-2026-11 (1).csv', 'card-2026-11-v2.csv' after 'card-2026-11.csv') is the one read.
-            key, order = (source, month.group(0)), (Path(path).stem, path)
+            # original ('card-2026-11 (1).csv', 'card-2026-11-v2.csv' after 'card-2026-11.csv') is the one read. Numbers compare as
+            # numbers: a browser's '(10)' download follows '(9)'.
+            key, order = (source, month.group(0)), (natural(Path(path).stem), path)
             if key not in latest or order > latest[key][0]:
                 latest[key] = (order, path, spec)
     # Months in order: a transaction reference seen again in a later month (a void) replaces the earlier line.
@@ -315,7 +334,7 @@ def from_statements(config, merchants, today):
     evidence, unmatched = [], []
     lines, failed = statement_rows(config, today)
     for spec, row, descriptor in lines:
-        rule = match(merchants, descriptor=descriptor)
+        rule = statement_match(merchants, descriptor, str(spec.get('id') or spec.get('path', '')))
         if rule:
             evidence.append({**row, 'subscription_id': rule['subscription_id'], 'payment_method': safe_method(rule.get('payment_method') or spec.get('payment_method'))})
         else:

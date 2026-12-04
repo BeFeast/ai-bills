@@ -500,5 +500,34 @@ class RoundSeventeenTests(unittest.TestCase):
         self.assertEqual(evidence.parse_amount('1 234,56 €', ',')[0], 1234.56)
 
 
+class RoundTwentyOneTests(unittest.TestCase):
+    def spec(self, directory, id, **extra):
+        return {'path': str(Path(directory) / f'{id}-*.csv'), 'id': id, 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD', **extra}
+
+    def test_a_tenth_download_replaces_the_ninth(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'card-a-2026-11 (9).csv').write_text('date,merchant,amount,ref,type\n2026-11-16,MUSICAPP,60.00,T1,PURCHASE\n')
+            Path(directory, 'card-a-2026-11 (10).csv').write_text('date,merchant,amount,ref,type\n2026-11-16,MUSICAPP,60.00,T1,VOID\n')
+            spec = self.spec(directory, 'card-a', reference_column='ref', type_column='type', charge_types=['PURCHASE'])
+            self.assertEqual(evidence.collect({'merchants': [{'subscription_id': 'a', 'descriptor': 'MUSICAPP'}], 'statements': [spec]}, '', TODAY)['evidence'], [])
+
+    def card_b_payment(self, merchants):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'card-b-2026-11.csv').write_text('date,merchant,amount\n2026-11-16,MUSICAPP,60.00\n')
+            result = evidence.collect({'merchants': merchants, 'statements': [self.spec(directory, 'card-a'), self.spec(directory, 'card-b')]}, '', TODAY)
+            return [r['subscription_id'] for r in result['evidence']]
+
+    def test_a_card_bound_rule_takes_its_cards_lines(self):
+        merchants = [{'subscription_id': 'plan-a', 'descriptor': 'MUSICAPP', 'statement': 'card-a'}, {'subscription_id': 'plan-b', 'descriptor': 'MUSICAPP', 'statement': 'card-b'}]
+        self.assertEqual(self.card_b_payment(merchants), ['plan-b'])
+
+    def test_a_line_two_plans_claim_closes_neither(self):
+        merchants = [{'subscription_id': 'plan-a', 'descriptor': 'MUSICAPP'}, {'subscription_id': 'plan-b', 'descriptor': 'MUSICAPP'}]
+        self.assertEqual(self.card_b_payment(merchants), [])
+
+    def test_a_rule_for_another_card_does_not_match(self):
+        self.assertEqual(self.card_b_payment([{'subscription_id': 'plan-a', 'descriptor': 'MUSICAPP', 'statement': 'card-a'}]), [])
+
+
 if __name__ == '__main__':
     unittest.main()
