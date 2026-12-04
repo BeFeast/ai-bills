@@ -132,7 +132,8 @@ def stated_failure(sentence):
 # at 10:30 AM X Corp. <a@b.com> wrote:'): the sender's name or address may hold any punctuation, and earlier new text
 # that happens to start with 'On' ('On December 4, your card was declined.') stays the message's own.
 WROTE = re.compile(r'\bwrote:', re.I)
-ATTRIBUTION_ON = re.compile(r'\bOn\s+(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b|\d)', re.I)
+# 'On' with a capital O, also right after a word: a flattened print view can read 'ThanksOn Fri, Nov 27 …'.
+ATTRIBUTION_ON = re.compile(r'(?<![A-Z])(?-i:On)\s+(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b|\d)', re.I)
 FORWARDED = re.compile(r'-{2,}\s*(?:Original|Forwarded) Message\s*-{2,}', re.I)
 
 

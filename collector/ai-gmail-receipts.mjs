@@ -136,8 +136,13 @@ async function readReceipts(endpoint, accountIndex, query, maxThreads) {
           const date = parsed && !isNaN(parsed) ? parsed.toISOString().slice(0, 10) : '';
           if (!date) throw new Error('unreadable message date');
           const at = stamped && !isNaN(stamped) && date ? date + 'T' + String(stamped.getHours()).padStart(2, '0') + ':' + String(stamped.getMinutes()).padStart(2, '0') + ':00Z' : null;
+          // The message's own text: quoted earlier messages (Gmail's .gmail_quote, any blockquote) are removed, and every
+          // block ends with a line break, because innerText of a detached DOM runs blocks together ('ThanksOn Fri …').
+          const body = node.cloneNode(true);
+          body.querySelectorAll('.gmail_quote, blockquote').forEach(quote => quote.remove());
+          body.querySelectorAll('div, p, br, tr, li, h1, h2, h3, h4, table').forEach(block => block.after('\\n'));
           out.push({ id: id + ':' + index, date, at,
-            from: sender.slice(0, 200), subject: subject.slice(0, 300), text: (node.innerText || '').slice(0, 6000) });
+            from: sender.slice(0, 200), subject: subject.slice(0, 300), text: (body.innerText || body.textContent || '').slice(0, 6000) });
         }
       }
       return out;

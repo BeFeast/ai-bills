@@ -829,5 +829,11 @@ class RoundThirtyFourTests(unittest.TestCase):
         self.assertFalse(evidence.is_failure('Re: Billing', 'Paid, thanks.\nOn 27 Nov 2026, at 10:30, Billing Inc. wrote:\nYour payment failed.', first=False))
 
 
+class RoundThirtySixTests(unittest.TestCase):
+    def test_an_attribution_run_into_the_new_text_is_a_quote(self):
+        self.assertFalse(evidence.is_failure('Re: Billing', 'ThanksOn Fri, Nov 27, 2026 at 10:30 AM Billing <billing@example.com> wrote: Your payment failed.', first=False))
+        self.assertTrue(evidence.is_failure('Billing update', 'Your payment failed. We will retry on Monday.', first=False))
+
+
 if __name__ == '__main__':
     unittest.main()
