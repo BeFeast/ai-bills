@@ -123,10 +123,22 @@ def stated_failure(sentence):
     return bool(found) and not CONDITIONAL.search(sentence[:found.start()])
 
 
+QUOTE_START = re.compile(r'^\s*(?:On\b.{0,200}\bwrote:|-{2,}\s*(?:Original|Forwarded) Message\s*-{2,}|From:\s)', re.I | re.M)
+
+
+def own_text(text):
+    """The message's own text: quoted lines ('> ...') and everything after a reply attribution or a forwarded header are
+    an older message, never a new event."""
+    text = text or ''
+    start = QUOTE_START.search(text)
+    text = text[:start.start()] if start else text
+    return '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('>'))
+
+
 def is_failure(subject, text, first=True):
-    """A stated payment failure in the message text, or in the subject for the first message of a thread (a print view
-    repeats the thread's first subject on every message)."""
-    if any(stated_failure(sentence) for sentence in re.split(r'(?<=[.!?;\n])\s+', text or '')):
+    """A stated payment failure in the message's own text (not a quoted earlier message), or in the subject for the
+    first message of a thread (a print view repeats the thread's first subject on every message)."""
+    if any(stated_failure(sentence) for sentence in re.split(r'(?<=[.!?;\n])\s+', own_text(text))):
         return True
     return bool(first) and stated_failure(subject or '')
 
@@ -239,10 +251,11 @@ def statement_rows(config, today, saved=None):
     cleaned up; a readable month always replaces its kept read. Months merge in order, so a transaction reference in a
     later month (a void) replaces the earlier line whichever way each month was obtained.
 
-    A broken month with no earlier read could hold the void or correction of another month's line: then the card gives
-    no payments at all (its failures stay open, the safe direction). Every broken or missing file counts as unreadable."""
+    A broken or ambiguous month with no earlier read gives nothing; the card's other months still count (dropping them
+    would hide payments that close failures). Such a month could void a line of another month, so the read is
+    incomplete and no alert clears until it is resolved. Every broken, ambiguous or missing file counts as unreadable."""
     saved = saved if isinstance(saved, dict) else {}
-    seen, failed, months_files, broken, specs, months = set(), [], {}, set(), {}, {}
+    seen, failed, months_files, duplicates, specs, months = set(), [], {}, set(), {}, {}
     for spec in config.get('statements') or []:
         if not isinstance(spec, dict):
             continue
@@ -267,8 +280,7 @@ def statement_rows(config, today, saved=None):
         # read and the read is incomplete until the operator leaves one file.
         if len(files) != 1:
             failed.extend(Path(path).name for path, _ in files.values())
-            if not kept:
-                broken.add(source)
+            duplicates.add(f'{source} {month}')
             continue
         (real, (path, spec)), = files.items()
         if real in seen:
@@ -278,8 +290,6 @@ def statement_rows(config, today, saved=None):
             found = read_statement(path, spec, today)
         except (OSError, UnicodeDecodeError, csv.Error):
             failed.append(Path(path).name)
-            if not kept:
-                broken.add(source)
             continue
         read_now.setdefault(source, {})[month] = {'lines': {line_id: [row[1], row[2], row[4]] for line_id, row in found.items()}}
     horizon = (today - timedelta(days=KEEP_DAYS)).strftime('%Y-%m')
@@ -289,14 +299,12 @@ def statement_rows(config, today, saved=None):
         months[source] = {**kept, **read_now.get(source, {})}
     rows = {}
     for source, by_month in months.items():
-        if source in broken:
-            continue
         for month in sorted(by_month):
             for line_id, line in by_month[month]['lines'].items():
                 if isinstance(line, list) and len(line) == 3:
                     rows[line_id] = (specs[source], line[0], line[1], source) if isinstance(line[0], dict) else None
     lines = [row for row in rows.values() if row is not None]
-    return lines, failed, months
+    return lines, failed, months, sorted(duplicates)
 
 
 def read_statement(path, spec, today):
@@ -360,7 +368,7 @@ def read_statement(path, spec, today):
 
 def from_statements(config, merchants, today, saved=None):
     """Payments and unmatched lines of every card; also each card's months, to be kept as their last read."""
-    lines, failed, months = statement_rows(config, today, saved)
+    lines, failed, months, duplicates = statement_rows(config, today, saved)
     evidence, unmatched = [], []
     for spec, row, descriptor, source in lines:
         rule = statement_match(merchants, descriptor, source)
@@ -368,7 +376,7 @@ def from_statements(config, merchants, today, saved=None):
             evidence.append({**row, 'subscription_id': rule['subscription_id'], 'payment_method': safe_method(rule.get('payment_method') or spec.get('payment_method'))})
         else:
             unmatched.append(row)
-    return evidence, recurring(unmatched), failed, months
+    return evidence, recurring(unmatched), failed, months, duplicates
 
 
 def recurring(rows):
@@ -440,7 +448,7 @@ def collect(config, receipts_text='', today=None, state_path=None, receipts_read
         # Without its kept failures and statement months a run can show a failure without the payment that closed it, or
         # lose one: the run fails, and the collector shows the last good output marked incomplete instead.
         raise OSError('billing evidence state unreadable')
-    payments, unknown, unreadable, months = from_statements(config, [r for r in rules if rule_source(r) == 'statement'], today, saved_months)
+    payments, unknown, unreadable, months, duplicates = from_statements(config, [r for r in rules if rule_source(r) == 'statement'], today, saved_months)
     # Failures are kept between runs (emails fall out of the bounded mailbox search). Statement months are kept as their
     # last read (see statement_rows); a readable file always replaces its month, so a correction or a void still counts.
     # An unreadable state is left untouched (write=False); a state that cannot be read or saved makes the read incomplete:
@@ -455,7 +463,10 @@ def collect(config, receipts_text='', today=None, state_path=None, receipts_read
             # `complete`: every configured statement and the receipts file were read. Only a complete read may clear an
             # alert: a missing card or mailbox file proves nothing about a late charge or an unpaid invoice.
             'complete': not unreadable and receipts_read and state_read and state_saved,
-            **({'unreadable_statements': len(unreadable)} if unreadable else {})}
+            **({'unreadable_statements': len(unreadable)} if unreadable else {}),
+            # Card and month with more than one file (no file names, which can hold account digits).
+            **({'duplicate_statement_months': len(duplicates)} if duplicates else {}),
+            **({} if receipts_read else {'receipts_stale': True})}
 
 
 def main():

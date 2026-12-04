@@ -211,6 +211,20 @@ def evaluate(snapshot, rules, now):
         out.append(condition("balance:openrouter", "P4", "warn" if balance < floor else "ok", f"OpenRouter balance ${balance:.2f}", f"Prepaid credits {'below' if balance < floor else 'above'} ${floor:g}", round(balance, 2)))
     return out
 
+def incomplete_reason(billing):
+    """What the operator should fix, in words; payment alerts can raise but not clear until it is."""
+    reasons = []
+    if billing.get("duplicate_statement_months"):
+        reasons.append(f"{billing['duplicate_statement_months']} card month(s) have more than one statement file: keep one file per card and month")
+    if billing.get("receipts_stale"):
+        reasons.append("the Gmail receipts file is missing or not refreshed")
+    if billing.get("error"):
+        reasons.append("the evidence run failed (showing the last good read)")
+    if not reasons:
+        reasons.append("a statement file could not be read")
+    return "; ".join(dict.fromkeys(reasons)) + ". Payment alerts can raise but not clear until it is fixed"
+
+
 def billing_conditions(snapshot, today):
     billing = snapshot.get("billing_evidence")
     if not isinstance(billing, dict):
@@ -223,8 +237,8 @@ def billing_conditions(snapshot, today):
     complete = billing.get("complete") is True and not failed_read
     held = condition("billing-evidence:incomplete", "P4", "warn" if failed_read else "ok",
                      "Billing evidence incomplete" if failed_read else "Billing evidence read",
-                     "A statement or the receipts file could not be read: payment alerts can raise but not clear until it is"
-                     if failed_read else "No unreadable statement or receipts file", billing.get("unreadable_statements") or 0)
+                     incomplete_reason(billing) if failed_read else "No unreadable statement or receipts file",
+                     billing.get("unreadable_statements") or 0)
     if not isinstance(billing.get("evidence"), list):
         return [held]
     # A failed run still carries evidence (the last good output, or an empty list): every payment condition is evaluated

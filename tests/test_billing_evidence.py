@@ -316,8 +316,9 @@ class RoundThirteenTests(unittest.TestCase):
             bad.write_bytes(b'date,merchant,amount\n2026-11-11,MUSICAPP,\xff\xfe60\n')
             specs = [{**self.spec(Path(directory) / 'a-*.csv'), 'id': 'card-a'}, {**self.spec(Path(directory) / 'b-*.csv'), 'id': 'card-b'}]
             result = evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': specs}, '', TODAY)
-            # card-b's November file could hold a void of its October line: none of card-b's payments count.
-            self.assertEqual([(r['date'], r['amount']) for r in result['evidence']], [('2026-11-10', 60.0)])
+            # card-b's unreadable November gives nothing; its October still counts, and the read is incomplete.
+            self.assertEqual(sorted((r['date'], r['amount']) for r in result['evidence']), [('2026-10-10', 60.0), ('2026-11-10', 60.0)])
+            self.assertIs(result['complete'], False)
             self.assertEqual(result['unreadable_statements'], 1)
 
     def test_the_state_keeps_only_failures(self):
@@ -452,10 +453,10 @@ class RoundSeventeenTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for name, text in (('card-2026-12 (1).csv', '2026-12-02,COFFEE,3.00'), ('card-2026-12.csv', '2026-12-01,MUSICAPP,60.00'), ('card-2026-11.csv', '2026-11-30,MUSICAPP,60.00')):
                 Path(directory, name).write_text(f'date,merchant,amount\n{text}\n')
-            # Two files of December across two paths of one card are one ambiguous month: the card gives nothing.
+            # Two files of December across two paths of one card are one ambiguous month: it gives nothing, November counts.
             specs = [self.spec(Path(directory) / name) for name in ('card-2026-11.csv', 'card-2026-12 (1).csv', 'card-2026-12.csv')]
             result = evidence.collect({'merchants': self.MERCHANTS, 'statements': specs}, '', date(2026, 12, 4))
-            self.assertEqual((result['evidence'], result['complete']), ([], False))
+            self.assertEqual(([r['date'] for r in result['evidence']], result['complete'], result['duplicate_statement_months']), (['2026-11-30'], False, 1))
 
     def test_unicode_line_separators_are_refused_in_amounts(self):
         for raw in ('60\u2028123.45', '60\u2029123.45', '60\u0085123.45', '60\t123.45'):
@@ -466,7 +467,8 @@ class RoundSeventeenTests(unittest.TestCase):
             Path(directory, 'card-2026-12.csv').write_text('date,merchant,amount,ref,type\n2026-12-01,MUSICAPP,60.00,T-1,PURCHASE\n')
             Path(directory, 'card-2027-01.csv').write_text('date,merchant,amount,ref,type\n2027-01-02,MUSICAPP,60.00,T-1,VOID,\n')
             result = evidence.collect({'merchants': self.MERCHANTS, 'statements': [self.spec(Path(directory) / '*.csv', reference_column='ref', type_column='type', charge_types=['PURCHASE'])]}, '', date(2027, 1, 5))
-            self.assertEqual((result['evidence'], result['unreadable_statements']), ([], 1))
+            # The broken month gives nothing; the card's other months still count, and the read is incomplete.
+            self.assertEqual(([r['date'] for r in result['evidence']], result['unreadable_statements'], result['complete']), (['2026-12-01'], 1, False))
 
     def test_a_symlinked_name_does_not_hide_the_latest_export(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -486,11 +488,11 @@ class RoundSeventeenTests(unittest.TestCase):
     def test_a_repeated_or_missing_column_fails_the_file(self):
         for header, line in (('date,merchant,amount,ref,type,ref', '2026-12-02,MUSICAPP,60.00,T-1,VOID,'), ('date,merchant,amount,type', '2026-12-02,MUSICAPP,60.00,VOID')):
             result = self.broken_void(header, line)
-            self.assertEqual((result['evidence'], result['unreadable_statements']), ([], 1), header)
+            self.assertEqual(([r['date'] for r in result['evidence']], result['unreadable_statements'], result['complete']), (['2026-11-10'], 1, False), header)
 
     def test_a_quote_inside_a_value_fails_the_file(self):
         result = self.broken_void('date,merchant,amount,ref,type', '2026-12-02,MUSICAPP,60.00,T-1",VOID')
-        self.assertEqual((result['evidence'], result['unreadable_statements']), ([], 1))
+        self.assertEqual(([r['date'] for r in result['evidence']], result['unreadable_statements'], result['complete']), (['2026-11-10'], 1, False))
 
     def test_a_separator_at_the_edge_of_an_amount_is_refused(self):
         for raw in ('60.00\u2029', '\u202860.00', '60.00\u0085', '60.00\n'):
@@ -764,6 +766,31 @@ class RoundTwentyNineTests(unittest.TestCase):
             events = alerts.apply_edges(conditions, directory, datetime(2026, 11, 29, tzinfo=timezone.utc))
         self.assertEqual([e['key'] for e in events], ['billing-evidence:incomplete', 'dunning:plan'])
         self.assertEqual({c['key']: c['state'] for c in conditions}, {'billing-evidence:incomplete': 'warn', 'dunning:plan': 'bad'})
+
+
+class RoundThirtyOneTests(unittest.TestCase):
+    MERCHANTS = [{'subscription_id': 'plan', 'descriptor': 'MUSICAPP'}, {'subscription_id': 'plan', 'from': r'@billing\.example'}]
+
+    def test_a_duplicate_new_month_keeps_the_paid_month(self):
+        with tempfile.TemporaryDirectory() as directory:
+            d = Path(directory); state = str(d / 'state.json')
+            (d / 'card-a-2026-11.csv').write_text('date,merchant,amount\n2026-11-28,MUSICAPP,20.00\n')
+            config = {'merchants': self.MERCHANTS, 'statements': [{'id': 'card-a', 'path': str(d / 'card-a-*.csv'), 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD'}]}
+            failed = mail('f:0', '2026-11-27', 'a@billing.example', 'Your payment failed', 'x')
+            evidence.collect(config, failed, date(2026, 12, 3), state)
+            for name in ('card-a-2026-12.csv', 'card-a-2026-12 (1).csv'):
+                (d / name).write_text('date,merchant,amount\n2026-12-01,COFFEE,3.00\n')
+            result = evidence.collect(config, failed, date(2026, 12, 3), state)
+        snapshot = {'subscriptions': [{'id': 'plan', 'status': 'active'}], 'billing_evidence': result}
+        self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, date(2026, 12, 3))}, {'billing-evidence:incomplete': 'warn', 'dunning:plan': 'ok'})
+        self.assertIn('keep one file per card and month', alerts.incomplete_reason(result))
+
+    def test_a_quoted_earlier_failure_is_not_a_new_one(self):
+        for text in ('Your payment was successful.\nOn Nov 27 we wrote:\n> Your payment failed.',
+                     'Thanks, your card was charged.\n> We could not process your payment.',
+                     'Receipt attached.\n---------- Forwarded message ----------\nYour payment failed.'):
+            self.assertFalse(evidence.is_failure('Receipt', text, first=False), text)
+        self.assertTrue(evidence.is_failure('Receipt', 'Your payment failed.\nOn Nov 27 we wrote:\n> Thanks', first=False))
 
 
 if __name__ == '__main__':
