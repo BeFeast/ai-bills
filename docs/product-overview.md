@@ -104,8 +104,10 @@ receipt}`; free text gives no reliable amount, and a payment wrongly read from a
 config); its decimal mark may be configured (`decimal`), otherwise ambiguous values such as `1.234` are refused, and
 credits (minus, parentheses, `CR`) are never charges; a currency symbol or code in the cell must agree with the
 statement's currency. Statements that mark refunds only in a type column configure `type_column` and `charge_types`.
-With a `reference_column`, a line the bank corrected or voided keeps its id, and the file whose name sorts later in a
-glob replaces it (name corrected exports so they sort after the original). Statement
+A line with more or fewer fields than the header is skipped as malformed. With a `reference_column`, a reference is
+the transaction itself: its last line in a file (and in the file whose name sorts later in a
+glob) is in force, so a correction or a VOID replaces the earlier line (name corrected exports so they sort after the
+original). Statement
 lines are read fresh every run; only payment failures are kept between runs; an unreadable file is skipped and counted
 (`unreadable_statements`) without hiding the others. The overview derives on read, nothing is written to the
 journal:

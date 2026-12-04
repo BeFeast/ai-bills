@@ -349,5 +349,26 @@ class RoundFourteenTests(unittest.TestCase):
         self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}, {'dunning:a': 'bad'})
 
 
+class RoundFifteenTests(unittest.TestCase):
+    def spec(self, path, **extra):
+        return {'path': str(path), 'id': 'card-a', 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', **extra}
+
+    def rows(self, text, **extra):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 's.csv'); path.write_text(text)
+            return evidence.collect({'merchants': [{'subscription_id': 'm', 'descriptor': 'MUSICAPP'}], 'statements': [self.spec(path, **extra)]}, '', TODAY)['evidence']
+
+    def test_the_last_line_of_a_reference_is_in_force(self):
+        refs = {'reference_column': 'ref', 'type_column': 'type', 'charge_types': ['PURCHASE'], 'currency': 'USD'}
+        self.assertEqual(self.rows('date,merchant,amount,ref,type\n2026-11-10,MUSICAPP,60.00,T-1,PURCHASE\n2026-11-10,MUSICAPP,60.00,T-1,VOID\n', **refs), [])
+        self.assertEqual([r['amount'] for r in self.rows('date,merchant,amount,ref,type\n2026-11-10,MUSICAPP,60.00,T-1,PURCHASE\n2026-11-10,MUSICAPP,60.00,T-1,PURCHASE\n', **refs)], [60.0])
+
+    def test_an_unknown_configured_currency_refuses_the_line(self):
+        self.assertEqual(self.rows('date,merchant,amount\n2026-11-10,MUSICAPP,¥60.00\n', currency='CNY'), [])
+
+    def test_a_line_with_extra_or_missing_fields_is_malformed(self):
+        self.assertEqual(self.rows('date,merchant,amount\n2026-11-11,MUSICAPP,1,234.56\n2026-11-12,MUSICAPP\n', currency='USD'), [])
+
+
 if __name__ == '__main__':
     unittest.main()

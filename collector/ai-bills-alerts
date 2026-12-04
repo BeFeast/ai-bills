@@ -223,7 +223,7 @@ def billing_conditions(snapshot, today):
             continue
         rows = by_sub[sub["id"]]; label = sub.get("label") or sub.get("provider") or sub["id"]
         # Same rules as the app: a paid row needs an amount; events order by time when known, and on a day with an
-        # unknown order the payment counts as the later event.
+        # unknown order the failure counts as the later event (dunning stays open).
         def moment(r, paid_row):
             day = str(r.get("paid_through") or r["date"])[:10] if paid_row else r["date"][:10]
             at = r.get("at")

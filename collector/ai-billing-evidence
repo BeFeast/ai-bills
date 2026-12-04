@@ -222,6 +222,10 @@ def read_statement(path, spec, today):
         # a later export of the same period with new lines on top keeps the old ids.
         occurrences = {}
         for row in csv.DictReader(handle):
+            # A line with more or fewer fields than the header is malformed (an unquoted '1,234.56' splits the amount):
+            # it is never read as a charge.
+            if None in row or any(value is None for value in row.values()):
+                continue
             day = parse_date(row.get(spec.get('date_column', 'date'), ''), spec.get('date_format', 'iso'))
             descriptor = (row.get(spec.get('merchant_column', 'merchant')) or '').strip()
             amount, cell_code = parse_amount(row.get(spec.get('amount_column', 'amount')), spec.get('decimal'))
@@ -229,8 +233,10 @@ def read_statement(path, spec, today):
             # symbol) or the config. A code or symbol in the amount cell must agree with it.
             if spec.get('currency_column'):
                 code = to_code(row.get(spec['currency_column']) or '')
+            elif spec.get('currency'):
+                code = to_code(spec['currency'])  # a configured but unknown code refuses the line; a symbol never replaces it
             else:
-                code = to_code(spec.get('currency') or '') or cell_code
+                code = cell_code
             # Statements that mark refunds in a type column (positive amounts) name the types that are charges.
             chargeable = not spec.get('type_column') or (row.get(spec['type_column']) or '').strip() in set(spec.get('charge_types') or [])
             valid = day is not None and day <= today and bool(descriptor) and amount is not None and chargeable \
@@ -240,8 +246,10 @@ def read_statement(path, spec, today):
             reference = (row.get(spec['reference_column']) or '').strip() if spec.get('reference_column') else ''
             if not reference and not valid:
                 continue
+            # A reference is the transaction itself: its last line in the file (and the last file) is the one in force, so
+            # a VOID after a PURCHASE removes it and a repeated line counts once. Lines without one are counted by occurrence.
             fact = ('ref', reference) if reference else (day.isoformat(), descriptor, amount, code)
-            occurrences[fact] = occurrences.get(fact, 0) + 1
+            occurrences[fact] = 1 if reference else occurrences.get(fact, 0) + 1
             # Namespaced by the statement source: its `id`, else its path glob. Never the display name of the card.
             line_id = digest('statement', source, *fact, occurrences[fact])
             rows[line_id] = (spec, {'id': line_id, 'source': digest('source', source)[:12], 'status': 'paid', 'date': day.isoformat(), 'at': None,

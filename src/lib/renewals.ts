@@ -154,8 +154,8 @@ export function chargesFromOneSource(charges: FinancialRecord[]): FinancialRecor
   const evidence = charges.filter(row => row.id.startsWith('evidence-'));
   return (evidence.length ? evidence : charges).slice().sort((a, b) => a.date.localeCompare(b.date) || a.observedAt.localeCompare(b.observedAt));
 }
-/** When an event happened, for ordering a payment against a failure: its time when known, else the end of its day for a
- * payment and the start of the day for a failure (on a day with an unknown order the payment counts as later). */
+/** When an event happened, for ordering a payment against a failure: its time when known, else the start of its day for a
+ * payment and the end of its day for a failure: on a day with an unknown order the failure counts as later. */
 // Without a time, a payment counts from the start of its day and a failure until its end, and a tie keeps the failure
 // open: on one day the failure is never closed by a payment whose order is unknown (the safe direction).
 const moment = (date: string, at: string | null | undefined, paid: boolean) => at && at.slice(0, 10) >= date ? at : `${date}T${paid ? '00:00:00.000' : '23:59:59.999'}Z`;
