@@ -36,7 +36,7 @@ export type SubscriptionCondition =
   /** A cancelled or expired plan was charged after it ended. */
   | { kind: 'charged_while_cancelled'; chargeId: string; chargeDate: string; chargeAmount: number; currency: string };
 /** Collector billing evidence (snapshot `billing_evidence`): paid rows become charges, failed rows are dunning events. */
-export type BillingEvidence = { id: string; subscriptionId: string; status: 'paid' | 'failed'; date: string; at: string | null; amount: number | null; currency: string | null; evidence: 'receipt' | 'statement'; paymentMethod: string | null; merchant: string };
+export type BillingEvidence = { id: string; subscriptionId: string; status: 'paid' | 'failed'; date: string; at: string | null; paidThrough: string | null; amount: number | null; currency: string | null; evidence: 'receipt' | 'statement'; paymentMethod: string | null; merchant: string };
 /** A paid row from a receipt or statement that matches no merchant rule: shown to the operator, never counted. */
 export type UnknownCharge = { date: string; amount: number; currency: string; merchant: string; evidence: 'receipt' | 'statement' };
 /** Within this many days, a charge from another source with the same amount (±2%) and currency is the same payment. */
@@ -106,7 +106,7 @@ const isDay = (value: unknown): value is string => typeof value === 'string' && 
 /** Merchant labels as the collector scrubs them, checked again here: no address, no long number, 40 characters. */
 const label = (value: unknown): string => {
   if (typeof value !== 'string') return 'unknown';
-  const clean = value.replace(/\S+@\S+/g, '').replace(/\p{Nd}[\p{Nd}\s-]{4,}\p{Nd}/gu, '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  const clean = value.replace(/\S+@\S+/g, '').replace(/\p{Nd}(?:[\s.\-/_]*\p{Nd}){4,}/gu, '').replace(/\s+/g, ' ').trim().slice(0, 40);
   return clean || 'unknown';
 };
 export function parseEvidence(input: unknown, safeMethod: (value: unknown) => string | null): { evidence: BillingEvidence[]; unknown: UnknownCharge[] } {
@@ -120,7 +120,8 @@ export function parseEvidence(input: unknown, safeMethod: (value: unknown) => st
     const status = row.status === 'failed' ? 'failed' : row.status === 'paid' ? 'paid' : null;
     if (!status || (status === 'paid' && (money(row.amount) === null || code(row.currency) === null))) return [];
     const at = typeof row.at === 'string' && row.at.slice(0, 10) === row.date && Number.isFinite(Date.parse(row.at)) ? new Date(row.at).toISOString() : null;
-    return [{ id: row.id, subscriptionId: row.subscription_id, status, date: row.date, at, amount: money(row.amount), currency: code(row.currency), evidence: source(row.evidence),
+    const paidThrough = isDay(row.paid_through) && row.paid_through >= row.date ? row.paid_through : null;
+    return [{ id: row.id, subscriptionId: row.subscription_id, status, date: row.date, at, paidThrough, amount: money(row.amount), currency: code(row.currency), evidence: source(row.evidence),
       paymentMethod: safeMethod(row.payment_method), merchant: label(row.merchant) }];
   });
   const unknown = list(root.unknown).flatMap((row): UnknownCharge[] => isDay(row.date) && money(row.amount) !== null && code(row.currency) && label(row.merchant) !== 'unknown'
@@ -131,30 +132,41 @@ export function parseEvidence(input: unknown, safeMethod: (value: unknown) => st
 export function evidenceCharges(evidence: BillingEvidence[], today: string): FinancialRecord[] {
   return evidence.filter(row => row.status === 'paid' && row.date <= today).map(row => ({
     id: `evidence-${row.id}`, sourceId: `collector-${row.evidence}`, sourceRecordId: row.id, accountId: 'collector', provider: 'collector', kind: 'charge',
-    amount: row.amount!, currency: row.currency!, date: row.date, observedAt: row.at ?? `${row.date}T23:59:59.000Z`, subscriptionId: row.subscriptionId, evidence: row.evidence,
+    // `observedAt` orders a payment against a failure: its time when known, else the end of its last part's day.
+    amount: row.amount!, currency: row.currency!, date: row.date, observedAt: row.at && row.at.slice(0, 10) === (row.paidThrough ?? row.date) ? row.at : `${row.paidThrough ?? row.date}T23:59:59.999Z`, subscriptionId: row.subscriptionId, evidence: row.evidence,
     ...(row.paymentMethod ? { paymentMethod: row.paymentMethod } : {}),
   }));
 }
 /** One payment seen in several places (journal, receipt, statement) counts once; the journal wins, then the receipt. */
 export function dedupeCharges(charges: FinancialRecord[]): FinancialRecord[] {
   const rank = (row: FinancialRecord) => row.sourceId === 'collector-statement' ? 2 : row.sourceId === 'collector-receipt' ? 1 : 0;
-  // One-to-one: each kept charge absorbs at most one row from each other source, so separate payments of a similar
-  // amount close together are never collapsed into one.
-  const kept: { row: FinancialRecord; absorbed: Set<number> }[] = [];
-  for (const row of [...charges].sort((a, b) => rank(a) - rank(b) || a.date.localeCompare(b.date))) {
-    const twin = kept.find(other => rank(other.row) !== rank(row) && !other.absorbed.has(rank(row)) && other.row.currency === row.currency
-      && Math.abs(daysBetween(other.row.date, row.date)) <= SAME_PAYMENT_DAYS
-      && Math.abs(other.row.amount - row.amount) <= Math.max(Math.abs(other.row.amount), Math.abs(row.amount)) * PRICE_CHANGE_THRESHOLD + 1e-9);
-    if (twin) twin.absorbed.add(rank(row)); else kept.push({ row, absorbed: new Set() });
+  // Source by source (receipts, then statements) against what is kept: candidate pairs are matched one-to-one, the
+  // closest amounts first (then the closest dates), so the result does not depend on row order. The collector's
+  // alerts use the same rule (ai-bills-alerts `dedupe_paid`).
+  const kept: { row: FinancialRecord; absorbed: Set<number> }[] = charges.filter(row => rank(row) === 0).map(row => ({ row, absorbed: new Set<number>() }));
+  for (const level of [1, 2]) {
+    const rows = charges.filter(row => rank(row) === level);
+    const pairs = rows.flatMap((row, index) => kept.flatMap((other, keptIndex) => {
+      if (other.absorbed.has(level) || other.row.currency !== row.currency) return [];
+      const days = Math.abs(daysBetween(other.row.date, row.date)); const gap = Math.abs(other.row.amount - row.amount) / Math.max(Math.abs(other.row.amount), Math.abs(row.amount));
+      return days <= SAME_PAYMENT_DAYS && gap <= PRICE_CHANGE_THRESHOLD + 1e-9 ? [{ index, keptIndex, gap, days }] : [];
+    })).sort((a, b) => a.gap - b.gap || a.days - b.days || a.index - b.index || a.keptIndex - b.keptIndex);
+    const matched = new Set<number>();
+    for (const pair of pairs) {
+      if (matched.has(pair.index) || kept[pair.keptIndex].absorbed.has(level)) continue;
+      matched.add(pair.index); kept[pair.keptIndex].absorbed.add(level);
+    }
+    kept.push(...rows.filter((_, index) => !matched.has(index)).map(row => ({ row, absorbed: new Set<number>() })));
   }
   return kept.map(entry => entry.row).sort((a, b) => a.date.localeCompare(b.date) || a.observedAt.localeCompare(b.observedAt));
 }
 /** When an event happened, for ordering a payment against a failure: its time when known, else the end of its day for a
  * payment and the start of the day for a failure (on a day with an unknown order the payment counts as later). */
-const moment = (date: string, at: string | null | undefined, paid: boolean) => at && at.slice(0, 10) === date ? at : `${date}T${paid ? '23:59:59.999' : '00:00:00.000'}Z`;
+const moment = (date: string, at: string | null | undefined, paid: boolean) => at && at.slice(0, 10) >= date ? at : `${date}T${paid ? '23:59:59.999' : '00:00:00.000'}Z`;
 /** Dunning: the latest failure has no successful charge on or after it. `since` is the first failure of that run. */
 export function paymentFailure(failures: BillingEvidence[], charges: FinancialRecord[], today: string): SubscriptionCondition | null {
-  const lastPaid = charges.filter(row => row.amount > 0 && row.date <= today).map(row => moment(row.date, row.observedAt, true)).sort().at(-1) ?? '';
+  // Collector charges carry their time in `observedAt`; a journal charge's `observedAt` is when it was recorded, not paid.
+  const lastPaid = charges.filter(row => row.amount > 0 && row.date <= today).map(row => moment(row.date, row.sourceId.startsWith('collector-') ? row.observedAt : null, true)).sort().at(-1) ?? '';
   const open = failures.filter(row => row.status === 'failed' && row.date <= today && moment(row.date, row.at, false) > lastPaid).map(row => row.date).sort();
   return open.length ? { kind: 'payment_failed', since: open[0], lastFailureAt: open.at(-1)! } : null;
 }

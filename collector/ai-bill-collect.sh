@@ -197,9 +197,12 @@ if [ -n "${AI_BILLS_SUBSCRIPTIONS_FILE:-}" ]; then
 fi
 # Renewals: billing evidence from receipt emails (file written by ai-gmail-receipts-refresh on its own schedule)
 # and card statements. Operator config outside the repo maps merchants to subscriptions; unset = no evidence.
-BILLING_EVIDENCE='null'
+# Passed to jq as a file: a year of evidence is far larger than one command-line argument may be.
+BILLING_EVIDENCE_FILE=$(mktemp); trap 'rm -f "$OUT" "$AUTH_FILES" "$PROXY_QUOTA" "$T3_STATE" "$BILLING_EVIDENCE_FILE"' EXIT
+echo null > "$BILLING_EVIDENCE_FILE"
 if [ -n "${AI_BILLS_RENEWALS_CONFIG:-}" ]; then
-  BILLING_EVIDENCE=$(uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-billing-evidence" --config "$AI_BILLS_RENEWALS_CONFIG" ${AI_BILLS_RECEIPTS_FILE:+--receipts "$AI_BILLS_RECEIPTS_FILE"} ${AI_BILLS_EVIDENCE_STATE:+--state "$AI_BILLS_EVIDENCE_STATE"}) || BILLING_EVIDENCE='{"error":"unavailable","evidence":[],"unknown":[]}'
+  uv run --project "$COLLECTOR_DIR" --frozen python "$COLLECTOR_DIR/ai-billing-evidence" --config "$AI_BILLS_RENEWALS_CONFIG" ${AI_BILLS_RECEIPTS_FILE:+--receipts "$AI_BILLS_RECEIPTS_FILE"} ${AI_BILLS_EVIDENCE_STATE:+--state "$AI_BILLS_EVIDENCE_STATE"} > "$BILLING_EVIDENCE_FILE" \
+    && jq -e 'type == "object"' "$BILLING_EVIDENCE_FILE" >/dev/null 2>&1 || echo '{"error":"unavailable","evidence":[],"unknown":[]}' > "$BILLING_EVIDENCE_FILE"
 fi
 PAYMENTS_STATUS=fresh
 PAYMENTS=$(uv run --project "$COLLECTOR_DIR" --frozen python -c "
@@ -245,7 +248,7 @@ jq -n \
   --argjson cost "$COST" --argjson providers "$PROVIDERS" \
   --argjson payments "$PAYMENTS" \
   --argjson subscriptions "$SUBSCRIPTIONS" \
-  --argjson billing_evidence "$BILLING_EVIDENCE" \
+  --slurpfile billing_evidence "$BILLING_EVIDENCE_FILE" \
   --argjson ledger "$LEDGER" \
   --argjson registry "$REGISTRY" \
   --argjson claude_usage "$CLAUDE_USAGE" \
@@ -263,7 +266,7 @@ jq -n \
     usage_ledger: $ledger, claude_usage: $claude_usage, codex_usage: $codex_usage,
     antigravity_usage: $antigravity_usage, meta_usage: $meta_usage, xai_usage: $xai_usage,
     account_quotas:$account_quotas, account_registry: $registry, alerts: $alerts,
-    model_probe: $model_probe} + (if $t3[0] == null then {} else {t3_orchestration: $t3[0]} end) + (if $billing_evidence == null then {} else {billing_evidence: $billing_evidence} end)' > "$OUT"
+    model_probe: $model_probe} + (if $t3[0] == null then {} else {t3_orchestration: $t3[0]} end) + (if $billing_evidence[0] == null then {} else {billing_evidence: $billing_evidence[0]} end)' > "$OUT"
 
 # Hosted instance: PUT the snapshot over HTTPS with a bearer token read from the secret
 # manager at run time. Additive to the SSH/SCP path so both targets can be fed.

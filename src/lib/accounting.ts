@@ -39,8 +39,8 @@ const CHARGE_FIELDS = ['subscriptionId', 'paymentMethod', 'evidence', 'supersede
 export function safePaymentMethod(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
-  // Any Unicode decimal digit counts (full-width digits included).
-  return trimmed && trimmed.length <= 80 && (trimmed.match(/\p{Nd}/gu) ?? []).length <= 4 ? trimmed : null;
+  // Any Unicode decimal digit counts; an address is never a payment method label.
+  return trimmed && trimmed.length <= 80 && !trimmed.includes('@') && (trimmed.match(/\p{Nd}/gu) ?? []).length <= 4 ? trimmed : null;
 }
 export class AccountingInputError extends Error {}
 export class AccountingConflictError extends Error {}

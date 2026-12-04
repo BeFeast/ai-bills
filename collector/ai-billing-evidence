@@ -5,7 +5,7 @@ Inputs are local files only; this never reads a mailbox or a bank itself.
 - `--receipts FILE`: JSON lines {id, date, at?, from, subject, text} (written by ai-gmail-receipts-refresh).
 - `--config FILE`: operator YAML/JSON, kept outside the repo:
     merchants:   [{subscription_id, from?: regex, subject?: regex, descriptor?: regex, payment_method?}]
-    statements:  [{path: glob, date_column, merchant_column, amount_column, currency_column?, currency?,
+    statements:  [{path: glob, id?, date_column, merchant_column, amount_column, currency_column?, currency?,
                    date_format: iso|dmy|mdy, payment_method?}]
 - `--state FILE`: evidence kept between runs (append by id, pruned after KEEP_DAYS), so a payment failure does
   not vanish when it falls out of the bounded mailbox search. Only the collector reads and writes it.
@@ -95,27 +95,47 @@ def amounts(text):
     return out
 
 
+PAID_LINE = re.compile(r"amount paid|you(?:'ve| have)? paid|been charged|amount charged|total (?:charged|paid)|payment of", re.I)
+
+
 def receipt_amount(text):
-    """The charged total: the amount on a 'total / amount paid' line (last such line wins), else none."""
-    for line in reversed((text or '').splitlines()):
-        if TOTAL.search(line) and not DUE.search(line):
+    """The charged amount. A line that says what was paid decides (a zero there means nothing was paid); otherwise a
+    'total' line counts only when no amount is still due."""
+    lines = (text or '').splitlines()
+    for line in reversed(lines):
+        if PAID_LINE.search(line) and not DUE.search(line):
+            found = amounts(line)
+            if found:
+                return found[-1] if found[-1][0] > 0 else (None, None)
+    if any(DUE.search(line) and any(a[0] > 0 for a in amounts(line)) for line in lines):
+        return (None, None)
+    for line in reversed(lines):
+        if TOTAL.search(line):
             found = [a for a in amounts(line) if a[0] > 0]
             if found:
                 return found[-1]
     return (None, None)
 
 
-def classify(subject, text):
-    """'failed', 'paid' or None. The message text decides before the subject: a thread's print view repeats the
-    first subject for every message, so a later success in a 'payment failed' thread is still a success."""
-    sentences = re.split(r'(?<=[.!?\n])\s+', text or '')
-    failed_text = any(FAILED.search(s) and not CONDITIONAL.search(s) for s in sentences)
+def stated_failure(sentence):
+    """A failure phrase that is stated, not hypothetical: no 'if / in case / should' before it in its sentence."""
+    found = FAILED.search(sentence)
+    return bool(found) and not CONDITIONAL.search(sentence[:found.start()])
+
+
+def classify(subject, text, first=True):
+    """'failed', 'paid' or None. The message text decides first. A print view repeats the thread's first subject on
+    every message, so the subject is read only for the first message of a thread (`first`)."""
+    sentences = re.split(r'(?<=[.!?;\n])\s+', text or '')
+    failed_text = any(stated_failure(s) for s in sentences)
     paid_text = bool(PAID.search(text or '')) and not failed_text
     if paid_text:
         return 'paid'
     if failed_text:
         return 'failed'
-    if FAILED.search(subject or ''):
+    if not first:
+        return None
+    if stated_failure(subject or ''):
         return 'failed'
     if PAID.search(subject or '') and not DUE.search(subject or '') and not DUE.search(text or ''):
         return 'paid'
@@ -139,13 +159,14 @@ def parse_date(value, fmt='iso'):
 def scrub(label):
     """A merchant label safe for the snapshot: no address, no long number, at most 40 characters."""
     label = re.sub(r'\S+@\S+', '', str(label or ''))
-    label = re.sub(r'\d[\d\s-]{4,}\d', '', label)
+    # Any run of more than four digits, whatever separates them (spaces, dots, dashes, slashes).
+    label = re.sub(r'\d(?:[\s.\-/_]*\d){4,}', '', label)
     return re.sub(r'\s+', ' ', label).strip()[:40] or 'unknown'
 
 
 def safe_method(value):
     """Payment method from operator config, last four digits at most."""
-    if not isinstance(value, str) or len(value) > 80 or len(re.findall(r'\d', value)) > 4:
+    if not isinstance(value, str) or len(value) > 80 or len(re.findall(r'\d', value)) > 4 or '@' in value:
         return None
     return value.strip() or None
 
@@ -176,7 +197,7 @@ def from_receipts(lines, merchants, today):
         if day is None or day > today:
             continue
         sender, subject, text = str(message.get('from', '')), str(message.get('subject', '')), str(message.get('text', ''))
-        status = classify(subject, text)
+        status = classify(subject, text, first=str(message.get('id', '')).endswith(':0'))
         if status is None:
             continue
         amount, code = receipt_amount(text) if status == 'paid' else (None, None)
@@ -204,18 +225,24 @@ def statement_rows(config, today):
                 continue
             seen.add(real)
             with open(path, newline='', encoding='utf-8-sig') as handle:
-                for index, row in enumerate(csv.DictReader(handle)):
+                # A line's id is its facts plus how many identical lines came before it in the file, never its position:
+                # a later export of the same period with new lines on top keeps the old ids.
+                occurrences = {}
+                for row in csv.DictReader(handle):
                     day = parse_date(row.get(spec.get('date_column', 'date'), ''), spec.get('date_format', 'iso'))
                     descriptor = (row.get(spec.get('merchant_column', 'merchant')) or '').strip()
                     raw = (row.get(spec.get('amount_column', 'amount')) or '').strip()
-                    negative = raw.startswith(('-', '−', '(')) or raw.endswith(('-', ')'))
+                    negative = any(mark in raw for mark in ('-', '−', '('))
                     amount = parse_number(re.sub(r'[^\d.,]', '', raw))
                     if day is None or day > today or not descriptor or amount is None or negative or amount <= 0:
                         continue
                     code = to_code(row.get(spec['currency_column']) if spec.get('currency_column') else spec.get('currency') or 'USD')
                     if code is None:
                         continue
-                    rows.append((spec, {'id': digest('statement', Path(real).name, index, day, descriptor, amount), 'status': 'paid', 'date': day.isoformat(), 'at': None,
+                    fact = (day.isoformat(), descriptor, amount, code)
+                    occurrences[fact] = occurrences.get(fact, 0) + 1
+                    # Namespaced by the card (or an explicit statement id), not the file path: the same card's lines keep their ids.
+                    rows.append((spec, {'id': digest('statement', spec.get('id') or spec.get('payment_method') or '', *fact, occurrences[fact]), 'status': 'paid', 'date': day.isoformat(), 'at': None,
                                         'amount': amount, 'currency': code, 'evidence': 'statement', 'merchant': scrub(descriptor)}, descriptor))
     return rows
 
@@ -257,8 +284,9 @@ def merge_parts(rows):
             current['amount'] = round(current['amount'] + row['amount'], 3)
             current['id'] = digest(current['id'], row['id'])
             current['at'] = max(filter(None, [current.get('at'), row.get('at')]), default=None)
+            current['paid_through'] = row['date']
         else:
-            current = {**row, 'first': row['date']}
+            current = {**row, 'first': row['date'], 'paid_through': row['date']}
             merged.append(current)
     for row in merged:
         row.pop('first')

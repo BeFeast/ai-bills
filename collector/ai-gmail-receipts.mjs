@@ -14,8 +14,9 @@ const origin = 'https://mail.google.com';
 
 async function lease(profileId) {
   const base = process.env.AI_BILLS_BROWSER_LIFECYCLE_URL; const token = process.env.AI_BILLS_BROWSER_LIFECYCLE_TOKEN;
-  if (!base || !profileId) return null;
-  if (!token || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$/.test(profileId)) throw new Error('Incomplete browser lifecycle configuration');
+  if (!base) return null;
+  // A configured lifecycle is never bypassed: an account without a profile id is a configuration error.
+  if (!profileId || !token || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$/.test(profileId)) throw new Error('Incomplete browser lifecycle configuration');
   const root = base.replace(/\/$/, '');
   const deadline = Date.now() + 90_000;
   for (let attempt = 0; Date.now() < deadline; attempt++) {
@@ -114,6 +115,8 @@ async function readReceipts(endpoint, accountIndex, query, maxThreads) {
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
         // A print view holds every message of the thread; each one is a .message table.
         const messages = [...doc.querySelectorAll('.message')];
+        // A print view without messages is not an empty thread: the page changed or did not load. Fail the read.
+        if (!messages.length) throw new Error('empty print view');
         const subject = (doc.querySelector('.maincontent .hP, .maincontent font b, title')?.textContent || '').trim();
         for (const [index, node] of messages.entries()) {
           const header = node.querySelector('table')?.innerText || '';
@@ -124,6 +127,7 @@ async function readReceipts(endpoint, accountIndex, query, maxThreads) {
           const parsed = when ? new Date(when + ' 12:00 UTC') : null;
           const stamped = when && time ? new Date(when + ' ' + time) : null;
           const date = parsed && !isNaN(parsed) ? parsed.toISOString().slice(0, 10) : '';
+          if (!date) throw new Error('unreadable message date');
           const at = stamped && !isNaN(stamped) && date ? date + 'T' + String(stamped.getHours()).padStart(2, '0') + ':' + String(stamped.getMinutes()).padStart(2, '0') + ':00Z' : null;
           out.push({ id: id + ':' + index, date, at,
             from: sender.slice(0, 200), subject: subject.slice(0, 300), text: (node.innerText || '').slice(0, 6000) });

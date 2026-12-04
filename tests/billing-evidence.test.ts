@@ -132,3 +132,25 @@ describe('review regressions', () => {
     expect(renderToStaticMarkup(createElement(ProductOverviewPanel, { data, accounts: [], view: 'subscriptions', onView: () => {} }))).toContain('payment failed, past due');
   });
 });
+
+describe('round 2 regressions', () => {
+  it('matches payments across sources one-to-one regardless of row order', async () => {
+    const { dedupeCharges } = await import('../src/lib/renewals');
+    const journal = (id: string, date: string, amount: number) => validateRecord({ sourceId: 'manual', sourceRecordId: id, accountId: 'f', provider: 'f', kind: 'charge', subscriptionId: 's', amount, currency: 'USD', date, evidence: 'billing_page' });
+    const receipt = (id: string, date: string, amount: number) => ({ ...journal(id, date, amount), id: `evidence-${id}`, sourceId: 'collector-receipt' });
+    const rows = [journal('j1', '2026-12-02', 100), journal('j2', '2026-12-03', 103), receipt('r1', '2026-12-01', 101.5), receipt('r2', '2026-12-05', 99.5)];
+    for (const order of [rows, [...rows].reverse()]) expect(dedupeCharges(order).map(row => row.amount)).toEqual([100, 103]);
+  });
+
+  it('closes a failure with a merged payment whose last part came after it', () => {
+    const merged = { evidence: [{ ...ev('m', 'chat-plus', 'paid', '2026-11-05', 70, 'ILS'), paid_through: '2026-11-07' }, ev('f', 'chat-plus', 'failed', '2026-11-06', null, null)] };
+    expect(byId(build(merged))['chat-plus'].status).toBe('active');
+  });
+
+  it('refuses addresses as payment methods and scrubs dotted card numbers from merchant labels', () => {
+    const odd = { evidence: [{ ...ev('a', 'removed', 'paid', '2026-11-10', 9, 'USD'), payment_method: 'PayPal owner@example.invalid', merchant: 'PAY 4111.1111.1111.1111 STREAM' }] };
+    expect(build(odd).unknownCharges).toEqual([{ date: '2026-11-10', amount: 9, currency: 'USD', merchant: 'PAY STREAM', evidence: 'receipt' }]);
+    const method = { evidence: [{ ...ev('b', 'chat-plus', 'paid', '2026-11-07', 70, 'ILS'), payment_method: 'PayPal owner@example.invalid' }] };
+    expect(byId(build(method))['chat-plus'].lastCharge?.paymentMethod).toBeNull();
+  });
+});

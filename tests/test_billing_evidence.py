@@ -187,5 +187,60 @@ class GmailRefreshTests(unittest.TestCase):
             self.assertEqual(output.read_text(), '{"id":"1"}\n{"id":"2"}\n')
 
 
+class RoundTwoTests(unittest.TestCase):
+    def test_zero_paid_invoice_and_due_total_are_not_payments(self):
+        text = 'Amount paid $0.00\nTotal $60.00\nAmount due $60.00'
+        self.assertEqual(evidence.receipt_amount(text), (None, None))
+        found, _ = evidence.from_receipts([mail('i:0', '2026-11-20', 'X <a@billing.codetool.example>', 'Your receipt', text)], MERCHANTS, TODAY)
+        self.assertEqual(found, [])
+
+    def test_stated_failure_before_a_conditional_clause_is_a_failure(self):
+        self.assertEqual(evidence.classify('Billing', 'Your payment failed; if you wish to keep your plan, update your card.'), 'failed')
+        self.assertIsNone(evidence.classify('Payment failed', 'Your billing details were updated.', first=False))
+
+    def test_minus_inside_a_statement_amount_is_a_credit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 's.csv'
+            path.write_text('date,merchant,amount\n2026-10-07,MUSICAPP,USD -60.00\n2026-10-08,MUSICAPP,60.00\n')
+            config = {'merchants': [{'subscription_id': 'music-app', 'descriptor': 'MUSICAPP'}],
+                      'statements': [{'path': str(path), 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD'}]}
+            self.assertEqual([r['amount'] for r in evidence.collect(config, '', TODAY)['evidence']], [60.0])
+
+    def test_dotted_card_numbers_and_addresses_are_scrubbed(self):
+        self.assertEqual(evidence.scrub('PAY 4111.1111.1111.1111 STREAM'), 'PAY STREAM')
+        self.assertIsNone(evidence.safe_method('PayPal owner@example.invalid'))
+
+    def test_a_later_export_with_new_lines_on_top_keeps_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 's.csv'; state = str(Path(directory) / 'state.json')
+            config = {'merchants': [{'subscription_id': 'music-app', 'descriptor': 'MUSICAPP'}],
+                      'statements': [{'path': str(path), 'date_column': 'date', 'merchant_column': 'merchant', 'amount_column': 'amount', 'currency': 'USD'}]}
+            path.write_text('date,merchant,amount\n2026-10-08,MUSICAPP,60.00\n')
+            evidence.collect(config, '', TODAY, state)
+            path.write_text('date,merchant,amount\n2026-11-01,COFFEE,3.00\n2026-10-08,MUSICAPP,60.00\n')
+            self.assertEqual([r['amount'] for r in evidence.collect(config, '', TODAY, state)['evidence']], [60.0])
+
+    def test_alerts_drop_a_statement_twin_of_a_receipt_and_use_the_last_part_day(self):
+        rows = [{'subscription_id': 'a', 'status': 'paid', 'evidence': 'receipt', 'date': '2026-11-20', 'at': '2026-11-20T08:00:00Z', 'amount': 60, 'currency': 'USD'},
+                {'subscription_id': 'a', 'status': 'failed', 'evidence': 'receipt', 'date': '2026-11-20', 'at': '2026-11-20T18:00:00Z'},
+                {'subscription_id': 'a', 'status': 'paid', 'evidence': 'statement', 'date': '2026-11-20', 'amount': 60, 'currency': 'USD'},
+                {'subscription_id': 'b', 'status': 'paid', 'evidence': 'receipt', 'date': '2026-11-05', 'paid_through': '2026-11-07', 'amount': 60, 'currency': 'USD'},
+                {'subscription_id': 'b', 'status': 'failed', 'evidence': 'receipt', 'date': '2026-11-06'}]
+        snapshot = {'billing_evidence': {'evidence': rows}, 'subscriptions': [{'id': 'a', 'status': 'active'}, {'id': 'b', 'status': 'active'}]}
+        self.assertEqual({c['key']: c['state'] for c in alerts.billing_conditions(snapshot, TODAY)}, {'dunning:a': 'bad', 'dunning:b': 'ok'})
+
+    def test_merged_parts_carry_the_last_day(self):
+        rows = [{'id': d, 'subscription_id': 's', 'status': 'paid', 'date': d, 'at': None, 'amount': 10.0, 'currency': 'USD', 'evidence': 'receipt'} for d in ('2026-11-05', '2026-11-07')]
+        merged = evidence.merge_parts(rows)
+        self.assertEqual([(r['date'], r['paid_through'], r['amount']) for r in merged], [('2026-11-05', '2026-11-07', 20.0)])
+
+    def test_reader_refuses_to_bypass_a_configured_lifecycle(self):
+        import os, subprocess
+        reader = Path(__file__).parents[1] / 'collector' / 'ai-gmail-receipts.mjs'
+        env = {**os.environ, 'AI_BILLS_BROWSER_LIFECYCLE_URL': 'http://127.0.0.1:9', 'AI_BILLS_BROWSER_LIFECYCLE_TOKEN': 'x'}
+        result = subprocess.run(['node', str(reader), 'http://127.0.0.1:9/', '0', 'receipt'], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual((result.returncode, result.stdout), (1, ''))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -211,6 +211,25 @@ def evaluate(snapshot, rules, now):
         out.append(condition("balance:openrouter", "P4", "warn" if balance < floor else "ok", f"OpenRouter balance ${balance:.2f}", f"Prepaid credits {'below' if balance < floor else 'above'} ${floor:g}", round(balance, 2)))
     return out
 
+def dedupe_paid(rows):
+    """Same rule as the app (src/lib/renewals.ts dedupeCharges, without the journal): a statement line that is the same
+    payment as a receipt (same currency, amount within 2%, dates within 3 days) is dropped, matched one-to-one with the
+    closest amounts first."""
+    receipts = [r for r in rows if r.get("evidence") != "statement"]
+    statements = [r for r in rows if r.get("evidence") == "statement"]
+    def gap(a, b):
+        return abs(a["amount"] - b["amount"]) / max(abs(a["amount"]), abs(b["amount"]))
+    def days(a, b):
+        return abs((date.fromisoformat(a["date"][:10]) - date.fromisoformat(b["date"][:10])).days)
+    pairs = sorted((gap(s, r), days(s, r), i, j) for i, s in enumerate(statements) for j, r in enumerate(receipts)
+                   if s.get("currency") == r.get("currency") and days(s, r) <= 3 and gap(s, r) <= 0.02 + 1e-9)
+    used_s, used_r = set(), set()
+    for _, _, i, j in pairs:
+        if i not in used_s and j not in used_r:
+            used_s.add(i); used_r.add(j)
+    return receipts + [s for i, s in enumerate(statements) if i not in used_s]
+
+
 def billing_conditions(snapshot, today):
     evidence = (snapshot.get("billing_evidence") or {}).get("evidence") or []
     by_sub = {}
@@ -225,9 +244,10 @@ def billing_conditions(snapshot, today):
         # Same rules as the app: a paid row needs an amount; events order by time when known, and on a day with an
         # unknown order the payment counts as the later event.
         def moment(r, paid_row):
+            day = str(r.get("paid_through") or r["date"])[:10] if paid_row else r["date"][:10]
             at = r.get("at")
-            return at if isinstance(at, str) and at[:10] == r["date"][:10] else r["date"][:10] + ("T23:59:59" if paid_row else "T00:00:00")
-        paid_rows = [r for r in rows if r.get("status") == "paid" and isinstance(r.get("amount"), (int, float)) and r["amount"] > 0]
+            return at[:19] if isinstance(at, str) and at[:10] >= r["date"][:10] and (not paid_row or at[:10] == day) else day + ("T23:59:59" if paid_row else "T00:00:00")
+        paid_rows = dedupe_paid([r for r in rows if r.get("status") == "paid" and isinstance(r.get("amount"), (int, float)) and r["amount"] > 0])
         paid = sorted(r["date"][:10] for r in paid_rows)
         last_paid = max((moment(r, True) for r in paid_rows), default="")
         failed = sorted(r["date"][:10] for r in rows if r.get("status") == "failed" and moment(r, False) > last_paid)
