@@ -705,7 +705,12 @@ def rows_for(day, keymap=None, *, start=None, end=None):
         raise FileNotFoundError('Token ledger source is unavailable')
     if day and start is None and end is None:
         try:
-            start = end = date.fromisoformat(day)
+            # Resolve over the same partitions the rollup reads for D's whole month, so a
+            # copy of the same attempt written days away (another partition) is resolved
+            # together with it and every day agrees with the month.
+            when = date.fromisoformat(day)
+            start = when.replace(day=1)
+            end = (start + timedelta(days=32)).replace(day=1) - timedelta(days=1)
         except ValueError:
             pass  # not a date: nothing matches, but read as before
     files = list(ledger_files(start, end))

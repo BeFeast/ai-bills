@@ -316,6 +316,17 @@ class AttemptIdentityUnits(unittest.TestCase):
         REPORT.KEYMAP = str(Path(self.directory.name, 'no-keymap.json'))
         self.ledger = Path(self.directory.name, 'ledger-2026-09.jsonl')
 
+    def test_day_report_resolves_copies_written_to_another_month_partition(self):
+        # The complete copy sits in the August partition, an incomplete copy of the same
+        # attempt was written days later into September. `--day` for a September day must
+        # still see the August copy, or the loser would count on its own day.
+        winner = proxy(ts='2026-08-31T12:00:00Z')
+        loser = proxy(complete=False, ts='2026-09-03T12:00:00Z')
+        Path(self.directory.name, 'ledger-2026-08.jsonl').write_text(json.dumps(winner) + '\n')
+        self.ledger.write_text(json.dumps(loser) + '\n')
+        self.assertEqual(list(REPORT.rows_for('2026-09-03', keymap={})), [])
+        self.assertEqual(len(list(REPORT.rows_for('2026-08-31', keymap={}))), 1)
+
     def test_request_id_alone_never_merges_retries(self):
         keys = [REPORT.attempt_keys(proxy(number)) for number in (1, 2)]
         self.assertNotEqual(keys[0]['C'], keys[1]['C'])

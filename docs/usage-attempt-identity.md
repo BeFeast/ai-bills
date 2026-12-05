@@ -110,7 +110,9 @@ re-imports.
   emitted row carries that `ts`.
 - Day, month and rolling-window filters apply to the emitted rows, after
   identities are resolved and times carried. `ai-usage-report --day D` resolves
-  over the ledger partitions around `D` and then keeps the rows whose carried
+  over the same partitions the rollup reads for `D`'s whole month (the month plus
+  the two-day halo on both sides), so copies of one attempt written days apart are
+  still resolved together, and then keeps the rows whose carried
   `ts` falls on `D`, exactly as the rollup assigns days. A day filter applied
   while reading would hide copies from resolution: an incomplete dated copy
   would win on its own day while the complete undated copy of the same attempt
