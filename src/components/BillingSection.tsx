@@ -20,13 +20,13 @@ function BillingTable({ title, heads, rows, mono = [], empty = 'No data.' }: { t
 
 function LedgerTables({ ledger }: { ledger: BillingLedger }) {
   const rows = (groups: BillingLedger['byClient']): Cells[] =>
-    groups.map((g) => [g.name, fmtTokens(g.tokens), String(g.requests), fmtMoney(g.apiEquivalentUsd), fmtMoney(g.marginalUsd)]);
+    groups.map((g) => [g.name, g.tokenUsageUnknown ? `≥ ${fmtTokens(g.tokens)} known` : fmtTokens(g.tokens), String(g.requests), fmtMoney(g.apiEquivalentUsd), fmtMoney(g.marginalUsd)]);
   const unpriced = Object.entries(ledger.unpriced);
   return (
     <Fragment>
       <BillingTable title={`Token estimates today — by client (${ledger.requests} requests, ${ledger.failed} failed)`} heads={['Client', 'Tokens', 'Req', 'If billed by API', 'Marginal estimate']} rows={rows(ledger.byClient)} mono={[1, 2, 3, 4]} />
       <BillingTable title="Token estimates today — by model" heads={['Model', 'Tokens', 'Req', 'If billed by API', 'Marginal estimate']} rows={rows(ledger.byModel)} mono={[1, 2, 3, 4]} />
-      <BillingTable title="Token mix today" heads={['Kind', 'Tokens']} rows={[
+      <BillingTable title={ledger.tokenUsageUnknown ? "Known token subtotal today — usage incomplete" : "Token mix today"} heads={['Kind', 'Tokens']} rows={[
         ['Input (uncached)', fmtTokens(ledger.tokens.inUncached)],
         ['Cache read', fmtTokens(ledger.tokens.cacheRead)],
         ['Cache write', fmtTokens(ledger.tokens.cacheWrite)],

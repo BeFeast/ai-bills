@@ -54,71 +54,416 @@ def drain(token):
 
 _PREFIXED_KEY = re.compile(r"^(?:sk|pk|rk|ak)[-_]", re.I)
 
-def account_label(value, keymap):
-    """The proxy reports the requesting client key as `source` when no credential identity applies,
-    and upstream-key providers log their upstream key there. Neither may reach the ledger: a known
-    client key becomes `client-key:<label>`, any other key-shaped value `key:sha256:<10 hex>`.
-    Kept in step with credential_label() in ai-usage-report, which also covers older ledger rows."""
-    if isinstance(value, str) and value in keymap and isinstance(keymap[value], str) and keymap[value].strip():
-        return "client-key:" + keymap[value].strip()
+def _fingerprint(token):
+    return "key:sha256:" + hashlib.sha256(token.encode()).hexdigest()[:10]
+
+def _opaque_secret(text):
+    # A long run with digits and no path separator. An all-digit run counts too: a
+    # 32-digit number is not an identity either.
+    # A bare 32+ alphanumeric run with no separator at all counts even without a digit:
+    # no account or client label looks like that, a letters-only key does.
+    return len(text) >= 32 and "/" not in text and (any(ch.isdigit() for ch in text) or text.isalnum())
+
+def key_shaped(value):
+    """A credential rather than an identity: a prefixed key (sk-/pk-/rk-/ak-), or a long
+    opaque token with no '@', whitespace or '/'. An e-mail-like label is never one, even
+    when it also happens to be long — '@' is never treated as a reason to stop looking
+    for a key elsewhere in the string (that bypass is exactly what leaked a compound
+    value like 'operator@example.com key=sk-...')."""
     if not isinstance(value, str):
-        return value
+        return False
     text = value.strip()
     if not text or "@" in text or any(ch.isspace() for ch in text) or text.startswith(("client-key:", "key:sha256:")):
-        return value
-    if _PREFIXED_KEY.match(text) or (len(text) >= 32 and "/" not in text and any(ch.isdigit() for ch in text) and any(ch.isalpha() for ch in text)):
-        return "key:sha256:" + hashlib.sha256(text.encode()).hexdigest()[:10]
+        return False
+    return bool(_PREFIXED_KEY.match(text)) or _opaque_secret(text)
+
+# One token char, or that same octet percent-encoded (a URL query value) — a key split
+# across a JSON quote, a percent-encoded delimiter or a wrapped log line must still be
+# recognised as one contiguous token, not several fragments too short to match alone.
+_TOKEN_CHAR = r"(?:[A-Za-z0-9+/_.=-]|%[0-9A-Fa-f]{2})"
+_HEADER_SEP = r"(?:[:=]|%3[Ad])"
+
+# A secret anywhere inside free text, not only a whole-field match: a prefixed key
+# (sk-/pk-/rk-/ak-), a Bearer or x-api-key value (however short, however it is quoted,
+# percent-encoded or wrapped across a newline), or a long opaque base64/hex token.
+_SECRET_TOKEN = re.compile(
+    r"(?P<bearer>\bBearer\s+)(?P<bearer_token>(?:" + _TOKEN_CHAR + r"|\r?\n)+)"
+    r"|(?P<header>\bx-api-key[\"']?\s*" + _HEADER_SEP + r"\s*[\"']?)(?P<header_token>(?:" + _TOKEN_CHAR + r"|\r?\n)+)"
+    r"|(?P<prefixed>\b(?:sk|pk|rk|ak)[-_]" + _TOKEN_CHAR + r"+)"
+    r"|(?P<opaque>\b[A-Za-z0-9_-]{32,}\b)",
+    re.IGNORECASE,
+)
+
+def scrub_secrets(text):
+    """Last-resort mask for the label fields that can carry user- or operator-provided
+    text (`source`, `account`, `client`): catches a key-shaped token anywhere inside it,
+    not only when the whole string is one. Reuses the #112 fingerprint so the same
+    credential always masks to the same label."""
+    def repl(m):
+        if m["bearer_token"] is not None:
+            return m["bearer"] + _fingerprint(m["bearer_token"])
+        if m["header_token"] is not None:
+            return m["header"] + _fingerprint(m["header_token"])
+        if m["prefixed"] is not None:
+            return _fingerprint(m["prefixed"])
+        token = m["opaque"]
+        return _fingerprint(token) if _opaque_secret(token) else token
+    return _SECRET_TOKEN.sub(repl, text)
+
+def _masked_text(text):
+    if key_shaped(text):
+        return _fingerprint(text.strip())
+    # A key hidden by percent-encoding or split across lines is only visible once the
+    # text is decoded and joined; if that form reveals one, the whole label is masked.
+    # Line breaks are joined together with the indentation around them (a folded
+    # header or a wrapped log line continues on an indented line).
+    joined = re.sub(r"[ \t]*(?:\r\n|\r|\n)[ \t]*", "", urllib.parse.unquote(text))
+    if joined != text and (key_shaped(joined) or scrub_secrets(joined) != joined):
+        return _fingerprint(text.strip())
+    return scrub_secrets(text)
+
+def account_label(value, keymap):
+    """The proxy reports the requesting client key as `source` when no credential identity
+    applies, and upstream-key providers log their upstream key there. Neither may reach the
+    ledger (#112): a known client key becomes `client-key:<label>`, any other whole-value
+    key becomes `key:sha256:<10 hex>`, and a compound value (an e-mail with an embedded key,
+    `Bearer sk-...`) gets the last-resort scrubber. A value that is not a string is null —
+    never stringified. Kept in step with credential_label() in ai-usage-report, which also
+    covers older ledger rows."""
+    if not isinstance(value, str):
+        return None
+    label = keymap.get(value) if isinstance(keymap, dict) else None
+    if isinstance(label, str) and label.strip():
+        return "client-key:" + _masked_text(label.strip())
+    return _masked_text(value)
+
+def client_label(api_key, keymap):
+    """The keymap label of the requesting client key. The key itself is never written; an
+    unknown key is `unattributed`, a label that is not a string is null, and a label that
+    looks like a key is masked like `account`."""
+    label = keymap.get(api_key, "unattributed") if isinstance(api_key, str) and isinstance(keymap, dict) else "unattributed"
+    return _masked_text(label) if isinstance(label, str) else None
+
+# ---- Typed ledger schema ---------------------------------------------------------------
+# Every value the tap writes, in `usage_event` and in the duplicated top-level columns,
+# passes one of these checks. A value that fails is written as null: it is never coerced,
+# truncated or stringified, so a credential placed in any input field cannot reach the line.
+
+_CODE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,127}$")
+_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$")
+# A key prefix at the start or after a separator ('req:sk-...', 'models/sk-...').
+_EMBEDDED_KEY = re.compile(r"(?:^|[._:/@+\[\]-])(?:sk|pk|rk|ak)[-_]", re.I)
+_ALNUM_RUN = re.compile(r"[A-Za-z0-9]+")
+
+def _long_run(text, length):
+    """Any separator-free alphanumeric run of at least `length` characters, all-hex,
+    all-letter or all-digit alike: real ids keep their random part shorter and split by
+    separators (UUIDs, req_/msg_/chatcmpl- prefixes); a bare key does not."""
+    return any(len(run) >= length for run in _ALNUM_RUN.findall(text))
+
+MAX_TOKENS = 10**12          # one call never reports more
+MAX_DURATION_MS = 86_400_000  # one day
+MAX_COUNTER = 10_000          # attempt numbers, retry rounds, attempts per request
+MAX_SMALL_ID = 2**31 - 1      # an integer auth index or policy version
+
+def _opaque_run(text, length):
+    """A separator-free run of at least `length` characters mixing digits and letters:
+    the shape of a random token, which no code or model name has."""
+    return any(len(run) >= length and any(ch.isdigit() for ch in run) and any(ch.isalpha() for ch in run)
+               for run in _ALNUM_RUN.findall(text))
+
+def _int(value, low, high):
+    return value if type(value) is int and low <= value <= high else None
+
+def typed_bool(value):
+    return value if type(value) is bool else None
+
+def typed_tokens(value):
+    return _int(value, 0, MAX_TOKENS)
+
+def typed_duration(value):
+    return _int(value, 0, MAX_DURATION_MS)
+
+def typed_counter(value):
+    return _int(value, 0, MAX_COUNTER)
+
+def typed_status(value):
+    return _int(value, 100, 599)
+
+def typed_code(value):
+    """An enum-like code: lowercase, starts with a letter, at most 64 characters, and
+    neither a key prefix nor an opaque token anywhere in it."""
+    if (not isinstance(value, str) or not _CODE.fullmatch(value) or _EMBEDDED_KEY.search(value) or _opaque_run(value, 16)
+            or _long_run(value, 24)):
+        return None
     return value
 
+def typed_id(value):
+    """An identifier: copied verbatim and never hashed, but limited to id characters, no
+    key prefix, an all-digit id only up to the length of an int64, and no separator-free
+    random run of 40+ characters (provider ids keep their random part shorter than that
+    and behind a prefix such as req_ or chatcmpl-; an unprefixed bare key does not)."""
+    if (not isinstance(value, str) or not _ID.fullmatch(value) or _EMBEDDED_KEY.search(value)
+            or (len(value) >= 32 and _ALNUM_RUN.fullmatch(value)) or _long_run(value, 48)):
+        # A bare separator-free run of 32+ (hex, letters or digits) is a key, not an id;
+        # a prefixed id may carry a longer random part (req-<32 hex>), but not 48+.
+        return None
+    if value.isdigit() and len(value) > 20:
+        return None
+    return value
+
+def typed_id_or_int(value):
+    return _int(value, 0, MAX_SMALL_ID) if type(value) is int else typed_id(value)
+
+def typed_model(value):
+    """A model name: model characters only, at least one letter, no key prefix and no
+    opaque token run (a dated suffix like -20251101 is fine; a 24-character random run is not)."""
+    if (not isinstance(value, str) or not _MODEL.fullmatch(value) or not any(ch.isalpha() for ch in value)
+            or _EMBEDDED_KEY.search(value) or _opaque_run(value, 24) or _long_run(value, 24)):
+        return None
+    return value
+
+def typed_timestamp(value):
+    return value if isinstance(value, str) and _TIMESTAMP.fullmatch(value) else None
+
+def typed_error_code(value):
+    return _int(value, 0, 99_999) if type(value) is int else typed_code(value)
+
+_METHODS = frozenset(("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"))
+_SEGMENT = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+_ID_SEGMENT = re.compile(r"^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,})$", re.I)
+MAX_SEGMENTS = 12
+
+def endpoint_template(value):
+    """The request path as a template: optional HTTP method, no scheme, host, query or
+    fragment. A numeric, UUID or hex segment becomes `{id}`; any other segment that is not
+    plain path text (a key prefix, an opaque token, percent-encoding) becomes `{param}`."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    method = None
+    if " " in text:
+        method, _, text = text.partition(" ")
+        if method not in _METHODS:
+            return None
+        text = text.strip()
+    try:
+        path = urllib.parse.urlsplit(text).path
+    except ValueError:
+        return None
+    if not path.startswith("/") or any(ch.isspace() for ch in path):
+        return None
+    segments = path.split("/")[1:]
+    if len(segments) > MAX_SEGMENTS:
+        return None
+    template = []
+    for segment in segments:
+        if segment == "":
+            template.append("")
+        elif _ID_SEGMENT.fullmatch(segment):
+            template.append("{id}")
+        elif not _SEGMENT.fullmatch(segment) or _EMBEDDED_KEY.search(segment) or _opaque_run(segment, 20) or _long_run(segment, 24):
+            template.append("{param}")
+        else:
+            template.append(segment)
+    path = "/" + "/".join(template)
+    return f"{method} {path}" if method else path
+
+_BREAKDOWN_INPUT = ("uncached_tokens", "cache_read_tokens", "cache_write_tokens")
+_BREAKDOWN_OUTPUT = ("total_tokens", "reasoning_tokens")
+_LEGACY_TOKENS = ("input_tokens", "cache_read_tokens", "cache_creation_tokens",
+                  "output_tokens", "reasoning_tokens", "total_tokens")
+
+def typed_token_breakdown(value):
+    """token_breakdown with its known fields only: an unknown bucket is dropped, a known
+    one keeps its key with a validated integer or null."""
+    if not isinstance(value, dict):
+        return None
+    out = {}
+    if "schema_version" in value:
+        out["schema_version"] = _int(value["schema_version"], 0, 1000)
+    if "quality" in value:
+        out["quality"] = typed_code(value["quality"])
+    if "total_tokens" in value:
+        out["total_tokens"] = typed_tokens(value["total_tokens"])
+    for part, fields in (("input", _BREAKDOWN_INPUT), ("output", _BREAKDOWN_OUTPUT)):
+        if part in value:
+            sub = value[part]
+            out[part] = {field: typed_tokens(sub[field]) for field in fields if field in sub} if isinstance(sub, dict) else None
+    return out
+
+def typed_legacy_tokens(value):
+    if not isinstance(value, dict):
+        return None
+    return {field: typed_tokens(value[field]) for field in _LEGACY_TOKENS if field in value}
+
+def _error_category(status):
+    """A fixed, short, non-sensitive bucket — never the provider's own wording."""
+    if status is None:
+        return "unknown"
+    if status == 429:
+        return "rate_limited"
+    if status in (401, 403):
+        return "auth_failed"
+    if 500 <= status < 600:
+        return "upstream_error"
+    if 400 <= status < 500:
+        return "client_error"
+    return "unknown"
+
+def error_summary(fail):
+    """HTTP status, error code and a fixed short category — never `fail.body`, which is the
+    upstream's own free text and has carried echoed-back credentials, and never any other
+    field of `fail`."""
+    if not isinstance(fail, dict):
+        return None
+    status = typed_status(fail.get("status_code"))
+    return {"status_code": status, "category": _error_category(status), "code": typed_error_code(fail.get("code"))}
+
+# terminal and terminal.attempts[] fields the tap understands. Nothing else is copied:
+# `message`, `body` and any field the proxy adds later stay out until listed here.
+TERMINAL_FIELDS = {
+    "reason": typed_code, "attempted": typed_counter, "last_status_code": typed_status,
+    "status_code": typed_status, "attempt_number": typed_counter, "retry_round": typed_counter,
+    "correlation_id": typed_id, "fallback_reason": typed_code, "provider": typed_code,
+    "model": typed_model, "auth_index": typed_id_or_int, "auth_type": typed_code, "failed": typed_bool,
+}
+TERMINAL_ATTEMPT_FIELDS = {
+    "attempt_number": typed_counter, "retry_round": typed_counter, "status": typed_status,
+    "status_code": typed_status, "code": typed_error_code, "reason": typed_code,
+    "provider": typed_code, "model": typed_model, "auth_index": typed_id_or_int,
+    "auth_type": typed_code, "failed": typed_bool, "latency_ms": typed_duration,
+}
+
+def _typed_fields(item, schema):
+    return {field: check(item[field]) for field, check in schema.items() if field in item}
+
+def terminal_summary(terminal, keymap):
+    """Typed attempt telemetry from TERMINAL_FIELDS only. `source` is labelled like
+    `account`. A terminal value that is present but not an object becomes `{}`: the row
+    still closes a request (the report keys on a non-null `terminal`), with no copied data."""
+    if terminal is None:
+        return None
+    if not isinstance(terminal, dict):
+        return {}
+    out = _typed_fields(terminal, TERMINAL_FIELDS)
+    if "source" in terminal:
+        out["source"] = account_label(terminal["source"], keymap)
+    if "attempts" in terminal:
+        attempts = terminal["attempts"]
+        if isinstance(attempts, list):
+            out["attempts"] = []
+            for attempt in attempts[:MAX_COUNTER]:
+                if not isinstance(attempt, dict):
+                    out["attempts"].append(None)
+                    continue
+                typed = _typed_fields(attempt, TERMINAL_ATTEMPT_FIELDS)
+                if "source" in attempt:
+                    typed["source"] = account_label(attempt["source"], keymap)
+                out["attempts"].append(typed)
+        else:
+            out["attempts"] = None
+    return out
+
+# Structured accounting fields copied into `usage_event`, each with its type. Nothing
+# outside this map — no transport headers, no prompt/message content, no free-text error
+# body — reaches the envelope. `source`, `fail` and `terminal` are built separately.
+USAGE_EVENT_SCHEMA = {
+    "timestamp": typed_timestamp, "provider": typed_code, "model": typed_model, "alias": typed_model,
+    "endpoint": endpoint_template,
+    "request_id": typed_id, "correlation_id": typed_id, "attempt_number": typed_counter,
+    "retry_round": typed_counter, "attempt_id": typed_id, "managed_request_id": typed_id,
+    "policy_version": typed_id_or_int, "role": typed_code, "session_id": typed_id,
+    "reservation_id": typed_id, "billing_mode": typed_code, "fallback_reason": typed_code,
+    "auth_type": typed_code, "auth_index": typed_id_or_int, "latency_ms": typed_duration,
+    "ttft_ms": typed_duration, "failed": typed_bool,
+    "token_breakdown": typed_token_breakdown, "tokens": typed_legacy_tokens,
+}
+USAGE_EVENT_FIELDS = tuple(USAGE_EVENT_SCHEMA)
+
+def usage_event_envelope(rec, keymap):
+    """`usage_event` from USAGE_EVENT_SCHEMA: a field CLIProxyAPI adds tomorrow is absent
+    until the schema lists it, and every listed field is typed or null."""
+    event = {field: check(rec[field]) for field, check in USAGE_EVENT_SCHEMA.items() if field in rec}
+    if "source" in rec:
+        event["source"] = account_label(rec["source"], keymap)
+    if "fail" in rec:
+        event["fail"] = error_summary(rec["fail"])
+    if "terminal" in rec:
+        event["terminal"] = terminal_summary(rec["terminal"], keymap)
+    return event
+
+def _token_columns(rec):
+    """The flattened token columns. token_breakdown v2 is authoritative; `tokens` is the
+    legacy flat view, consulted only when token_breakdown is absent entirely. A bucket
+    missing from a present token_breakdown stays unknown — never filled in from the legacy
+    view. A schema version or quality that fails validation would read back as null, which
+    the report treats as supported and complete; then every bucket is withheld as well."""
+    raw_tb = rec.get("token_breakdown")
+    names = ("in_uncached", "cache_read", "cache_write", "out_total", "out_reasoning", "total")
+    if raw_tb is None:
+        legacy = typed_legacy_tokens(rec.get("tokens")) or {}
+        values = [legacy.get(field) for field in ("input_tokens", "cache_read_tokens", "cache_creation_tokens",
+                                                   "output_tokens", "reasoning_tokens", "total_tokens")]
+        return dict(zip(names, values), quality=None, schema=None)
+    tb = typed_token_breakdown(raw_tb)
+    if tb is None:
+        return dict.fromkeys(names + ("quality", "schema"))
+    trusted = all(field not in raw_tb or raw_tb[field] is None or tb[field] is not None
+                  for field in ("schema_version", "quality"))
+    inp, out = tb.get("input") or {}, tb.get("output") or {}
+    values = [inp.get("uncached_tokens"), inp.get("cache_read_tokens"), inp.get("cache_write_tokens"),
+              out.get("total_tokens"), out.get("reasoning_tokens"), tb.get("total_tokens")]
+    if not trusted:
+        values = [None] * len(values)
+    return dict(zip(names, values), quality=tb.get("quality"), schema=tb.get("schema_version"))
+
 def project(rec, keymap):
-    """Slim, stable projection. Raw api_key and response headers are dropped."""
-    tb = rec.get("token_breakdown") or {}
-    inp = tb.get("input") or {}
-    out = tb.get("output") or {}
-    legacy = rec.get("tokens") or {}
-    key = rec.get("api_key") or ""
+    """Stable accounting columns plus a versioned envelope, all from the typed schema."""
     # Upstream provider request id — the join key against client-side logs
     # (Claude Code writes the same value as its requestId field), so a proxied session
     # is not double-counted when the direct collector reads its JSONL.
-    hdrs = rec.get("response_headers") or {}
-    upstream = hdrs.get("Request-Id") or hdrs.get("request-id")
+    hdrs = rec.get("response_headers")
+    upstream = (hdrs.get("Request-Id") or hdrs.get("request-id")) if isinstance(hdrs, dict) else None
     if isinstance(upstream, list):
         upstream = upstream[0] if upstream else None
+    fail = error_summary(rec.get("fail"))
+    tokens = _token_columns(rec)
     return {
-        "upstream_request_id": upstream,
-        "ts": rec.get("timestamp"),
+        "ledger_schema_version": 2,
+        "usage_event": usage_event_envelope(rec, keymap),
+        "correlation_id": typed_id(rec.get("correlation_id")),
+        "attempt_number": typed_counter(rec.get("attempt_number")),
+        "retry_round": typed_counter(rec.get("retry_round")),
+        "terminal": terminal_summary(rec.get("terminal"), keymap),
+        "upstream_request_id": typed_id(upstream),
+        "ts": typed_timestamp(rec.get("timestamp")),
         "via": "proxy",
-        "client": keymap.get(key, "unattributed"),
-        "provider": rec.get("provider"),
-        "model": rec.get("model"),
-        "alias": rec.get("alias"),
-        "endpoint": rec.get("endpoint"),
+        "client": client_label(rec.get("api_key"), keymap),
+        "provider": typed_code(rec.get("provider")),
+        "model": typed_model(rec.get("model")),
+        "alias": typed_model(rec.get("alias")),
+        "endpoint": endpoint_template(rec.get("endpoint")),
         "account": account_label(rec.get("source"), keymap),
-        "auth_type": rec.get("auth_type"),
-        "auth_index": rec.get("auth_index"),
-        "failed": bool(rec.get("failed")),
-        "status": (rec.get("fail") or {}).get("status_code"),
-        "latency_ms": rec.get("latency_ms"),
-        "ttft_ms": rec.get("ttft_ms"),
-        # token_breakdown v2 is authoritative; `tokens` is the legacy flat view.
-        "in_uncached": inp.get("uncached_tokens", legacy.get("input_tokens")),
-        "cache_read": inp.get("cache_read_tokens", legacy.get("cache_read_tokens")),
-        "cache_write": inp.get("cache_write_tokens", legacy.get("cache_creation_tokens")),
-        "out_total": out.get("total_tokens", legacy.get("output_tokens")),
-        "out_reasoning": out.get("reasoning_tokens", legacy.get("reasoning_tokens")),
-        "total": tb.get("total_tokens", legacy.get("total_tokens")),
-        "quality": tb.get("quality"),
-        "schema": tb.get("schema_version"),
-        "request_id": rec.get("request_id"),
+        "auth_type": typed_code(rec.get("auth_type")),
+        "auth_index": typed_id_or_int(rec.get("auth_index")),
+        "failed": typed_bool(rec.get("failed")),
+        "status": fail["status_code"] if fail else None,
+        "latency_ms": typed_duration(rec.get("latency_ms")),
+        "ttft_ms": typed_duration(rec.get("ttft_ms")),
+        **tokens,
+        "request_id": typed_id(rec.get("request_id")),
         # Optional routing metadata; these are identifiers, never prompt content.
-        "attempt_id": rec.get("attempt_id"),
-        "managed_request_id": rec.get("managed_request_id"),
-        "policy_version": rec.get("policy_version"),
-        "role": rec.get("role"),
-        "session_id": rec.get("session_id"),
-        "reservation_id": rec.get("reservation_id"),
-        "billing_mode": rec.get("billing_mode"),
-        "fallback_reason": rec.get("fallback_reason"),
+        "attempt_id": typed_id(rec.get("attempt_id")),
+        "managed_request_id": typed_id(rec.get("managed_request_id")),
+        "policy_version": typed_id_or_int(rec.get("policy_version")),
+        "role": typed_code(rec.get("role")),
+        "session_id": typed_id(rec.get("session_id")),
+        "reservation_id": typed_id(rec.get("reservation_id")),
+        "billing_mode": typed_code(rec.get("billing_mode")),
+        "fallback_reason": typed_code(rec.get("fallback_reason")),
     }
 
 def ledger_path(ts):

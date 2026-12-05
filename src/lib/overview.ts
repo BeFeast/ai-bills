@@ -45,9 +45,10 @@ export type ProductSubscription = {
  * `apiEquivalentUsd` and `pricedApiEquivalentUsd` are verified prices only. A model priced only through an
  * earlier version of its family is an estimate: `estimatedApiEquivalentUsd`, with `estimatedFrom` naming the
  * source model per estimated model. `unpricedRequests` counts billable requests with no price at all.
- * The three optional fields are absent when the collector predates them.
+ * The three optional fields are absent when the collector predates them. `tokenUsageUnknown` counts requests whose
+ * token evidence is incomplete: `tokens` is then a known subtotal, not the full usage.
  */
-export type OverviewUsageGroup = { name: string; tokens: number; requests: number; apiEquivalentUsd: number | null; pricedApiEquivalentUsd: number | null; estimatedApiEquivalentUsd?: number | null; unpricedRequests?: number; estimatedFrom?: Record<string, string>; failed?: number; rateLimited?: number; lastRequestAt?: string | null };
+export type OverviewUsageGroup = { name: string; tokens: number; tokenUsageUnknown?: number; requests: number; apiEquivalentUsd: number | null; pricedApiEquivalentUsd: number | null; estimatedApiEquivalentUsd?: number | null; unpricedRequests?: number; estimatedFrom?: Record<string, string>; failed?: number; rateLimited?: number; lastRequestAt?: string | null };
 /** A model without a verified price, costed at the list price of `from` (an earlier version of the same family and tier). */
 export type OverviewEstimate = { tokens: number; usd: number | null; from: string };
 /** One proxy upstream (provider + account) in the rolling 24-hour window. Names are masked when they look like keys. */
@@ -130,7 +131,7 @@ const sources = (value: unknown): Record<string, string> => Object.fromEntries(O
 function group(value: Row, mask = false): OverviewUsageGroup {
   const lastRequestAt = date(value.last_request_at);
   const estimatedFrom = sources(value.estimated_from);
-  return { name: mask ? maskAccountName(text(value.name)) : text(value.name), tokens: number(value.tokens) ?? 0, requests: number(value.requests) ?? 0,
+  return { name: mask ? maskAccountName(text(value.name)) : text(value.name), tokens: number(value.tokens) ?? 0, ...(number(value.token_usage_unknown) ? { tokenUsageUnknown: number(value.token_usage_unknown)! } : {}), requests: number(value.requests) ?? 0,
     apiEquivalentUsd: number(value.api_equivalent_usd), pricedApiEquivalentUsd: number(value.priced_api_equivalent_usd) ?? number(value.api_equivalent_usd),
     ...(number(value.estimated_api_equivalent_usd) !== null ? { estimatedApiEquivalentUsd: number(value.estimated_api_equivalent_usd) } : {}),
     ...(number(value.unpriced_requests) !== null ? { unpricedRequests: number(value.unpriced_requests)! } : {}),

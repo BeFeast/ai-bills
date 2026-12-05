@@ -1,0 +1,129 @@
+{
+  "date": "2026-09",
+  "period": "month",
+  "period_start": "2026-09-01",
+  "period_end": "2026-09-30",
+  "requests": 2,
+  "failed": 1,
+  "rate_limited": 0,
+  "counts": {
+    "in_uncached": 10,
+    "cache_read": 2,
+    "cache_write": 0,
+    "out_total": 5
+  },
+  "tokens_total": null,
+  "token_usage_unknown": 1,
+  "api_equivalent_usd": null,
+  "priced_api_equivalent_usd": 2e-05,
+  "estimated_api_equivalent_usd": null,
+  "unpriced_requests": 0,
+  "marginal_usd": null,
+  "unpriced": {},
+  "estimated": {},
+  "reconciliation": {
+    "status": "incomplete_usage",
+    "confirmed_tokens": 17,
+    "confirmed_requests": 2,
+    "unreconciled_native_observations": 0,
+    "unreconciled_native_token_observations": 0
+  },
+  "attribution": {
+    "rules": 0,
+    "assigned_requests": 0,
+    "unassigned_requests": 2
+  },
+  "by_client": [
+    {
+      "name": "unattributed",
+      "api_equivalent_usd": null,
+      "priced_api_equivalent_usd": 2e-05,
+      "estimated_api_equivalent_usd": null,
+      "unpriced_requests": 0,
+      "marginal_usd": null,
+      "tokens": 17,
+      "token_usage_unknown": 1,
+      "requests": 2,
+      "failed": 1,
+      "rate_limited": 0
+    }
+  ],
+  "by_model": [
+    {
+      "name": "fixture",
+      "api_equivalent_usd": null,
+      "priced_api_equivalent_usd": 2e-05,
+      "estimated_api_equivalent_usd": null,
+      "unpriced_requests": 0,
+      "marginal_usd": null,
+      "tokens": 17,
+      "token_usage_unknown": 1,
+      "requests": 2,
+      "failed": 1,
+      "rate_limited": 0
+    }
+  ],
+  "by_via": [
+    {
+      "name": "proxy",
+      "api_equivalent_usd": null,
+      "priced_api_equivalent_usd": 2e-05,
+      "estimated_api_equivalent_usd": null,
+      "unpriced_requests": 0,
+      "marginal_usd": null,
+      "tokens": 17,
+      "token_usage_unknown": 1,
+      "requests": 2,
+      "failed": 1,
+      "rate_limited": 0
+    }
+  ],
+  "by_account": [
+    {
+      "name": "account-a",
+      "api_equivalent_usd": null,
+      "priced_api_equivalent_usd": 2e-05,
+      "estimated_api_equivalent_usd": null,
+      "unpriced_requests": 0,
+      "marginal_usd": null,
+      "tokens": 17,
+      "token_usage_unknown": 1,
+      "requests": 2,
+      "failed": 1,
+      "rate_limited": 0,
+      "last_request_at": "2026-09-30T10:00:00+00:00"
+    }
+  ],
+  "by_upstream": [
+    {
+      "name": "account-a",
+      "api_equivalent_usd": null,
+      "priced_api_equivalent_usd": 2e-05,
+      "estimated_api_equivalent_usd": null,
+      "unpriced_requests": 0,
+      "marginal_usd": null,
+      "tokens": 17,
+      "token_usage_unknown": 1,
+      "requests": 2,
+      "failed": 1,
+      "rate_limited": 0,
+      "provider": "fixture",
+      "last_request_at": "2026-09-30T10:00:00+00:00"
+    }
+  ],
+  "by_project": [
+    {
+      "name": "unassigned",
+      "api_equivalent_usd": null,
+      "priced_api_equivalent_usd": 2e-05,
+      "estimated_api_equivalent_usd": null,
+      "unpriced_requests": 0,
+      "marginal_usd": null,
+      "tokens": 17,
+      "token_usage_unknown": 1,
+      "requests": 2,
+      "failed": 1,
+      "rate_limited": 0
+    }
+  ]
+}
