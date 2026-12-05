@@ -679,7 +679,7 @@ class PriceResolutionTests(unittest.TestCase):
         """Every bundled list price, pinned: a changed number must be a deliberate, re-verified edit.
 
         (in, out, cache read multiplier, cache write multiplier, long-context in, long-context out),
-        USD per MTok, as published on the cited pages on 2026-10-02."""
+        USD per MTok, as published on the dates cited in the rate table."""
         import yaml
         models = yaml.safe_load((ROOT / 'collector' / 'pricing.default.yml').read_text())['models']
         official = {
@@ -690,6 +690,7 @@ class PriceResolutionTests(unittest.TestCase):
             'claude-sonnet-5-5': (2, 10, .1, 1.25, None, None), 'claude-sonnet-5': (2, 10, .1, 1.25, None, None),
             'claude-sonnet-4-6': (3, 15, .1, 1.25, None, None), 'claude-sonnet-4-5': (3, 15, .1, 1.25, None, None),
             'claude-haiku-4-5': (1, 5, .1, 1.25, None, None),
+            'gpt-6.2-astra': (8, 40, .05, None, 16, 60), 'gpt-6.2-sol': (2, 10, .05, None, 4, 15),
             'gpt-6-astra': (10, 50, .1, 1.25, 20, 75), 'gpt-6.1-sol': (2, 10, .05, 1.25, 4, 15),
             'gpt-6-sol': (2, 10, .1, 1.25, 4, 15), 'gpt-6-luna': (.1, .5, .1, 1.25, .2, .75),
             'gpt-5.6-sol': (4, 20, .1, 1.25, 8, 30), 'gpt-5.6-terra': (2, 12, .1, 1.25, 4, 18),
@@ -699,7 +700,7 @@ class PriceResolutionTests(unittest.TestCase):
         for key, expected in official.items():
             entry = models[key]
             tier = entry.get('long_context') or {}
-            actual = (entry['in'], entry['out'], entry['cache_read_multiplier'], entry['cache_write_multiplier'], tier.get('in'), tier.get('out'))
+            actual = (entry['in'], entry['out'], entry['cache_read_multiplier'], entry.get('cache_write_multiplier'), tier.get('in'), tier.get('out'))
             self.assertEqual(actual, expected, key)
             if tier:
                 self.assertEqual(tier.get('input_tokens_above'), 272000, key)
