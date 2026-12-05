@@ -9,7 +9,7 @@ A model absent from pricing.yml is reported as UNPRICED, never as $0. When only 
 earlier version of the same family and tier has a price, its cost is reported separately
 as ESTIMATED with the source model, and never mixed into the verified figures.
 """
-import argparse, glob, hashlib, json, os, re, sys, collections, sqlite3
+import argparse, glob, hashlib, json, os, re, sys, collections, sqlite3, tempfile
 from pathlib import Path
 from datetime import date, datetime, timezone, timedelta
 from itertools import islice
@@ -392,20 +392,6 @@ def fingerprint(row):
     key = (base_model(row.get("model")),) + tuple(known_token_counts(row).values())
     return key if any(key[1:]) else None
 
-def matches_proxy(row, proxy_prints):
-    """True when a proxy row with the same fingerprint was observed within the window.
-    The nearest candidate is consumed, so one proxy observation explains one native row."""
-    key = fingerprint(row)
-    instant = parse_ts(row.get("ts"))
-    candidates = proxy_prints.get(key) if key and instant else None
-    if not candidates:
-        return False
-    nearest = min(range(len(candidates)), key=lambda index: abs((candidates[index] - instant).total_seconds()))
-    if abs((candidates[nearest] - instant).total_seconds()) > FINGERPRINT_WINDOW_SECONDS:
-        return False
-    del candidates[nearest]
-    return True
-
 def ledger_files(start=None, end=None):
     """Snapshot append-only partitions before either pass reads them.
 
@@ -449,6 +435,217 @@ def routed_rows(records):
     while batch := list(islice(records, 400)):
         yield from attribute_routing(batch)
 
+# Attempt identity, completeness ranking and the native/proxy join: docs/usage-attempt-identity.md.
+UNRECONCILED_NATIVE = "unreconciled_native"
+UNRECONCILED_LEGACY = "unreconciled_legacy"
+UNRECONCILED_STATUSES = (UNRECONCILED_NATIVE, UNRECONCILED_LEGACY)
+IDENTITY_BATCH = 1000
+IDENTITY_CACHE_KIB = 4096
+
+def _key(*parts):
+    """One text key; the type tag keeps the id "1" apart from the integer 1."""
+    return "\x1f".join(part if isinstance(part, str) else "#" + repr(part) for part in parts)
+
+def _id_value(value):
+    """An identifier as written by any tap version: a non-empty string or an integer."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) or (isinstance(value, str) and value):
+        return value
+    return None
+
+def token_completeness(row, known=None):
+    """2: known usage with all four buckets; 1: known under the legacy reading with a bucket
+    absent; 0: token usage unknown."""
+    if not (token_usage_known(row) if known is None else known):
+        return 0
+    return 2 if all(type(row.get(field)) is int and row[field] >= 0 for field in TOKEN_FIELDS) else 1
+
+def attempt_keys(row, instant=None):
+    """Identity keys of one observation (design section 1), from immutable fields only."""
+    keys = {}
+    via = row.get("via")
+    upstream = _id_value(row.get("upstream_request_id"))
+    if upstream is not None and via in ("proxy", "direct"):
+        keys["U"] = _key("U", upstream)
+    if via == "proxy":
+        correlation, number = _id_value(row.get("correlation_id")), row.get("attempt_number")
+        if correlation is not None and type(number) is int and number >= 1:
+            keys["C"] = _key("C", correlation, number)
+        attempt = _id_value(row.get("attempt_id"))
+        if attempt is not None:
+            keys["A"] = _key("A", attempt)
+        request = _id_value(row.get("request_id"))
+        instant = instant or parse_ts(row.get("ts"))
+        if request is not None and instant is not None:
+            keys["R"] = _key("R", request, instant.isoformat(timespec="microseconds"))
+    elif via == "direct":
+        message = _id_value(row.get("native_message_id"))
+        if message is not None:
+            keys["N"] = _key("N", row.get("session") if isinstance(row.get("session"), str) else None, message)
+    return keys
+
+def row_digest(row):
+    """SHA-256 of the row's canonical JSON: equal digests mean the same observation."""
+    return hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+                                     default=str).encode()).hexdigest()
+
+def _text(value):
+    return value if isinstance(value, str) and value else None
+
+def _observation(seq, row):
+    instant = parse_ts(row.get("ts"))
+    keys = attempt_keys(row, instant)
+    known = token_usage_known(row)
+    counts = known_token_counts(row)
+    # fingerprint(): base model plus known buckets; unknown and all-zero usage never match.
+    print_key = (_key(base_model(row.get("model")), *counts.values())
+                 if known and instant and any(counts.values()) else None)
+    return (seq, _text(row.get("via")), keys.get("C"), keys.get("A"), keys.get("U"), keys.get("R"), keys.get("N"),
+            token_completeness(row, known), 1 if row.get("ledger_schema_version") == 2 else 0,
+            sum(counts.values()), row_digest(row), print_key, instant.timestamp() if instant else None,
+            1 if row.get("native_kind") == "codex" else 0, _text(row.get("account")), _text(row.get("provider")))
+
+# Most complete first; content digest last, never import position (design section 4).
+_RANK = "comp DESC, rich DESC, epoch DESC, total DESC, digest DESC, seq"
+
+class AttemptIndex:
+    """Per-call on-disk index of observations; keeps no per-row Python state."""
+
+    def __init__(self, directory):
+        self.db = sqlite3.connect(os.path.join(directory, "attempts.sqlite"))
+        for pragma in ("journal_mode=OFF", "synchronous=OFF", "temp_store=FILE",
+                       f"cache_size=-{IDENTITY_CACHE_KIB}"):
+            self.db.execute("PRAGMA " + pragma)
+        self.db.execute("""CREATE TABLE obs (
+            seq INTEGER PRIMARY KEY, via TEXT, anchor TEXT, aid TEXT, up TEXT, rt TEXT, nat TEXT,
+            comp INTEGER, rich INTEGER, total INTEGER, digest TEXT, fp TEXT, epoch REAL,
+            codex INTEGER, account TEXT, provider TEXT, canon TEXT, status TEXT,
+            keep INTEGER DEFAULT 1, joined INTEGER DEFAULT 0, consumed INTEGER DEFAULT 0,
+            carry_account TEXT, carry_provider TEXT)""")
+
+    def load(self, rows):
+        batch = []
+        for seq, row in enumerate(rows):
+            batch.append(_observation(seq, row))
+            if len(batch) >= IDENTITY_BATCH:
+                self._insert(batch)
+                batch = []
+        self._insert(batch)
+
+    def _insert(self, batch):
+        if batch:
+            self.db.executemany("INSERT INTO obs (seq, via, anchor, aid, up, rt, nat, comp, rich, total, digest,"
+                                " fp, epoch, codex, account, provider) VALUES (" + ",".join("?" * 16) + ")", batch)
+
+    def _pages(self, query, params=()):
+        """Rows of `query` (which selects seq first and orders by seq) in bounded pages."""
+        last = -1
+        while True:
+            page = self.db.execute(query.format(after="seq > ?"), (*params, last, IDENTITY_BATCH)).fetchall()
+            if not page:
+                return
+            yield from page
+            last = page[-1][0]
+
+    def resolve(self):
+        db = self.db
+        for column in ("aid", "up", "rt"):
+            db.execute(f"CREATE INDEX obs_{column} ON obs({column}, anchor)")
+        db.execute("CREATE INDEX obs_fp ON obs(fp, epoch)")
+        # Section 2: anchors are the authority; rows without telemetry resolve against them.
+        db.execute("UPDATE obs SET canon = anchor WHERE via = 'proxy' AND anchor IS NOT NULL")
+        updates = []
+        for seq, aid, up, rt in self._pages("SELECT seq, aid, up, rt FROM obs WHERE via = 'proxy' AND anchor IS NULL"
+                                            " AND {after} ORDER BY seq LIMIT ?"):
+            candidates = None
+            for column, value in (("aid", aid), ("up", up), ("rt", rt)):
+                if value is None:
+                    continue
+                found = {anchor for (anchor,) in db.execute(
+                    f"SELECT DISTINCT anchor FROM obs WHERE {column} = ? AND anchor IS NOT NULL AND via = 'proxy'", (value,))}
+                if found:
+                    candidates = found if candidates is None else candidates & found
+            own = aid or up or rt
+            if candidates is not None and len(candidates) == 1:
+                updates.append((next(iter(candidates)), None, seq))
+            else:
+                updates.append((own, UNRECONCILED_LEGACY if candidates is not None else None, seq))
+            if len(updates) >= IDENTITY_BATCH:
+                db.executemany("UPDATE obs SET canon = ?, status = ? WHERE seq = ?", updates)
+                updates = []
+        db.executemany("UPDATE obs SET canon = ?, status = ? WHERE seq = ?", updates)
+        # Section 3: native identity is the message, else the upstream id.
+        db.execute("UPDATE obs SET canon = COALESCE(nat, up) WHERE via = 'direct'")
+        # Section 4: one winner per identity.
+        db.execute(f"""UPDATE obs SET keep = 0 WHERE seq IN (SELECT seq FROM (
+            SELECT seq, ROW_NUMBER() OVER (PARTITION BY via, canon ORDER BY {_RANK}) AS rank
+            FROM obs WHERE canon IS NOT NULL) WHERE rank > 1)""")
+        db.execute("""UPDATE obs SET status = ? WHERE keep = 1 AND via = 'proxy' AND status IS NULL AND canon IN (
+            SELECT canon FROM obs WHERE via = 'proxy' AND status = ?)""", (UNRECONCILED_LEGACY, UNRECONCILED_LEGACY))
+        # Native winners sharing one upstream id are one call recorded on several lines.
+        db.execute(f"""UPDATE obs SET keep = 0 WHERE seq IN (SELECT seq FROM (
+            SELECT seq, ROW_NUMBER() OVER (PARTITION BY up ORDER BY {_RANK}) AS rank
+            FROM obs WHERE via = 'direct' AND keep = 1 AND up IS NOT NULL) WHERE rank > 1)""")
+        # Section 5, exact join: the best proxy winner per upstream id against the native winner.
+        # An unreconciled legacy copy may duplicate another attempt, so it never joins.
+        db.execute(f"""CREATE TEMP TABLE pairs AS
+            SELECT n.seq AS native, p.seq AS proxy, n.comp > p.comp AS native_wins, p.account AS account, p.provider AS provider
+            FROM (SELECT seq, up, comp, account, provider FROM (
+                    SELECT seq, up, comp, account, provider, ROW_NUMBER() OVER (PARTITION BY up ORDER BY {_RANK}) AS rank
+                    FROM obs WHERE via = 'proxy' AND keep = 1 AND status IS NULL AND up IS NOT NULL) WHERE rank = 1) AS p
+            JOIN obs AS n ON n.up = p.up AND n.via = 'direct' AND n.keep = 1""")
+        db.execute("UPDATE obs SET joined = 1 WHERE seq IN (SELECT native FROM pairs) OR seq IN (SELECT proxy FROM pairs)")
+        db.execute("UPDATE obs SET keep = 0 WHERE seq IN (SELECT proxy FROM pairs WHERE native_wins)"
+                   " OR seq IN (SELECT native FROM pairs WHERE NOT native_wins)")
+        db.execute("""UPDATE obs SET carry_account = (SELECT account FROM pairs WHERE native = obs.seq),
+                      carry_provider = (SELECT provider FROM pairs WHERE native = obs.seq)
+                      WHERE seq IN (SELECT native FROM pairs WHERE native_wins)""")
+        # Section 5, fingerprint join: natives in (ts, digest) order take the nearest unconsumed proxy winner.
+        last = (float("-inf"), "", -1)
+        while True:
+            natives = db.execute("""SELECT epoch, digest, seq, fp FROM obs WHERE via = 'direct' AND keep = 1 AND joined = 0
+                AND codex = 0 AND fp IS NOT NULL AND (epoch, digest, seq) > (?, ?, ?)
+                ORDER BY epoch, digest, seq LIMIT ?""", (*last, IDENTITY_BATCH)).fetchall()
+            if not natives:
+                break
+            for epoch, digest, seq, print_key in natives:
+                match = db.execute("""SELECT seq FROM obs WHERE fp = ? AND epoch BETWEEN ? AND ? AND via = 'proxy'
+                    AND keep = 1 AND status IS NULL AND consumed = 0 ORDER BY ABS(epoch - ?), epoch, digest, seq LIMIT 1""",
+                    (print_key, epoch - FINGERPRINT_WINDOW_SECONDS, epoch + FINGERPRINT_WINDOW_SECONDS, epoch)).fetchone()
+                if match:
+                    db.execute("UPDATE obs SET consumed = 1 WHERE seq = ?", match)
+                    db.execute("UPDATE obs SET keep = 0 WHERE seq = ?", (seq,))
+            last = natives[-1][:3]
+        db.commit()
+
+    def kept(self):
+        """(seq, status, carry_account, carry_provider) of every kept row, in ledger order."""
+        return self._pages("SELECT seq, status, carry_account, carry_provider FROM obs WHERE keep = 1"
+                           " AND {after} ORDER BY seq LIMIT ?")
+
+    def close(self):
+        self.db.close()
+
+def _selected(rows, kept):
+    """Rows whose position is kept, with the exact join's account/provider carried over."""
+    wanted = next(kept, None)
+    for seq, row in enumerate(rows):
+        if wanted is None:
+            return
+        if seq != wanted[0]:
+            continue
+        _, status, account, provider = wanted
+        wanted = next(kept, None)
+        carry = {}
+        if account and not row.get("account"):
+            carry["account"] = account
+        if provider and not row.get("provider"):
+            carry["provider"] = provider
+        if status:
+            carry["accounting_status"] = status
+        yield dict(row, **carry) if carry else row
+
 def rows_for(day, keymap=None, *, start=None, end=None):
     # Preserve raw ledger; reconcile observations in the read projection only.
     # Account values are reduced to publishable labels on the way out (credential_label).
@@ -456,58 +653,19 @@ def rows_for(day, keymap=None, *, start=None, end=None):
     if not os.path.isdir(LEDGER_DIR):
         raise FileNotFoundError('Token ledger source is unavailable')
     files = list(ledger_files(start, end))
-    # Proxy observation is preferred for matched native observations because it
-    # carries selected account/attempt metadata. Do not merge separate attempts.
-    proxy_ids = set()
-    proxy_prints = collections.defaultdict(list)
-    # Parsed rows own separate copies of repeated metadata. Share only the
-    # strings retained in reconciliation keys, within this report's lifetime.
-    strings = {}
-    def shared(value):
-        return strings.setdefault(value, value) if isinstance(value, str) else value
-
-    # Multiple Claude assistant content blocks describe one provider message.
-    # Keep its latest usage snapshot; equal token tuples alone are never identity.
-    native_messages = {}
-    for position, row in enumerate(ledger_rows(files, day)):
-        if row.get("via") == "proxy":
-            if row.get("upstream_request_id"):
-                proxy_ids.add(row["upstream_request_id"])
-            print_key, instant = fingerprint(row), parse_ts(row.get("ts"))
-            if print_key and instant:
-                print_key = (shared(print_key[0]),) + print_key[1:]
-                proxy_prints[print_key].append(instant)
-        if row.get("via") == "direct" and row.get("native_message_id"):
-            key = (shared(row.get("client")), shared(row.get("session")), row["native_message_id"])
-            previous = native_messages.get(key)
-            if previous is None or (row.get("ts") or "") >= previous[0]:
-                native_messages[key] = (row.get("ts") or "", position)
-    seen = set()
-    selected = (row for position, row in enumerate(ledger_rows(files, day))
-                if not (row.get("via") == "direct" and row.get("native_message_id"))
-                or native_messages[(row.get("client"), row.get("session"), row["native_message_id"])][1] == position)
-    for row in routed_rows(selected):
-        upstream = row.get("upstream_request_id")
-        if row.get("via") != "proxy" and upstream and upstream in proxy_ids:
-            continue
-        if row.get("via") == "direct" and row.get("native_kind") != "codex" and (not upstream or upstream not in proxy_ids):
-            # Native logs can describe traffic already observed by the proxy, and current
-            # Claude Code logs carry no request id. A proxy row with the same model and token
-            # tuple minutes apart is that observation: keep the proxy row, which names the
-            # credential that served it.
-            if matches_proxy(row, proxy_prints):
-                continue
-            if not row.get("account"):
-                # Without a join and without the signed-in identity the row cannot be placed.
-                row = dict(row, accounting_status="unreconciled_native")
-        identity = row.get("attempt_id") or row.get("request_id") or upstream or row.get("native_message_id")
-        if identity:
-            key = (shared(row.get("provider")), shared(row.get("account")), shared(row.get("via")),
-                   shared(row.get("session")) if row.get("native_message_id") else None, identity)
-            if key in seen: continue
-            seen.add(key)
-        label = credential_label(row.get("account"), keymap)
-        yield row if label == row.get("account") else dict(row, account=label)
+    with tempfile.TemporaryDirectory(prefix="ai-usage-identity-") as directory:
+        index = AttemptIndex(directory)
+        try:
+            index.load(ledger_rows(files, day))
+            index.resolve()
+            for row in routed_rows(_selected(ledger_rows(files, day), index.kept())):
+                if row.get("via") == "direct" and row.get("native_kind") != "codex" and not row.get("account"):
+                    # Without a join and without the signed-in identity the row cannot be placed.
+                    row = dict(row, accounting_status=UNRECONCILED_NATIVE)
+                label = credential_label(row.get("account"), keymap)
+                yield row if label == row.get("account") else dict(row, account=label)
+        finally:
+            index.close()
 
 ROLLING_WINDOW_HOURS = 24
 _TS_FRACTION = re.compile(r"(\.\d{6})\d+")
@@ -603,10 +761,12 @@ def rollup(defaults, models, days=30, projects=None):
         api, marginal, priced, estimated, source = price_row(row, defaults, models, resolved)
         tokens = sum(known_token_counts(row).values())
         known = token_usage_known(row)
-        if row.get("accounting_status") == "unreconciled_native":
+        if row.get("accounting_status") in UNRECONCILED_STATUSES:
             for name, chosen in selected:
                 if chosen:
                     add(periods[name]["unreconciled"], row, api, marginal, priced, tokens, estimated)
+                    # A legacy copy that may duplicate one of several attempts (docs/usage-attempt-identity.md).
+                    periods[name]["unreconciled"]["legacy"] += row["accounting_status"] == UNRECONCILED_LEGACY
             # The retained observations remain readable via rows_for; neither
             # trends nor ranked unique-usage totals combine them with proxy data.
             continue
@@ -664,8 +824,11 @@ def rollup(defaults, models, days=30, projects=None):
                                 for model, value in sorted(period["estimated"].items())},
                   "reconciliation": {"status": "partial" if unresolved["requests"] else "incomplete_usage" if total["token_usage_unknown"] else "observations_only",
                       "confirmed_tokens": total["tokens"], "confirmed_requests": total["requests"],
-                      "unreconciled_native_observations": unresolved["requests"],
+                      "unreconciled_native_observations": unresolved["requests"] - unresolved["legacy"],
                       "unreconciled_native_token_observations": unresolved["tokens"]}}
+        if unresolved["legacy"]:
+            # Present only when it applies, so existing payloads keep their shape.
+            result["reconciliation"]["unreconciled_legacy_observations"] = unresolved["legacy"]
         if name == "last_24h":
             result.update(period="rolling_24h", window_hours=ROLLING_WINDOW_HOURS,
                           period_start=stamp(window_start), period_end=stamp(now))
@@ -729,10 +892,12 @@ def main():
         return resolved[model]
     totals = collections.Counter()
     unreconciled = 0
+    unreconciled_legacy = 0
 
     for r in rows_for(day):
-        if r.get("accounting_status") == "unreconciled_native":
+        if r.get("accounting_status") in UNRECONCILED_STATUSES:
             unreconciled += 1
+            unreconciled_legacy += r["accounting_status"] == UNRECONCILED_LEGACY
             continue
         # Direct rows carry no provider (the log a row came from does not identify
         # the upstream), so resolve it from the price table by model name.
@@ -789,22 +954,24 @@ def main():
                                  for m, v in sorted(estimated.items())},
             "reconciliation": {"status": "partial" if unreconciled else "incomplete_usage" if unknown_usage else "observations_only",
                                "unknown_token_observations": unknown_usage,
-                               "unreconciled_native_observations": unreconciled,
+                               "unreconciled_native_observations": unreconciled - unreconciled_legacy,
                                "groups_scope": "confirmed_observations"},
         }
+        if unreconciled_legacy:
+            out["reconciliation"]["unreconciled_legacy_observations"] = unreconciled_legacy
         print(json.dumps(out, indent=1))
         return
 
     if not agg:
         if unreconciled:
-            print(f"{unreconciled} native observations need reconciliation; unique usage is unknown")
+            print(f"{unreconciled} observations need reconciliation; unique usage is unknown")
             return
         print(f"no ledger rows for {args.day}")
         return
 
     hdr = f"{args.by:<16}{'req':>6}{'fail':>6}{'in':>12}{'cache_r':>13}{'cache_w':>12}{'out':>10}{'API $':>10}{'est $*':>9}"
     if unreconciled:
-        print(f"Confirmed subtotal only: {unreconciled} native observations may overlap; combined usage is unknown.")
+        print(f"Confirmed subtotal only: {unreconciled} observations may overlap; combined usage is unknown.")
     print(hdr); print("-" * len(hdr))
     for k, v in sorted(agg.items(), key=lambda x: -x[1]["api_cents"]):
         print(f"{k:<16}{v['ok']:>6}{v['attempts']-v['ok']:>6}{v['in_uncached']:>12,}{v['cache_read']:>13,}"

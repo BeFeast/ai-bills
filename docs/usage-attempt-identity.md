@@ -59,7 +59,8 @@ attempt telemetry) is resolved against the anchors:
    keeps its own legacy key as in step 4, so its own re-imports still collapse,
    and is marked `accounting_status: unreconciled_legacy`. The report then
    treats it like an unreconciled native row: the period's request count and
-   totals become unknown instead of guessed.
+   totals become unknown instead of guessed. Such a row takes part in no
+   native join (section 5).
 
 This replaces the earlier "link the legacy row to the lowest attempt number",
 which attached a legacy copy of attempt 2 to attempt 1.
@@ -83,7 +84,7 @@ this order:
    non-negative integers; `1` when usage is known under the legacy reading but a
    bucket is absent; `0` when token usage is unknown;
 2. envelope: a v2 row beats a legacy row (it carries more metadata);
-3. later `ts` (the final snapshot of a streamed native message);
+3. later `ts` instant (the final snapshot of a streamed native message);
 4. larger known token total;
 5. a SHA-256 of the row's canonical JSON (sorted keys).
 
@@ -110,7 +111,8 @@ one native row. Natives are matched in `(ts, hash)` order and each takes the
 nearest unconsumed proxy candidate (ties go to the earlier, then the smaller
 hash), so the result does not depend on import order. Re-imports add no extra
 candidates because only winners are candidates. As before this patch, a proxy
-winner that took part in an exact join is still a fingerprint candidate.
+row kept by an exact join is still a fingerprint candidate; one dropped by it
+is not.
 
 A surviving non-Codex native row with no account after the join is
 `unreconciled_native`, as before.
@@ -134,16 +136,34 @@ keeps no per-row Python structure:
 3. Pass 2 streams the same snapshot again and walks the kept row numbers in
    lockstep, so rows are emitted in ledger order.
 
-SQLite runs with `journal_mode=OFF`, `synchronous=OFF`, `temp_store=FILE` and a
-page cache of 4 MiB (`cache_size=-4096`); sorts beyond that spill to the temp
-directory.
+The queries need SQLite 3.25 or later (window functions, row values); Python
+3.13 and Debian 12 ship newer versions. SQLite runs with `journal_mode=OFF`,
+`synchronous=OFF`, `temp_store=FILE` and a page cache of 4 MiB
+(`cache_size=-4096`); sorts beyond that spill to the temp directory.
 
-**Budget.** At 50 000 rows (a busy month): Python heap peak (tracemalloc) under
-8 MiB, and peak process RSS no more than 16 MiB above the same run at 5 000
-rows. Disk use is proportional to the row count (about 20 MiB at 50 000 rows)
-and is released when the report finishes. The earlier in-memory indexes of the
-abandoned #167 iteration grew to about 40 MiB at 50 000 rows.
-`tests/test_rollup_memory.py` measures both figures with synthetic data.
+**Budget.** Peak process RSS at 50 000 rows (a busy month) may exceed the same
+run at 5 000 rows by at most 12 MiB. RSS covers Python objects and SQLite's
+cache alike. Disk use is proportional to the row count and is released when the
+report finishes.
+
+Measured on synthetic data (`synthetic_ledger` in `tests/test_rollup_memory.py`:
+retries, legacy copies, a re-import, exact-join natives with snapshots and
+fingerprint natives):
+
+| Implementation | Peak RSS, 5 000 → 50 000 rows | Python heap peak at 50 000 (tracemalloc) |
+|---|---|---|
+| `main` before this patch | 19.3 → 38.0 MiB (+18.7) | 21.1 MiB |
+| abandoned #167 iteration (`ce70042`) | 20.2 → 55.1 MiB (+34.9) | 36.5 MiB |
+| this design | 20.6 → 25.8 MiB (+5.2) | 2.1 MiB |
+
+The on-disk index for 50 000 rows (a 17.9 MiB ledger) is 21 MiB.
+`test_identity_index_memory_is_bounded_at_50k_rows` enforces the RSS budget; the
+heap column comes from the same script with `trace` (tracemalloc slows the run
+several times, so CI does not use it).
+
+The price is time: building the index costs a canonical-JSON digest and one
+insert per row. At 50 000 rows a full `rows_for` took 2.4–4 s against 2.7 s for
+`main` on the same (loaded) development host.
 
 ## 7. Unchanged rules
 
