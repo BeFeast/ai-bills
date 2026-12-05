@@ -57,9 +57,14 @@ Panel {
   // ---------------------------------------------------------------- data
 
   // Opens the configured instance in the default browser, like the macOS widget's "Open Zecori".
-  function openSite() {
-    Qt.openUrlExternally(root.baseUrl)
+  // Returns false when no handler could open baseUrl; the panel then stays open.
+  function openSite(): bool {
+    if (!Qt.openUrlExternally(root.baseUrl)) {
+      console.warn("zecori: could not open", root.baseUrl)
+      return false
+    }
     root.close()
+    return true
   }
 
   function refreshNow() {
@@ -388,7 +393,7 @@ Panel {
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
     function refresh(): string { root.refreshNow(); return "ok" }
-    function site(): string { root.openSite(); return "ok" }
+    function site(): string { return root.openSite() ? "ok" : "failed" }
   }
 
   // ---------------------------------------------------------------- bar
