@@ -406,20 +406,25 @@ def matches_proxy(row, proxy_prints):
     del candidates[nearest]
     return True
 
-def observation_identity(row, shared=lambda value: value):
+def observation_identity(row, shared=lambda value: value, legacy_links=None):
     """Read-projection identity of one observation, from immutable fields only. `client` and
     `account` are keymap-derived labels: they can change between imports of the exact same
     physical event (the operator renames a client, or a backfill runs under a different
     keymap), so they must never be part of identity — otherwise the same event counts once
     per label it has ever worn. A proxy attempt with telemetry is one physical call:
-    correlation id plus a positive attempt number. Without that telemetry — a legacy row
+    correlation id plus a positive attempt number — never the request id, which a retried
+    call can share across several distinct attempts. Without that telemetry — a legacy row
     predating correlation tracking, or any row that never carried it — the request id (or
-    the upstream id) alone names the physical call, so a legacy row and a later v2 reimport
-    of the same attempt share one identity."""
+    the upstream id) alone names the physical call. `legacy_links` (built by rows_for from
+    the whole ledger) maps such a request id to the telemetry identity of the matching v2
+    attempt when one exists, so a legacy row and a later v2 reimport of the same physical
+    attempt still share one identity even though neither carries the other's fields."""
     identity = row.get("attempt_id") or row.get("request_id") or row.get("upstream_request_id") or row.get("native_message_id")
     number = row.get("attempt_number")
     if row.get("via") == "proxy" and row.get("correlation_id") and type(number) is int and number > 0:
         identity = ("proxy_attempt", row.get("correlation_id"), number)
+    elif legacy_links and row.get("via") == "proxy" and row.get("request_id") in legacy_links:
+        identity = legacy_links[row.get("request_id")]
     if not identity:
         return None
     return (shared(row.get("provider")), shared(row.get("via")),
@@ -475,9 +480,21 @@ def rows_for(day, keymap=None, *, start=None, end=None):
     if not os.path.isdir(LEDGER_DIR):
         raise FileNotFoundError('Token ledger source is unavailable')
     files = list(ledger_files(start, end))
-    # Proxy observation is preferred for matched native observations because it
-    # carries selected account/attempt metadata. Do not merge separate attempts.
-    proxy_ids = set()
+
+    # Pass 1: request id -> telemetry identity of its lowest-numbered v2 proxy attempt.
+    # A legacy row (predating correlation tracking) that shares that request id is the
+    # same physical attempt, recorded again after the schema grew telemetry fields.
+    legacy_links = {}
+    for row in ledger_rows(files, day):
+        if row.get("via") != "proxy":
+            continue
+        rid, number = row.get("request_id"), row.get("attempt_number")
+        if rid and row.get("correlation_id") and type(number) is int and number > 0:
+            current = legacy_links.get(rid)
+            if current is None or number < current[1]:
+                legacy_links[rid] = (("proxy_attempt", row["correlation_id"], number), number)
+    legacy_links = {rid: candidate for rid, (candidate, _) in legacy_links.items()}
+
     proxy_prints = collections.defaultdict(list)
     # Parsed rows own separate copies of repeated metadata. Share only the
     # strings retained in reconciliation keys, within this report's lifetime.
@@ -488,52 +505,102 @@ def rows_for(day, keymap=None, *, start=None, end=None):
     # Multiple Claude assistant content blocks describe one provider message.
     # Keep its latest usage snapshot; equal token tuples alone are never identity.
     native_messages = {}
+    # The best (most complete; ties go to the later import) copy of each observation
+    # identity. Complete token evidence always wins over incomplete, regardless of
+    # which copy was imported first — never simply the first one seen.
+    best_identity = {}
+    # Per upstream_request_id, the most complete proxy and native observation of that
+    # exact call, so the two can be merged below instead of counted twice.
+    proxy_by_upstream = {}
+    native_by_upstream = {}
     # A reimported proxy observation must not add a second fingerprint slot that could
     # consume a distinct native observation before the final identity deduplication.
     proxy_seen = set()
     for position, row in enumerate(ledger_rows(files, day)):
+        known = token_usage_known(row)
+        # Rank every row for its identity before any `continue` below: a duplicate that
+        # short-circuits the proxy/native bookkeeping must still be allowed to win the
+        # completeness ranking for its identity.
+        identity = observation_identity(row, shared, legacy_links)
+        if identity is not None:
+            rank = (known, position)
+            if identity not in best_identity or rank >= best_identity[identity]:
+                best_identity[identity] = rank
         if row.get("via") == "proxy":
-            identity = observation_identity(row, shared)
             if identity is not None:
                 if identity in proxy_seen:
                     continue
                 proxy_seen.add(identity)
-            if row.get("upstream_request_id") and token_usage_known(row):
-                # An incomplete proxy observation never counts as "already seen": a complete
-                # native observation of the same upstream call must not be dropped in its favor.
-                proxy_ids.add(row["upstream_request_id"])
+            upstream = row.get("upstream_request_id")
+            if upstream:
+                current = proxy_by_upstream.get(upstream)
+                if current is None or (known, position) >= (current[0], current[1]):
+                    proxy_by_upstream[upstream] = (known, position, row.get("account"))
             print_key, instant = fingerprint(row), parse_ts(row.get("ts"))
             if print_key and instant:
                 print_key = (shared(print_key[0]),) + print_key[1:]
                 proxy_prints[print_key].append(instant)
-        if row.get("via") == "direct" and row.get("native_message_id"):
-            key = (shared(row.get("client")), shared(row.get("session")), row["native_message_id"])
-            previous = native_messages.get(key)
-            if previous is None or (row.get("ts") or "") >= previous[0]:
-                native_messages[key] = (row.get("ts") or "", position)
-    del proxy_seen  # the second pass keeps its own identity set; do not hold both
-    seen = set()
-    selected = (row for position, row in enumerate(ledger_rows(files, day))
-                if not (row.get("via") == "direct" and row.get("native_message_id"))
-                or native_messages[(row.get("client"), row.get("session"), row["native_message_id"])][1] == position)
-    for row in routed_rows(selected):
-        upstream = row.get("upstream_request_id")
-        if row.get("via") != "proxy" and upstream and upstream in proxy_ids:
-            continue
-        if row.get("via") == "direct" and row.get("native_kind") != "codex" and (not upstream or upstream not in proxy_ids):
-            # Native logs can describe traffic already observed by the proxy, and current
-            # Claude Code logs carry no request id. A proxy row with the same model and token
-            # tuple minutes apart is that observation: keep the proxy row, which names the
-            # credential that served it.
-            if matches_proxy(row, proxy_prints):
+        if row.get("via") == "direct":
+            upstream = row.get("upstream_request_id")
+            if upstream:
+                current = native_by_upstream.get(upstream)
+                if current is None or (known, position) >= (current[0], current[1]):
+                    native_by_upstream[upstream] = (known, position)
+            if row.get("native_message_id"):
+                key = (shared(row.get("client")), shared(row.get("session")), row["native_message_id"])
+                previous = native_messages.get(key)
+                if previous is None or (row.get("ts") or "") >= previous[0]:
+                    native_messages[key] = (row.get("ts") or "", position)
+    del proxy_seen  # the final pass recomputes identity fresh; do not hold both
+
+    # Proxy wins an exact upstream-id match when it has complete evidence, or when the
+    # native side does not — it also carries the account/attempt metadata. Otherwise the
+    # native observation's own (complete) tokens are kept, with the proxy's account
+    # merged in so the row never falls back to unreconciled_native for want of a label.
+    proxy_wins = set()
+    native_wins = {}
+    for upstream, (proxy_known, _position, proxy_account) in proxy_by_upstream.items():
+        native = native_by_upstream.get(upstream)
+        if native is not None and native[0] and not proxy_known:
+            native_wins[upstream] = proxy_account
+        else:
+            proxy_wins.add(upstream)
+
+    def selected_rows():
+        for position, row in enumerate(ledger_rows(files, day)):
+            if row.get("via") == "direct" and row.get("native_message_id"):
+                key = (row.get("client"), row.get("session"), row["native_message_id"])
+                if native_messages[key][1] != position:
+                    continue
+            identity = observation_identity(row, shared, legacy_links)
+            if identity is not None and best_identity[identity] != (token_usage_known(row), position):
                 continue
-            if not row.get("account"):
-                # Without a join and without the signed-in identity the row cannot be placed.
-                row = dict(row, accounting_status="unreconciled_native")
-        key = observation_identity(row, shared)
-        if key is not None:
-            if key in seen: continue
-            seen.add(key)
+            yield row
+
+    for row in routed_rows(selected_rows()):
+        upstream = row.get("upstream_request_id")
+        if row.get("via") == "proxy":
+            if upstream and upstream in native_wins:
+                continue  # a more complete native observation of this call replaces it
+        else:
+            if upstream and upstream in proxy_wins:
+                continue  # the proxy observation already carries this call
+            if upstream and upstream in native_wins:
+                proxy_account = native_wins[upstream]
+                if proxy_account and not row.get("account"):
+                    row = dict(row, account=proxy_account)
+                elif not row.get("account"):
+                    row = dict(row, accounting_status="unreconciled_native")
+            elif row.get("via") == "direct" and row.get("native_kind") != "codex":
+                # Native logs can describe traffic already observed by the proxy, and current
+                # Claude Code logs carry no request id. A proxy row with the same model and
+                # token tuple minutes apart is that observation: keep the proxy row, which
+                # names the credential that served it.
+                if matches_proxy(row, proxy_prints):
+                    continue
+                if not row.get("account"):
+                    # Without a join and without the signed-in identity the row cannot be placed.
+                    row = dict(row, accounting_status="unreconciled_native")
         label = credential_label(row.get("account"), keymap)
         yield row if label == row.get("account") else dict(row, account=label)
 

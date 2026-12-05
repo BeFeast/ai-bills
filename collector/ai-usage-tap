@@ -60,20 +60,41 @@ def _fingerprint(token):
 def _opaque_secret(text):
     return len(text) >= 32 and "/" not in text and any(ch.isdigit() for ch in text) and any(ch.isalpha() for ch in text)
 
+def key_shaped(value):
+    """A credential rather than an identity: a prefixed key (sk-/pk-/rk-/ak-), or a long
+    opaque token with no '@', whitespace or '/'. An e-mail-like label is never one, even
+    when it also happens to be long — '@' is never treated as a reason to stop looking
+    for a key elsewhere in the string (that bypass is exactly what leaked a compound
+    value like 'operator@example.com key=sk-...')."""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or "@" in text or any(ch.isspace() for ch in text) or text.startswith(("client-key:", "key:sha256:")):
+        return False
+    return bool(_PREFIXED_KEY.match(text)) or _opaque_secret(text)
+
+# One token char, or that same octet percent-encoded (a URL query value) — a key split
+# across a JSON quote, a percent-encoded delimiter or a wrapped log line must still be
+# recognised as one contiguous token, not several fragments too short to match alone.
+_TOKEN_CHAR = r"(?:[A-Za-z0-9+/_.=-]|%[0-9A-Fa-f]{2})"
+_HEADER_SEP = r"(?:[:=]|%3[Ad])"
+
 # A secret anywhere inside free text, not only a whole-field match: a prefixed key
-# (sk-/pk-/rk-/ak-), a Bearer or x-api-key value, or a long opaque base64/hex token.
+# (sk-/pk-/rk-/ak-), a Bearer or x-api-key value (however short, however it is quoted,
+# percent-encoded or wrapped across a newline), or a long opaque base64/hex token.
 _SECRET_TOKEN = re.compile(
-    r"(?P<bearer>\bBearer\s+)(?P<bearer_token>[A-Za-z0-9+/_.=-]{8,})"
-    r"|(?P<header>\bx-api-key\s*[:=]\s*[\"']?)(?P<header_token>[A-Za-z0-9+/_.=-]{8,})"
-    r"|(?P<prefixed>\b(?:sk|pk|rk|ak)[-_][A-Za-z0-9_-]{10,})"
+    r"(?P<bearer>\bBearer\s+)(?P<bearer_token>(?:" + _TOKEN_CHAR + r"|\r?\n)+)"
+    r"|(?P<header>\bx-api-key[\"']?\s*" + _HEADER_SEP + r"\s*[\"']?)(?P<header_token>(?:" + _TOKEN_CHAR + r"|\r?\n)+)"
+    r"|(?P<prefixed>\b(?:sk|pk|rk|ak)[-_]" + _TOKEN_CHAR + r"+)"
     r"|(?P<opaque>\b[A-Za-z0-9_-]{32,}\b)",
     re.IGNORECASE,
 )
 
 def scrub_secrets(text):
-    """Mask key-shaped tokens anywhere inside free text (an error body, a terminal message, a
-    compound `source` like `Bearer sk-...`), not only when the whole string is one. Reuses the
-    #112 fingerprint so the same credential always masks to the same label."""
+    """Last-resort mask for the few allow-listed string fields that can carry user- or
+    operator-provided free text (e.g. `source`): catches a key-shaped token anywhere
+    inside it, not only when the whole string is one. Reuses the #112 fingerprint so the
+    same credential always masks to the same label."""
     def repl(m):
         if m["bearer_token"] is not None:
             return m["bearer"] + _fingerprint(m["bearer_token"])
@@ -86,46 +107,97 @@ def scrub_secrets(text):
     return _SECRET_TOKEN.sub(repl, text)
 
 def account_label(value, keymap):
-    """The proxy reports the requesting client key as `source` when no credential identity applies,
-    and upstream-key providers log their upstream key there. Neither may reach the ledger: a known
-    client key becomes `client-key:<label>`, any other key-shaped value `key:sha256:<10 hex>`.
-    Kept in step with credential_label() in ai-usage-report, which also covers older ledger rows."""
+    """The proxy reports the requesting client key as `source` when no credential identity
+    applies, and upstream-key providers log their upstream key there. Neither may reach the
+    ledger: a known client key becomes `client-key:<label>`, any other whole-value key
+    becomes `key:sha256:<10 hex>`, and a compound value (an e-mail with an embedded key,
+    `Bearer sk-...`) gets the last-resort scrubber instead of a blanket pass-through.
+    Kept in step with credential_label() in ai-usage-report, which also covers older
+    ledger rows."""
     if isinstance(value, str) and value in keymap and isinstance(keymap[value], str) and keymap[value].strip():
         return "client-key:" + keymap[value].strip()
     if not isinstance(value, str):
         return value
-    text = value.strip()
-    if not text or "@" in text or text.startswith(("client-key:", "key:sha256:")):
-        return value
-    # A value with whitespace (e.g. "Bearer sk-...") is a compound string, not one key: fingerprint
-    # only the token(s) inside it, scrub_secrets() finds them even though the field as a whole isn't key-shaped.
-    if not any(ch.isspace() for ch in text) and (_PREFIXED_KEY.match(text) or _opaque_secret(text)):
-        return _fingerprint(text)
+    if key_shaped(value):
+        return _fingerprint(value.strip())
     return scrub_secrets(value)
 
-# The source envelope retains future accounting metadata, never transport credentials
-# or request/response payloads. Apply the exclusions at every nesting level.
-PRIVATE_FIELDS = frozenset({
-    "apikey", "apikeys", "authorization", "proxyauthorization", "accesstoken",
-    "refreshtoken", "idtoken", "token", "secret", "password", "credentials",
-    "headers", "requestheaders", "responseheaders", "cookie", "cookies", "setcookie",
-    "requestbody", "responsebody", "prompt", "messages",
-})
+def _error_category(status):
+    """A fixed, short, non-sensitive bucket — never the provider's own wording."""
+    try:
+        status = int(status)
+    except (TypeError, ValueError):
+        return "unknown"
+    if status == 429:
+        return "rate_limited"
+    if status in (401, 403):
+        return "auth_failed"
+    if 500 <= status < 600:
+        return "upstream_error"
+    if 400 <= status < 500:
+        return "client_error"
+    return "unknown"
 
-def usage_envelope(value, keymap):
-    """`source` can hold a client or upstream key at any level (the event itself or a
-    terminal summary), so it is labelled exactly like the `account` column. Every other
-    free-text string (CLIProxyAPI's `fail.body`, a terminal `message`, ...) is scrubbed of
-    key-shaped tokens too — nothing in the envelope skips the scrubber."""
-    if isinstance(value, dict):
-        return {key: account_label(item, keymap) if key == "source" and isinstance(item, str) else usage_envelope(item, keymap)
-                for key, item in value.items()
-                if key.lower().replace("_", "").replace("-", "") not in PRIVATE_FIELDS}
-    if isinstance(value, list):
-        return [usage_envelope(item, keymap) for item in value]
-    if isinstance(value, str):
-        return scrub_secrets(value)
-    return value
+def error_summary(fail):
+    """HTTP status, error class/code and a fixed short category — never `fail.body`,
+    which is the upstream's own free text and has carried echoed-back credentials."""
+    if not isinstance(fail, dict):
+        return fail
+    status = fail.get("status_code")
+    code = fail.get("code")
+    return {"status_code": status, "category": _error_category(status),
+            "code": code if isinstance(code, (str, int)) and not isinstance(code, bool) else None}
+
+def terminal_summary(terminal, keymap):
+    """Structured attempt telemetry only: `source` is labelled like `account`; `message`
+    and any nested `body` (free text, possibly carrying a credential the provider echoed
+    back) are dropped, never scrubbed-and-kept. Everything else survives verbatim."""
+    if not isinstance(terminal, dict):
+        return terminal
+    out = {}
+    for field, item in terminal.items():
+        low = field.lower()
+        if low in ("message", "body"):
+            continue
+        if low == "source" and isinstance(item, str):
+            out[field] = account_label(item, keymap)
+        elif low == "attempts" and isinstance(item, list):
+            out[field] = [
+                {k: account_label(v, keymap) if k.lower() == "source" else v
+                 for k, v in attempt.items() if k.lower() not in ("message", "body")}
+                if isinstance(attempt, dict) else attempt
+                for attempt in item
+            ]
+        else:
+            out[field] = item
+    return out
+
+# Structured accounting fields copied into `usage_event` verbatim: identifiers and the
+# model id are never hashed (they are not credentials), and nothing outside this list —
+# no transport headers, no prompt/message content, no free-text error body — reaches the
+# envelope at all. `source`, `fail` and `terminal` are built separately: they are the only
+# allow-listed fields that need more than a verbatim copy (see below).
+USAGE_EVENT_FIELDS = (
+    "timestamp", "provider", "model", "alias", "endpoint",
+    "request_id", "correlation_id", "attempt_number", "retry_round",
+    "attempt_id", "managed_request_id", "policy_version", "role",
+    "session_id", "reservation_id", "billing_mode", "fallback_reason",
+    "auth_type", "auth_index", "latency_ms", "ttft_ms", "failed",
+    "token_breakdown", "tokens",
+)
+
+def usage_event_envelope(rec, keymap):
+    """`usage_event` from an explicit allow-list, not a filtered copy of the whole raw
+    record: a field CLIProxyAPI adds tomorrow is absent until this list says otherwise,
+    instead of silently passing through api_key, headers or prompt content today."""
+    event = {field: rec[field] for field in USAGE_EVENT_FIELDS if field in rec}
+    if "source" in rec:
+        event["source"] = account_label(rec.get("source"), keymap)
+    if "fail" in rec:
+        event["fail"] = error_summary(rec.get("fail"))
+    if "terminal" in rec:
+        event["terminal"] = terminal_summary(rec.get("terminal"), keymap)
+    return event
 
 def project(rec, keymap):
     """Stable accounting columns plus a versioned, sanitized source envelope."""
@@ -144,11 +216,11 @@ def project(rec, keymap):
         upstream = upstream[0] if upstream else None
     return {
         "ledger_schema_version": 2,
-        "usage_event": usage_envelope(rec, keymap),
+        "usage_event": usage_event_envelope(rec, keymap),
         "correlation_id": rec.get("correlation_id"),
         "attempt_number": rec.get("attempt_number"),
         "retry_round": rec.get("retry_round"),
-        "terminal": usage_envelope(rec.get("terminal"), keymap),
+        "terminal": terminal_summary(rec.get("terminal"), keymap),
         "upstream_request_id": upstream,
         "ts": rec.get("timestamp"),
         "via": "proxy",

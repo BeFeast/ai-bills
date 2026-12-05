@@ -44,19 +44,35 @@ class UsageEnvelopeTests(unittest.TestCase):
         with patch.object(self.report, 'local_day', side_effect=lambda ts=None: '2026-09-30' if ts is None else original(ts)):
             return self.report.rollup({}, self.prices, projects=[])['month']
 
-    def test_versioned_envelope_preserves_unknown_metadata_and_strips_credentials(self):
+    def test_usage_event_is_an_allow_list_that_never_hashes_ids_or_models(self):
+        # The manager's design: usage_event is built from an explicit allow-list, so a
+        # transport payload (headers, prompt) or an unknown future field never reaches it
+        # by construction, and the ids/model it does carry are copied verbatim — never run
+        # through the key-shaped-token heuristic that previously mis-hashed a long id.
+        long_model = 'claude-opus-4-5-20251101-fixture-model-0123456789'
+        uuid_correlation = '123e4567-e89b-12d3-a456-426614174000'
+        long_session = 'session-0123456789abcdef0123456789ab'
+        long_request = 'req-0123456789abcdef0123456789abcdef'
         raw = event(api_key='fixture-key', accounting_version=9,
                     response_headers={'Request-Id': ['upstream'], 'Set-Cookie': 'private-cookie'},
                     future={'nested': [{'count': 4, 'Authorization': 'private-auth', 'api_key': 'nested-secret'}]},
                     request_headers={'Authorization': 'private-header'}, prompt='private-prompt')
+        raw.update(model=long_model, correlation_id=uuid_correlation, session_id=long_session, request_id=long_request)
         raw['token_breakdown']['future_bucket'] = {'tokens': 3}
         before = copy.deepcopy(raw)
         row = self.tap.project(raw, self.keymap)
         self.assertEqual(row['ledger_schema_version'], 2)
         self.assertEqual(row['schema'], 2)
-        self.assertEqual(row['usage_event']['accounting_version'], 9)
-        self.assertEqual(row['usage_event']['future'], {'nested': [{'count': 4}]})
+        # ids and the model id survive verbatim: never hashed, even though they are long
+        # and alphanumeric enough to have matched the old opaque-secret heuristic.
+        self.assertEqual(row['usage_event']['model'], long_model)
+        self.assertEqual(row['usage_event']['correlation_id'], uuid_correlation)
+        self.assertEqual(row['usage_event']['session_id'], long_session)
+        self.assertEqual(row['usage_event']['request_id'], long_request)
         self.assertEqual(row['usage_event']['token_breakdown'], raw['token_breakdown'])
+        # fields outside the allow-list never reach the envelope, known or not.
+        for field in ('accounting_version', 'future', 'response_headers', 'request_headers', 'prompt', 'api_key'):
+            self.assertNotIn(field, row['usage_event'])
         self.assertEqual(row['client'], 'consumer-a')
         self.assertEqual(row['upstream_request_id'], 'upstream')
         serialized = json.dumps(row)
@@ -213,25 +229,152 @@ class UsageEnvelopeTests(unittest.TestCase):
         self.assertTrue(unknown['account'].startswith('key:sha256:'))
         self.assertEqual(self.tap.project(event(account='person@example.com'), {})['usage_event']['source'], 'person@example.com')
 
-    def test_free_text_fields_are_scrubbed_of_embedded_keys_not_just_whole_fields(self):
-        # CLIProxyAPI puts upstream error text into fail.body and a terminal summary's message,
-        # and reports `source` as a compound "Bearer <key>" that whole-field masking skips
-        # because of the space. One scrubber must catch a key-shaped token anywhere in any
-        # of these strings, nested included.
+    def test_error_bodies_and_terminal_messages_are_never_copied_at_all(self):
+        # CLIProxyAPI puts upstream error text into fail.body and a terminal summary's
+        # message, and both have carried an echoed-back credential. The manager's fix is
+        # not to scrub-and-keep that free text but to never copy it: only a fixed status
+        # category survives. `source` is still a compound "Bearer <key>" that whole-field
+        # masking alone would skip (the space); the last-resort scrubber must still catch it.
         bearer_key = 'sk-fixture-bearer-0123456789abcdef'
         opaque = 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8'
         raw = event(account=f'Bearer {bearer_key}',
                     fail={'status_code': 401, 'body': f'upstream rejected credentials: Bearer {bearer_key}'},
-                    terminal={'reason': 'auth_failed', 'message': f'retry denied, x-api-key: {opaque} was rejected'})
+                    terminal={'reason': 'auth_failed', 'attempted': 1,
+                              'message': f'retry denied, x-api-key: {opaque} was rejected'})
         row = self.tap.project(raw, {})
         serialized = json.dumps(row)
         for secret in (bearer_key, opaque):
             self.assertNotIn(secret, serialized)
         self.assertTrue(row['account'].startswith('Bearer key:sha256:'))
         self.assertTrue(row['usage_event']['source'].startswith('Bearer key:sha256:'))
-        self.assertIn('key:sha256:', row['usage_event']['fail']['body'])
-        self.assertIn('key:sha256:', row['terminal']['message'])
-        self.assertIn('key:sha256:', row['usage_event']['terminal']['message'])
+        self.assertNotIn('body', row['usage_event']['fail'])
+        self.assertEqual(row['usage_event']['fail']['status_code'], 401)
+        self.assertEqual(row['usage_event']['fail']['category'], 'auth_failed')
+        self.assertNotIn('message', row['terminal'])
+        self.assertNotIn('message', row['usage_event']['terminal'])
+        self.assertEqual(row['terminal']['attempted'], 1)
+        self.assertEqual(row['usage_event']['terminal'], row['terminal'])
+
+    def test_embedded_key_in_json_encoded_source_is_masked(self):
+        key = 'sk-fixture-embedded-0123456789abcdef'
+        source = 'operator@example.com {"x-api-key": "%s"}' % key
+        row = self.tap.project(event(account=source), {})
+        serialized = json.dumps(row)
+        self.assertNotIn(key, serialized)
+        self.assertIn('key:sha256:', row['account'])
+        self.assertIn('operator@example.com', row['account'])
+
+    def test_embedded_key_in_percent_encoded_query_param_is_masked(self):
+        key = 'sk-fixture-percent-0123456789abcdef'
+        source = 'operator@example.com https://upstream/v1?x-api-key%3D' + key
+        row = self.tap.project(event(account=source), {})
+        self.assertNotIn(key, json.dumps(row))
+        self.assertIn('key:sha256:', row['account'])
+
+    def test_short_x_api_key_header_value_is_masked(self):
+        source = 'operator@example.com x-api-key: abc12'
+        row = self.tap.project(event(account=source), {})
+        self.assertNotIn('abc12', json.dumps(row))
+
+    def test_key_split_across_a_newline_is_masked(self):
+        key = 'sk-fixture-wrapped-0123456789abcdef'
+        half = len(key) // 2
+        source = 'operator@example.com x-api-key: ' + key[:half] + '\n' + key[half:]
+        row = self.tap.project(event(account=source), {})
+        serialized = json.dumps(row)
+        self.assertNotIn(key[:half], serialized)
+        self.assertNotIn(key[half:], serialized)
+
+    def test_source_containing_at_sign_never_bypasses_scrubbing(self):
+        # The old bug: any `source` containing '@' skipped scrubbing entirely. An
+        # e-mail-like label must still be published as-is, but a key-shaped token
+        # elsewhere in the same string must still be masked.
+        key = 'sk-fixture-companion-0123456789abcdef'
+        source = 'operator@example.com key=' + key
+        row = self.tap.project(event(account=source), {})
+        self.assertNotIn(key, json.dumps(row))
+        self.assertIn('operator@example.com', row['account'])
+        self.assertIn('key:sha256:', row['account'])
+
+    def test_full_telemetry_reimport_still_collapses_with_a_legacy_duplicate(self):
+        # Unlike test_legacy_and_v2_duplicates_of_one_physical_attempt_collapse, the
+        # reimported row here KEEPS its correlation_id and attempt_number: the identity
+        # computed from telemetry alone would differ from the legacy row's request-id
+        # identity, yet they are the same physical attempt and must still collapse to one.
+        legacy = dict(via='proxy', ts='2026-09-30T10:00:00Z', client='client-key:consumer-old',
+                      provider='fixture', model='fixture', account='client-key:consumer-old',
+                      failed=False, status=None, request_id='shared-request',
+                      in_uncached=10, cache_read=2, cache_write=0, out_total=5, total=17,
+                      quality='complete', schema=2)
+        path = Path(self.directory.name, 'ledger-2026-09.jsonl')
+        with path.open('a') as stream:
+            stream.write(json.dumps(legacy) + '\n')
+        reimported = event(1, account='fixture-key', api_key='fixture-key')
+        reimported['request_id'] = 'shared-request'
+        self.tap.write([reimported], {'fixture-key': 'consumer-renamed'})
+        summary = self.rollup()
+        self.assertEqual(summary['requests'], 1)
+        self.assertEqual(summary['tokens_total'], 17)
+
+    def test_most_complete_record_wins_regardless_of_import_order(self):
+        # Two writes of the same physical attempt (same correlation id and attempt
+        # number): one carries full token evidence, the other is missing it. The
+        # complete copy must win whichever one was imported first.
+        complete = event(1, api_key='fixture-key')
+        incomplete = event(1, api_key='fixture-key', failed=True, fail={'status_code': 502})
+        del incomplete['token_breakdown']
+        self.tap.write([incomplete], self.keymap)
+        self.tap.write([complete], self.keymap)
+        summary = self.rollup()
+        self.assertEqual((summary['requests'], summary['tokens_total'], summary['token_usage_unknown']), (1, 17, 0))
+        directory2 = tempfile.TemporaryDirectory()
+        self.addCleanup(directory2.cleanup)
+        for item in (self.tap, self.report, self.direct):
+            item.LEDGER_DIR = directory2.name
+        self.tap.write([complete], self.keymap)
+        self.tap.write([incomplete], self.keymap)
+        summary2 = self.rollup()
+        self.assertEqual((summary2['requests'], summary2['tokens_total'], summary2['token_usage_unknown']), (1, 17, 0))
+
+    def test_exact_upstream_join_merges_missing_cache_write_with_native_record(self):
+        # A proxy row missing only cache_write (the bucket stays unknown, never assumed
+        # zero) joined by upstream_request_id to a complete native row must merge to one
+        # request with the complete totals, never double-count both observations.
+        proxy = event(api_key='fixture-key', response_headers={'Request-Id': 'join-upstream'})
+        del proxy['token_breakdown']['input']['cache_write_tokens']
+        self.tap.write([proxy], self.keymap)
+        native = dict(via='direct', client='native', native_kind='claude', native_message_id='message',
+                      account='account-a', provider='fixture', upstream_request_id='join-upstream',
+                      ts=proxy['timestamp'], model='fixture',
+                      in_uncached=10, cache_read=2, cache_write=0, out_total=5)
+        path = Path(self.directory.name, 'ledger-2026-09.jsonl')
+        with path.open('a') as stream:
+            stream.write(json.dumps(native) + '\n')
+        summary = self.rollup()
+        self.assertEqual(summary['requests'], 1)
+        self.assertEqual(summary['tokens_total'], 17)
+
+    def test_exact_upstream_join_gives_unaccounted_native_the_proxy_account(self):
+        # The native row carries no signed-in account; the proxy row (less complete, so
+        # the native wins the merge on tokens) still donates its account so the row is
+        # joined, not left in unreconciled_native.
+        proxy = event(api_key='fixture-key', account='proxy-account',
+                      response_headers={'Request-Id': 'join-upstream-2'})
+        del proxy['token_breakdown']['input']['cache_write_tokens']
+        self.tap.write([proxy], {'fixture-key': 'proxy-account'})
+        native = dict(via='direct', client='native', native_kind='claude', native_message_id='message',
+                      account=None, provider='fixture', upstream_request_id='join-upstream-2',
+                      ts=proxy['timestamp'], model='fixture',
+                      in_uncached=10, cache_read=2, cache_write=0, out_total=5)
+        path = Path(self.directory.name, 'ledger-2026-09.jsonl')
+        with path.open('a') as stream:
+            stream.write(json.dumps(native) + '\n')
+        summary = self.rollup()
+        self.assertEqual(summary['requests'], 1)
+        self.assertEqual(summary['reconciliation']['status'], 'observations_only')
+        accounts = {entry['name']: entry for entry in summary['by_account']}
+        self.assertIn('proxy-account', accounts)
+        self.assertEqual(accounts['proxy-account']['tokens'], 17)
 
     def test_reimport_after_keymap_change_does_not_double_count(self):
         # The dedup identity must never include a keymap-derived label: the same physical
