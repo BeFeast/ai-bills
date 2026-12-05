@@ -208,7 +208,7 @@ def valid_series(value):
 
 def clean_state(raw, now):
     """Recover alert state conservatively; hook validates freshness separately."""
-    state = {'series': {}, 'archive': {}, 'latch': {}, 'surplus': {}}
+    state = {'series': {}, 'archive': {}, 'latch': {}, 'surplus': {}, 'pool_signal': {'active': False}}
     if finite(raw.get('updated_at')):
         state['updated_at'] = raw['updated_at']
     for key, value in (raw.get('series') or {}).items() if isinstance(raw.get('series'), dict) else []:
@@ -235,7 +235,24 @@ def clean_state(raw, now):
     for key, value in (raw.get('surplus') or {}).items() if isinstance(raw.get('surplus'), dict) else []:
         if isinstance(value, dict) and finite(value.get('reset')) and value['reset'] > now:
             state['surplus'][key] = {'reset': value['reset'], 'active': value.get('active') is True}
+    pool_signal = raw.get('pool_signal')
+    if isinstance(pool_signal, dict) and pool_signal.get('active') in (True, False):
+        state['pool_signal'] = {'active': pool_signal['active']}
     return state
+
+
+def pool_signal_edge(state, all_exhausted):
+    """One signal for the whole pool: fire on the entering edge (every seat exhausted),
+    recover on the leaving edge, silent while the flag holds. The caller must only pass
+    an `all_exhausted` computed from complete, fresh evidence: unknown or missing seats
+    must read as not-exhausted so this never fires on absent data."""
+    previous = state['pool_signal']['active']
+    state['pool_signal'] = {'active': all_exhausted}
+    if all_exhausted and not previous:
+        return 'fire'
+    if previous and not all_exhausted:
+        return 'recover'
+    return None
 
 
 def hook_history(raw, inventory, now):
@@ -520,6 +537,11 @@ def evaluate(raw_state, obs, inventory, dead, now):
     all_weekly_exhausted = bool(inventory) and all(
         obs.get(account, {}).get('buckets', {}).get('7d', (None,))[0] == 1
         for account in inventory)
+    # A single missing/unknown seat must neither fire nor clear the pool signal:
+    # it is evidence of nothing, not of recovery.
+    pool_evidence_complete = bool(inventory) and all(
+        '7d' in obs.get(account, {}).get('buckets', {}) for account in inventory)
+    pool_signal = pool_signal_edge(state, all_weekly_exhausted) if pool_evidence_complete else None
     out = {}
     for scope in ('5h', 'weekly'):
         parts = alerts[scope] + notes[scope]
@@ -533,7 +555,7 @@ def evaluate(raw_state, obs, inventory, dead, now):
         # Unknown is neither idle nor exhausted. Keep genuine alerts from the
         # other observed accounts visible, including their DOWN status.
         out['5h']['message'] = ' | '.join([message] + alerts['5h'] + notes['5h'])
-    return state, {'scopes': out, 'accounts': metrics, 'pool': pool}
+    return state, {'scopes': out, 'accounts': metrics, 'pool': pool, 'pool_signal': pool_signal}
 
 
 def save_state(path, state):
@@ -584,6 +606,37 @@ def push(config, scope, verdict):
         raise ValueError(f'{scope} push failed') from None
 
 
+POOL_SIGNAL_TEXT = {
+    'fire': 'Claude seat pool exhausted: every seat is at 100% of its weekly window.',
+    'recover': 'Claude seat pool recovered: at least one seat has weekly capacity again.',
+}
+
+
+def telegram_send(token, chat_id, text, opener=None):
+    """Plain sendMessage, no buttons: reused credentials, a distinct one-shot delivery path."""
+    opener = opener or urllib.request.build_opener()
+    body = json.dumps({'chat_id': str(chat_id), 'text': text}).encode()
+    request = urllib.request.Request(f'https://api.telegram.org/bot{token}/sendMessage', data=body,
+                                      headers={'Content-Type': 'application/json'}, method='POST')
+    with opener.open(request, timeout=5) as response:
+        response.read(1024)
+
+
+def notify_pool_signal(edge, send=telegram_send):
+    """Off unless AI_BILLS_POOL_SIGNAL=1 and both Telegram env vars are set; never reads the token or chat id from the repo."""
+    if not edge or os.environ.get('AI_BILLS_POOL_SIGNAL') != '1':
+        return
+    token = os.environ.get('AI_BILLS_TELEGRAM_BOT_TOKEN')
+    chat_id = os.environ.get('AI_BILLS_TELEGRAM_CHAT_ID')
+    if not token or not chat_id:
+        return
+    try:
+        with deadline(5):
+            send(token, chat_id, POOL_SIGNAL_TEXT[edge])
+    except Exception:
+        print('pool signal: Telegram delivery failed', file=sys.stderr)
+
+
 def parser(description):
     result = argparse.ArgumentParser(description=description)
     result.add_argument('--config', default=os.environ.get('SEAT_BUDGET_CONFIG'))
@@ -630,6 +683,7 @@ def alert_main(argv=None):
             except (OSError, ValueError):
                 print('cannot save seat alert history', file=sys.stderr)
                 return 2
+            notify_pool_signal(result.get('pool_signal'))
     if args.json:
         print(json.dumps(result, allow_nan=False), flush=True)
     else:
