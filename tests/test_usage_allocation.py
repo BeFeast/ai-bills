@@ -98,6 +98,20 @@ class AllocationTests(unittest.TestCase):
         self.assertEqual(result["pools"][0]["counts"]["requests"], 2)
         self.assertEqual(result["pools"][0]["counts"]["api_micro"], 3000)
 
+    def test_verified_openai_standard_rates_and_unknown_cache_write(self):
+        import yaml
+        pricing = yaml.safe_load((ROOT / "collector" / "pricing.default.yml").read_text())
+        price = pricing["models"]["gpt-6.2-sol"]
+        self.assertAlmostEqual(REPORT["list_cost"](price, {
+            "in_uncached": 100_000, "cache_read": 100_000, "cache_write": 0, "out_total": 10_000,
+        }, pricing["defaults"]), 0.31)
+        self.assertAlmostEqual(REPORT["list_cost"](price, {
+            "in_uncached": 200_000, "cache_read": 100_000, "cache_write": 0, "out_total": 10_000,
+        }, pricing["defaults"]), 0.97)
+        self.assertIsNone(REPORT["list_cost"](price, {
+            "in_uncached": 100_000, "cache_read": 100_000, "cache_write": 10, "out_total": 10_000,
+        }, pricing["defaults"]))
+
     def test_rounding_preserves_subscription_fee(self):
         result = MODULE["split_minor"](100, {"c": 1, "a": 1, "b": 1})
         self.assertEqual(result, {"a": 34, "b": 33, "c": 33})

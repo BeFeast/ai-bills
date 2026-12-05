@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
+import yaml
 from decimal import Decimal
 import html
 import json
@@ -257,6 +258,10 @@ def main():
     if not start <= day <= end or day > now.date():
         parser.error("The snapshot day must be a current or past day within the requested month")
     defaults, prices = REPORT["load_pricing"]()
+    # Keep the local operator table authoritative, including deliberate null prices.
+    # Backfill missing models from the versioned vendor list-price defaults.
+    builtin = yaml.safe_load(Path(__file__).with_name("pricing.default.yml").read_text())
+    prices = {**builtin["models"], **prices}
     # Include nearby observations for joins across monthly partitions, while avoiding
     # an index of unrelated weeks from the adjacent ledger files.
     lower = datetime.combine(start - timedelta(days=2), datetime.min.time(), TZ)

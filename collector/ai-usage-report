@@ -259,6 +259,10 @@ def list_cost(p, row, defaults):
     price or the row lacks the evidence its context tier needs."""
     if not p or p.get("in") is None:
         return None
+    # Some list prices have distinct cache-write durations. The ledger does
+    # not record the duration for these routes, so nonzero writes are unpriced.
+    if p.get("cache_write_requires_ttl") and row.get("cache_write"):
+        return None
     tier = p.get("long_context")
     if tier is not None:
         # Context is the complete prompt, including cached input, never output.
