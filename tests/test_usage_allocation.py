@@ -83,9 +83,12 @@ class AllocationTests(unittest.TestCase):
                 rows_for.__globals__["LEDGER_DIR"] = directory
                 rows = list(rows_for(None, keymap={}, include_proxy_attribution=True))
                 plain = list(rows_for(None, keymap={}))
+                after_first = datetime(2026, 6, 15, 12, 0, 1, tzinfo=timezone.utc)
+                narrowed = list(rows_for(None, keymap={}, observation_bounds=(after_first, JUN)))
             finally:
                 rows_for.__globals__["LEDGER_DIR"] = previous
         self.assertEqual(len(rows), 2)
+        self.assertEqual(len(narrowed), 1)
         self.assertNotIn("proxy_attribution", next(r for r in plain if r["via"] == "direct"))
         self.assertEqual(next(r for r in rows if r["via"] == "direct")["proxy_attribution"]["client"], "external")
         result = allocate(rows)

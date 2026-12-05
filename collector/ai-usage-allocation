@@ -254,7 +254,12 @@ def main():
     if not start <= day <= end or day > now.date():
         parser.error("The snapshot day must be a current or past day within the requested month")
     defaults, prices = REPORT["load_pricing"]()
-    rows = REPORT["rows_for"](None, start=start, end=end, include_proxy_attribution=True)
+    # Include nearby observations for joins across monthly partitions, while avoiding
+    # an index of unrelated weeks from the adjacent ledger files.
+    lower = datetime.combine(start - timedelta(days=2), datetime.min.time(), TZ)
+    upper = min(now + timedelta(minutes=10), datetime.combine(end + timedelta(days=3), datetime.min.time(), TZ))
+    rows = REPORT["rows_for"](None, start=start, end=end, include_proxy_attribution=True,
+                             observation_bounds=(lower, upper))
     result = aggregate(rows, load_policy(args.policy), month, str(day), now, defaults, prices)
     print(report_html(result) if args.format == "html" else json.dumps(result, ensure_ascii=False))
 
