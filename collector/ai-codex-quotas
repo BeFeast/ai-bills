@@ -157,9 +157,10 @@ def fallback(entry, identity, email, previous, proxy_quota, now, to_payload):
 
     A definite rejection (401/403 and other non-retryable statuses) means the credential itself is
     the problem; no fallback may hide that behind a number, so the entry stays failed. Fields the
-    entry already holds under `direct` (the 429 deadline, the original attempt time) survive."""
-    if entry.get('status') is not None and entry['status'] not in TRANSIENT:
-        return
+    entry already holds under `direct` (the 429 deadline, the original attempt time) survive. Even
+    then, `last_usable_at` is still recorded when a recent good reading exists, so a guard judging
+    staleness can tell one bad minute after a good read apart from a credential that never answers."""
+    definite = entry.get('status') is not None and entry['status'] not in TRANSIENT
     direct = {'status': entry.get('status'), 'error': entry.get('error'), 'attempted_at': entry['fetched_at'], **(entry.get('direct') or {})}
     candidates = []
     row = proxy_quota.get(email) if email else None
@@ -175,6 +176,9 @@ def fallback(entry, identity, email, previous, proxy_quota, now, to_payload):
     if not candidates:
         return
     observed, source, data = max(candidates, key=lambda item: item[0])
+    if definite:
+        entry['last_usable_at'] = observed.isoformat()
+        return
     entry.pop('error', None)
     entry.update(ok=True, status=None, fetched_at=observed.isoformat(), data=data, source=source, direct=direct)
 
@@ -190,11 +194,22 @@ def pending_backoff(prior, now):
     return (deadline, direct) if deadline and deadline > now else (None, None)
 
 
+def usable_window(window):
+    """A window is usable only with a real used-percent number and a positive window length; `{}` (the shape a
+    provider uses to say "no such window") is a dict but carries nothing to judge quota by."""
+    if not isinstance(window, dict):
+        return False
+    used = window.get('used_percent')
+    length = window.get('limit_window_seconds')
+    numeric = isinstance(used, (int, float)) and not isinstance(used, bool)
+    return numeric and isinstance(length, (int, float)) and not isinstance(length, bool) and length > 0
+
+
 def validate(data):
     if not isinstance(data, dict) or not isinstance(data.get('rate_limit'), dict):
         raise ValueError('Missing quota payload')
     rate_limit = data['rate_limit']
-    if not isinstance(rate_limit.get('primary_window'), dict) and not isinstance(rate_limit.get('secondary_window'), dict):
+    if not usable_window(rate_limit.get('primary_window')) and not usable_window(rate_limit.get('secondary_window')):
         raise ValueError('Quota payload has no usable rate-limit window')
 
 

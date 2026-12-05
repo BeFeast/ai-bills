@@ -108,14 +108,25 @@ export function compareReadings(proxy: QuotaReading, second: QuotaReading): Chec
   if (proxy.state === 'unknown' || second.state === 'unknown') {
     return { verdict: 'insufficient', reason: `${proxy.state === 'unknown' ? 'proxy' : 'second source'} has no current observation`, proxy, second, maxDeltaPp: null };
   }
-  if (proxy.state !== second.state) return { verdict: 'mismatch', reason: `proxy says ${proxy.state}, website says ${second.state}`, proxy, second, maxDeltaPp: null };
+  // sign_in carries no windows at all, so it can never be judged by the shared-window check below; a sign_in
+  // disagreement is real regardless of what either side's windows say.
+  if ((proxy.state === 'sign_in' || second.state === 'sign_in') && proxy.state !== second.state) {
+    return { verdict: 'mismatch', reason: `proxy says ${proxy.state}, website says ${second.state}`, proxy, second, maxDeltaPp: null };
+  }
   const proxyKeys = Object.keys(proxy.used);
   const secondKeys = Object.keys(second.used);
   const shared = proxyKeys.filter((key) => key in second.used);
   // Both sides have windows, but none match by exact length: there is nothing in common to judge agreement from.
+  // This must be decided before comparing state, or a 5 h window at 100% on one side and an unrelated 5 h-ish
+  // window at 20% on the other (different exact lengths, never shared) would read as a mismatch instead.
   if (!shared.length && (proxyKeys.length || secondKeys.length)) {
     return { verdict: 'insufficient', reason: 'no shared quota window between proxy and website', proxy, second, maxDeltaPp: null };
   }
+  // Exhausted means a *shared* window is used up; a window only one side reports is not evidence either way.
+  const stateOverShared = (reading: QuotaReading): QuotaState => reading.state === 'sign_in' ? 'sign_in' : shared.some((key) => reading.used[key] >= 100) ? 'exhausted' : 'available';
+  const proxyState = stateOverShared(proxy);
+  const secondState = stateOverShared(second);
+  if (proxyState !== secondState) return { verdict: 'mismatch', reason: `proxy says ${proxyState}, website says ${secondState}`, proxy, second, maxDeltaPp: null };
   const label = (key: string) => proxy.labels?.[key] ?? second.labels?.[key] ?? key;
   const deltas = shared.map((key) => ({ label: label(key), delta: Math.abs(proxy.used[key] - second.used[key]) }));
   const worst = deltas.sort((a, b) => b.delta - a.delta)[0];

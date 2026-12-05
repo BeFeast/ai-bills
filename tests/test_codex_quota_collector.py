@@ -27,7 +27,7 @@ class CodexQuotaTests(unittest.TestCase):
                 self.assertEqual(req.headers['Authorization'], 'Bearer synthetic-secret')
                 self.assertEqual(req.headers['Chatgpt-account-id'], 'synthetic-account')
                 if req.full_url.endswith('/usage'):
-                    return io.BytesIO(json.dumps({'rate_limit': {'primary_window': {'used_percent': 25}},
+                    return io.BytesIO(json.dumps({'rate_limit': {'primary_window': {'used_percent': 25, 'limit_window_seconds': 18000}},
                                                   'rate_limit_reset_credits': {'available_count': 1}}).encode())
                 self.assertTrue(req.full_url.endswith('/wham/rate-limit-reset-credits'))
                 self.assertEqual(timeout, 5)
@@ -202,6 +202,30 @@ class CodexRateLimitTests(unittest.TestCase):
         # Past the re-capped deadline (but still many hours before the stale, rollback-inflated one), the hold lifts.
         entry2, _ = self.collect(request, now=run1_now + timedelta(hours=5, minutes=1), previous={identity: entry1})
         self.assertEqual((len(calls), entry2['ok'], entry2['source']), (1, True, 'direct'))
+
+    def test_a_definite_rejection_records_last_usable_at_without_a_fake_number(self):
+        # A 401 one minute after a good reading must stay failed (no data, no `ok`) but still say when the
+        # credential last had usable quota, so a guard judging staleness is not fooled by this one bad minute.
+        request, calls = self.rejecting([401])
+        identity = hashlib.sha256(b'oauth:codex-a.json').hexdigest()[:24]
+        prior = {'ok': True, 'status': 200, 'source': 'direct', 'fetched_at': (self.NOW - timedelta(minutes=1)).isoformat(), 'data': self.USAGE}
+        entry, _ = self.collect(request, previous={identity: prior})
+        self.assertEqual((len(calls), entry['ok'], entry['status']), (1, False, 401))
+        self.assertNotIn('data', entry)
+        self.assertEqual(entry['last_usable_at'], (self.NOW - timedelta(minutes=1)).isoformat())
+        # Without any recent good reading there is nothing to record.
+        entry2, _ = self.collect(self.rejecting([401])[0])
+        self.assertNotIn('last_usable_at', entry2)
+
+    def test_rate_limit_window_with_no_numbers_is_not_accepted_as_a_usable_observation(self):
+        def request(req, timeout):
+            if req.full_url.endswith('/usage'):
+                return io.BytesIO(b'{"rate_limit": {"primary_window": {}}}')
+            raise HTTPError(req.full_url, 404, 'x', {}, None)
+        identity = hashlib.sha256(b'oauth:codex-a.json').hexdigest()[:24]
+        prior = {'ok': True, 'status': 200, 'source': 'direct', 'fetched_at': (self.NOW - timedelta(minutes=20)).isoformat(), 'data': self.USAGE}
+        entry, _ = self.collect(request, previous={identity: prior})
+        self.assertEqual((entry['ok'], entry['source']), (True, 'retained'))
 
     def test_an_empty_rate_limit_is_not_accepted_as_a_usable_observation(self):
         def request(req, timeout):

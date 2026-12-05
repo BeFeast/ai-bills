@@ -696,7 +696,9 @@ const WEB_FALLBACK_INTERVAL_MS = 5 * 60_000;
  *  workstation (2026-08-20); the endpoint returns the same shape as the old claude.ai one. */
 type SnapshotQuotaEntry<T> = { ok?: boolean; status?: number | null; fetched_at?: string; error?: string; data?: T;
   source?: string; direct?: { status?: number | null; error?: string; attempted_at?: string };
-  proxy_auth?: { state?: string; message?: string; observed_at?: string } };
+  proxy_auth?: { state?: string; message?: string; observed_at?: string };
+  /** The collector's record of the last usable quota when this run's own observation is not usable. */
+  last_usable_at?: string };
 
 /** A collector entry whose data came from the proxy's header-observed quota or the last success says so; its status is then null. */
 function snapshotObservationFields(entry: SnapshotQuotaEntry<unknown>): Pick<ProviderUsage, 'status' | 'source' | 'direct'> {
@@ -774,9 +776,10 @@ async function withWebQuota(account: ProviderConfig, proxy: ProviderUsage, optio
   const due = checkDue(scope, account.key, now) && !webChecks.has(account.key);
   const readWebNow = async (): Promise<ProviderUsage> => {
     const read = await readWeb(account, options.signal);
-    // A transient failure must not discard a good recent read; only a signed-out answer replaces it.
-    const signedOut = read.status === 401 || read.status === 403;
-    const kept = read.ok || signedOut || !cached?.result.ok ? read : cached.result;
+    // A transient failure must not discard a good recent read; only an answer that says this is not (or no longer)
+    // the right account's session — signed out, or someone else's — replaces it.
+    const notThisAccount = read.status === 401 || read.status === 403 || read.identityMismatch === true;
+    const kept = read.ok || notThisAccount || !cached?.result.ok ? read : cached.result;
     webReads.set(account.key, { result: kept, at: now });
     // Fallback reads in between only feed the card; the checker counts one run per interval.
     if (due) recordCheck(scope, account.key, account.provider, compareReadings(readings.proxy(proxy, now), readings.web(read)), now);
@@ -854,6 +857,14 @@ export function codexSessionEmailMatches(sessionBody: unknown, expectedEmail: st
   return Boolean(seen) && seen === expected;
 }
 
+/** `/api/auth/session` answers 200 with `{}` (no `user`) when nobody is signed in — the same "not signed in" fact
+ * a 401 used to carry. That must stay a sign-out, never an identity mismatch: the latter only applies once a
+ * *different* account's session is actually present. Embedded verbatim (by source, not by copy) below. */
+export function codexSessionHasUser(sessionBody: unknown): boolean {
+  const body = sessionBody as { user?: { email?: unknown } } | null;
+  return Boolean(body && body.user && typeof body.user.email === 'string' && body.user.email.trim());
+}
+
 /** Only these fields of chatgpt.com's `wham/usage` answer ever leave the page: the rate-limit windows and the
  * plan name. A credential, an account id or a credit balance never crosses back out, whatever WHAM returns.
  * Embedded verbatim (by source, not by copy) into the page script below, so this exact filter runs in the browser. */
@@ -905,7 +916,7 @@ export async function fetchCodexWebUsage(account: ProviderConfig, signal?: Abort
     return { account, ok: valid, status: identityMismatch ? undefined : result?.status, data: valid ? data : undefined,
       error: valid ? undefined : identityMismatch ? 'chatgpt.com session does not match the configured account e-mail in the account browser'
         : signedOut ? 'chatgpt.com is signed out in the account browser' : `chatgpt.com usage request failed (HTTP ${result?.status ?? 'unknown'})`,
-      fetchedAt, sourceUrl, source: 'web' };
+      fetchedAt, sourceUrl, source: 'web', ...(identityMismatch ? { identityMismatch: true } : {}) };
   } catch (error) {
     return { account, ok: false, error: error instanceof Error ? error.message : String(error), fetchedAt, sourceUrl, source: 'web' };
   } finally {
@@ -920,6 +931,7 @@ export async function fetchCodexWebUsage(account: ProviderConfig, signal?: Abort
 async function evaluateCodexFetch(session: CdpSession, expectedEmail: string | undefined) {
   return evaluateInPage(session, `
     (async () => {
+      const codexSessionHasUser = ${codexSessionHasUser.toString()};
       const codexSessionEmailMatches = ${codexSessionEmailMatches.toString()};
       const pickCodexWebQuotaFields = ${pickCodexWebQuotaFields.toString()};
       if (location.origin !== 'https://chatgpt.com') return { ok: false, status: null, data: null };
@@ -928,6 +940,7 @@ async function evaluateCodexFetch(session: CdpSession, expectedEmail: string | u
       if (!auth.ok) return { ok: false, status: null, data: null };
       let body = null;
       try { body = await auth.json(); } catch (_) {}
+      if (!codexSessionHasUser(body)) return { ok: false, status: 401, data: null };
       if (!codexSessionEmailMatches(body, ${JSON.stringify(expectedEmail ?? '')})) return { ok: false, identity: 'mismatch', status: null, data: null };
       const token = body && typeof body.accessToken === 'string' ? body.accessToken : '';
       if (!token) return { ok: false, status: 401, data: null };
@@ -958,7 +971,8 @@ export function fetchCodexFromSnapshot(account: ProviderConfig, provided?: unkno
     const { entry } = quotaEntry(snapshot.codex_usage, account, siblings);
     if (!entry) return account.quota_snapshot_key ? missing() : null;
     return { account, ok: entry.ok === true && !!entry.data, ...snapshotObservationFields(entry), data: entry.ok ? entry.data : undefined,
-      error: entry.ok && entry.data ? undefined : entry.error || 'Proxy quota collector failed', fetchedAt: entry.fetched_at || '', sourceUrl };
+      error: entry.ok && entry.data ? undefined : entry.error || 'Proxy quota collector failed', fetchedAt: entry.fetched_at || '', sourceUrl,
+      ...(entry.last_usable_at ? { lastUsableAt: entry.last_usable_at } : {}) };
   } catch { return account.quota_snapshot_key ? missing() : null; }
 }
 

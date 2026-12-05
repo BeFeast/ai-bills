@@ -71,23 +71,44 @@ const STALE_WATCHED: readonly string[] = ['claude', 'codex'];
  * check); it was never queried and must never read as a quota outage. */
 const DISABLED_ERROR_PREFIX = 'Proxy account is disabled';
 
+/** A Codex window is usable only with a numeric used_percent and a positive window length; `{}` (the header shape
+ * when the provider reports no such window) is a dict but carries no number to judge anything by. */
+function usableCodexWindow(window: unknown): boolean {
+  const w = row(window);
+  return typeof w.used_percent === 'number' && Number.isFinite(w.used_percent) && typeof w.limit_window_seconds === 'number' && w.limit_window_seconds > 0;
+}
+
 /** Whether a result actually carries a quota window, not just an `ok` flag: an empty `rate_limit` (WHAM answering
- * with no primary or secondary window) or a Claude payload with no window at all is no more usable than a failure. */
+ * with no primary or secondary window, or with a window object that has no usable numbers) or a Claude payload
+ * with no window at all is no more usable than a failure. */
 function hasUsableQuota(result: ProviderUsage): boolean {
   if (!result.ok || !result.data) return false;
   const data = row(result.data);
-  if (result.account.provider === 'codex') { const rateLimit = row(data.rate_limit); return Boolean(rateLimit.primary_window || rateLimit.secondary_window); }
+  if (result.account.provider === 'codex') { const rateLimit = row(data.rate_limit); return usableCodexWindow(rateLimit.primary_window) || usableCodexWindow(rateLimit.secondary_window); }
   if (result.account.provider === 'claude') return Boolean(data.five_hour || data.seven_day || (Array.isArray(data.limits) && data.limits.length));
   return true;
 }
 
+/** The collector's disabled marker, wherever it landed: on the result itself (no fallback was available) or under
+ * `direct` (a retained reading was shown, but the credential was never queried this run). */
+function isDisabledAccount(result: ProviderUsage): boolean {
+  return (result.error ?? '').startsWith(DISABLED_ERROR_PREFIX) || (result.direct?.error ?? '').startsWith(DISABLED_ERROR_PREFIX);
+}
+
+/** The time of the newest quota this account is known to have had, whether or not the current observation is
+ * itself usable: a definite rejection (e.g. 401) that could not fall back to a number still carries forward
+ * when the credential last answered, so one bad minute does not read as 5 h of silence. */
+function usableObservedAt(result: ProviderUsage): number | null {
+  if (hasUsableQuota(result)) return time(result.fetchedAt);
+  return time(result.lastUsableAt ?? null);
+}
+
 function staleGuard(accounts: ProviderUsage[], now: number): { guard: Guard; stale: GuardsReport['stale'] } {
-  const watched = accounts.filter((result) => STALE_WATCHED.includes(result.account.provider) && !isPendingObservation(result)
-    && !(result.error ?? '').startsWith(DISABLED_ERROR_PREFIX));
+  const watched = accounts.filter((result) => STALE_WATCHED.includes(result.account.provider) && !isPendingObservation(result) && !isDisabledAccount(result));
   const stale = watched.filter((result) => {
-    const observed = time(result.fetchedAt);
-    return !hasUsableQuota(result) || observed === null || now - observed > CLAUDE_LAST_KNOWN_MS;
-  }).map((result) => ({ accountKey: result.account.key, label: result.account.label, lastObservedAt: result.ok ? result.fetchedAt || null : null }));
+    const observed = usableObservedAt(result);
+    return observed === null || now - observed > CLAUDE_LAST_KNOWN_MS;
+  }).map((result) => ({ accountKey: result.account.key, label: result.account.label, lastObservedAt: result.ok ? result.fetchedAt || null : (result.lastUsableAt ?? null) }));
   const message = stale.length
     ? `No usable quota for more than 5 h: ${stale.map((entry) => `${entry.accountKey} (last ${clock(entry.lastObservedAt)})`).join(', ')}`
     : watched.length ? `All ${watched.length} Claude/Codex account${watched.length === 1 ? '' : 's'} observed within 5 h` : 'No Claude or Codex account configured';

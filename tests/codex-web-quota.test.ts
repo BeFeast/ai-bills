@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.hoisted(() => { process.env.AI_BILLS_CONFIG = `${process.cwd()}/tests/fixtures/accounts.toml`; });
-import { codexSessionEmailMatches, fetchCodex, pickCodexWebQuotaFields, resetClaudeWebReadsForTests } from '../src/lib/cdp';
+import { codexSessionEmailMatches, codexSessionHasUser, fetchCodex, pickCodexWebQuotaFields, resetClaudeWebReadsForTests } from '../src/lib/cdp';
 import { codexReading, compareReadings, consistencyChecks, proxyCodexReading, resetConsistencyChecksForTests, webCodexReading } from '../src/lib/quota-consistency';
 import { buildGuardsReport } from '../src/lib/guards';
 import type { AccountConfig } from '../src/lib/config';
@@ -38,6 +38,18 @@ describe('Codex readings for the consistency checker', () => {
     const shortFiveHour = { rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 18_000, reset_at: 1, reset_after_seconds: 1 } } } as unknown as CodexUsagePayload;
     const longFiveHour = { rate_limit: { primary_window: { used_percent: 90, limit_window_seconds: 19_000, reset_at: 1, reset_after_seconds: 1 } } } as unknown as CodexUsagePayload;
     expect(compareReadings(codexReading(shortFiveHour), codexReading(longFiveHour))).toMatchObject({ verdict: 'insufficient', maxDeltaPp: null });
+  });
+
+  it('checks for a shared window before comparing state, even when the two unshared windows disagree on exhaustion', () => {
+    // 18 000 s at 100 % and 19 000 s at 20 % are different exact-length windows (never shared): there is nothing
+    // in common to judge, so this must read as insufficient, not as a mismatch from comparing unrelated states.
+    const exhaustedShort = { rate_limit: { primary_window: { used_percent: 100, limit_window_seconds: 18_000, reset_at: 1, reset_after_seconds: 1 } } } as unknown as CodexUsagePayload;
+    const availableLong = { rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 19_000, reset_at: 1, reset_after_seconds: 1 } } } as unknown as CodexUsagePayload;
+    const proxy = codexReading(exhaustedShort);
+    const second = codexReading(availableLong);
+    expect(proxy.state).toBe('exhausted');
+    expect(second.state).toBe('available');
+    expect(compareReadings(proxy, second)).toMatchObject({ verdict: 'insufficient', maxDeltaPp: null });
   });
 
   it('calls an account exhausted only when a window is used up, not from the credit-aware allowed flag', () => {
@@ -94,6 +106,25 @@ describe('chatgpt.com as the second Codex quota source', () => {
     expect(await fetchCodex(account, { snapshot: snapshot(rejected429) }, vi.fn(async () => web(payload(30), 5 * 60 + 1)), now)).toMatchObject({ ok: false, status: 429 });
   });
 
+  it('drops a cached web quota once nobody is signed in any more, instead of showing it stale for up to 5 h', async () => {
+    const goodWeb = vi.fn(async () => web(payload(30, 50)));
+    const first = await fetchCodex(account, { snapshot: snapshot(rejected429) }, goodWeb, now);
+    expect(first).toMatchObject({ ok: true, source: 'web' });
+    // `/api/auth/session` answering 200 {} (nobody signed in) must read exactly like the old 401 path, not linger.
+    const notSignedIn = await fetchCodex(account, { snapshot: snapshot(rejected429) }, vi.fn(async () => signedOut()), now + 10 * 60_000);
+    expect(notSignedIn).toMatchObject({ ok: false, status: 429 });
+  });
+
+  it('drops a cached web quota once a different account is signed in, instead of showing it stale for up to 5 h', async () => {
+    const goodWeb = vi.fn(async () => web(payload(30, 50)));
+    const first = await fetchCodex(account, { snapshot: snapshot(rejected429) }, goodWeb, now);
+    expect(first).toMatchObject({ ok: true, source: 'web' });
+    const mismatch: ProviderUsage = { account, ok: false, error: 'chatgpt.com session does not match the configured account e-mail in the account browser',
+      fetchedAt: at(0), sourceUrl: 'chatgpt.com', source: 'web', identityMismatch: true };
+    const result = await fetchCodex(account, { snapshot: snapshot(rejected429) }, vi.fn(async () => mismatch), now + 10 * 60_000);
+    expect(result).toMatchObject({ ok: false, status: 429 });
+  });
+
   it('leaves accounts without codex_web_quota exactly as before', async () => {
     const readWeb = vi.fn(async () => web(payload(30)));
     const result = await fetchCodex({ ...account, codex_web_quota: undefined }, { snapshot: snapshot(rejected429) }, readWeb, now);
@@ -113,6 +144,15 @@ describe('chatgpt.com identity and field allow-list at the page-script boundary'
     // The old bug: a wham/usage answer with rate_limit but no email field must never be read as a silent match —
     // this function never looks at wham/usage at all, only at the session's own identity.
     expect(codexSessionEmailMatches({ user: {} }, 'personal@example.test')).toBe(false);
+  });
+
+  it('tells "nobody is signed in" apart from "a different account is signed in"', () => {
+    // `/api/auth/session` answers 200 {} when signed out: no `user` at all, not merely a mismatching one.
+    expect(codexSessionHasUser({})).toBe(false);
+    expect(codexSessionHasUser(null)).toBe(false);
+    expect(codexSessionHasUser({ user: {} })).toBe(false);
+    expect(codexSessionHasUser({ user: { email: 'other@example.test' } })).toBe(true);
+    expect(codexSessionHasUser({ user: { email: 'personal@example.test' } })).toBe(true);
   });
 
   it('drops everything from wham/usage except the rate-limit windows and the plan name', () => {
@@ -158,10 +198,42 @@ describe('stale guard covers Codex', () => {
     expect(report.stale).toEqual([]);
   });
 
+  it('excludes a disabled account even when its retained reading carries the marker under direct, not at the top level', () => {
+    // A kept `retained` reading clears the top-level `error` (fallback() pops it) but keeps it under `direct.error`.
+    const disabledRetained = codex('codex-disabled-retained', { source: 'retained', fetchedAt: at(999 * 60),
+      direct: { status: null, error: 'Proxy account is disabled; quota was not queried', attemptedAt: at(999 * 60) } });
+    const report = buildGuardsReport({ accounts: [disabledRetained], checks: [], snapshot: {}, now });
+    expect(report.guards.stale).toMatchObject({ status: 'up' });
+    expect(report.stale).toEqual([]);
+  });
+
   it('treats an empty rate_limit as no usable data even when ok and fresh', () => {
     const emptyWindow = codex('codex-empty', { data: { rate_limit: {} } as unknown as CodexUsagePayload, fetchedAt: at(1) });
     const report = buildGuardsReport({ accounts: [emptyWindow], checks: [], snapshot: {}, now });
     expect(report.guards.stale.status).toBe('down');
     expect(report.stale.map((entry) => entry.accountKey)).toEqual(['codex-empty']);
+  });
+
+  it('treats a rate_limit window with no usable numbers as no usable data', () => {
+    const emptyPrimary = codex('codex-empty-primary', { data: { rate_limit: { primary_window: {} } } as unknown as CodexUsagePayload, fetchedAt: at(1) });
+    const report = buildGuardsReport({ accounts: [emptyPrimary], checks: [], snapshot: {}, now });
+    expect(report.guards.stale.status).toBe('down');
+    expect(report.stale.map((entry) => entry.accountKey)).toEqual(['codex-empty-primary']);
+  });
+
+  it('is up for a single failed read shortly after a successful one, judged by the age of the last usable quota', () => {
+    // A 401 one minute after a good reading carries no data of its own (ok: false) but the collector still
+    // records when the credential last had usable quota; that age, not the attempt time, decides staleness.
+    const transient401 = codex('codex-blip', { ok: false, status: 401, data: undefined, error: 'Proxy quota request rejected (HTTP 401)',
+      fetchedAt: at(1), lastUsableAt: at(2) });
+    const report = buildGuardsReport({ accounts: [transient401], checks: [], snapshot: {}, now });
+    expect(report.guards.stale).toMatchObject({ status: 'up' });
+    expect(report.stale).toEqual([]);
+    // Still down when the last usable quota really was more than 5 h ago, even if lastUsableAt is present.
+    const longDown = codex('codex-long-down', { ok: false, status: 401, data: undefined, error: 'Proxy quota request rejected (HTTP 401)',
+      fetchedAt: at(1), lastUsableAt: at(5 * 60 + 1) });
+    const downReport = buildGuardsReport({ accounts: [longDown], checks: [], snapshot: {}, now });
+    expect(downReport.guards.stale.status).toBe('down');
+    expect(downReport.stale.map((entry) => entry.accountKey)).toEqual(['codex-long-down']);
   });
 });
