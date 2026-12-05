@@ -33,7 +33,11 @@ export function usageCsv(ledgerPeriod: unknown, by: ExportDimension): { filename
   const period = (ledgerPeriod && typeof ledgerPeriod === 'object' ? ledgerPeriod : {}) as Row;
   const groups = Array.isArray(period[`by_${by}`]) ? period[`by_${by}`] as Row[] : [];
   const reconciliation = (period.reconciliation && typeof period.reconciliation === 'object' ? period.reconciliation : {}) as Row;
-  const evidence = num(period.token_usage_unknown) ? 'incomplete token usage: known subtotals only' : text(reconciliation.status) === 'partial' ? 'partial: unreconciled native observations excluded' : 'confirmed observations';
+  const unreconciled = num(reconciliation.unreconciled_native_observations) ?? 0;
+  const legacy = num(reconciliation.unreconciled_legacy_observations) ?? 0;
+  // Legacy proxy records that may duplicate one of several attempts are never native observations.
+  const withheld = [...(unreconciled || !legacy ? ['native observations'] : []), ...(legacy ? ['legacy proxy records'] : [])].join(' and ');
+  const evidence = num(period.token_usage_unknown) ? 'incomplete token usage: known subtotals only' : text(reconciliation.status) === 'partial' ? `partial: unreconciled ${withheld} excluded` : 'confirmed observations';
   const label = text(period.period) === 'rolling_24h' ? `rolling-24h-${text(period.period_end).slice(0, 13).replace(/[:T]/g, '')}` : `${text(period.period)}-${text(period.date)}`;
   const header = [by, ...(by === 'upstream' ? ['provider'] : []), 'requests', 'failed', 'rate_limited', 'tokens', 'api_equivalent_usd', 'priced_api_equivalent_usd', 'pricing', 'period', 'period_start', 'period_end', 'evidence', 'estimated_api_equivalent_usd', 'estimated_from'];
   const lines = [header.map(csvCell).join(',')];
@@ -46,7 +50,8 @@ export function usageCsv(ledgerPeriod: unknown, by: ExportDimension): { filename
       estimated === null ? '' : estimated.toFixed(6), sources(g.estimated_from),
     ].map(csvCell).join(','));
   }
-  const unreconciled = num(reconciliation.unreconciled_native_observations);
-  if (unreconciled) lines.push([`(unreconciled native observations)`, ...(by === 'upstream' ? [''] : []), unreconciled, '', '', num(reconciliation.unreconciled_native_token_observations) ?? '', '', '', 'not priced', text(period.period), text(period.period_start), text(period.period_end), 'unreconciled: may overlap with rows above', '', ''].map(csvCell).join(','));
+  const tail = (label: string, requests: number, tokens: unknown) => lines.push([label, ...(by === 'upstream' ? [''] : []), requests, '', '', num(tokens) ?? '', '', '', 'not priced', text(period.period), text(period.period_start), text(period.period_end), 'unreconciled: may overlap with rows above', '', ''].map(csvCell).join(','));
+  if (unreconciled) tail('(unreconciled native observations)', unreconciled, reconciliation.unreconciled_native_token_observations);
+  if (legacy) tail('(unreconciled legacy proxy records)', legacy, reconciliation.unreconciled_legacy_token_observations);
   return { filename: `zecori-usage-${label}-by-${by}.csv`, csv: lines.join('\r\n') + '\r\n', rows: groups.length };
 }
