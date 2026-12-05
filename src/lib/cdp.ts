@@ -865,6 +865,15 @@ export function codexSessionHasUser(sessionBody: unknown): boolean {
   return Boolean(body && body.user && typeof body.user.email === 'string' && body.user.email.trim());
 }
 
+/** The HTTP status to report for `/api/auth/session`'s body, once the fetch itself answered 200: a body that
+ * failed to parse (an HTML error page under a 200, for instance) says nothing about who is signed in and must
+ * read as transient, exactly like a real 401/403 on this same endpoint — only a body that parsed cleanly and
+ * carries no `user` is a genuine sign-out. Embedded verbatim (by source, not by copy) below. */
+export function codexSessionStatus(sessionBody: unknown, parsed: boolean): number | null {
+  if (!parsed) return null;
+  return codexSessionHasUser(sessionBody) ? null : 401;
+}
+
 /** Only these fields of chatgpt.com's `wham/usage` answer ever leave the page: the rate-limit windows and the
  * plan name. A credential, an account id or a credit balance never crosses back out, whatever WHAM returns.
  * Embedded verbatim (by source, not by copy) into the page script below, so this exact filter runs in the browser. */
@@ -932,6 +941,7 @@ async function evaluateCodexFetch(session: CdpSession, expectedEmail: string | u
   return evaluateInPage(session, `
     (async () => {
       const codexSessionHasUser = ${codexSessionHasUser.toString()};
+      const codexSessionStatus = ${codexSessionStatus.toString()};
       const codexSessionEmailMatches = ${codexSessionEmailMatches.toString()};
       const pickCodexWebQuotaFields = ${pickCodexWebQuotaFields.toString()};
       if (location.origin !== 'https://chatgpt.com') return { ok: false, status: null, data: null };
@@ -939,8 +949,10 @@ async function evaluateCodexFetch(session: CdpSession, expectedEmail: string | u
       const auth = await fetch('/api/auth/session', { ...init, headers: { accept: 'application/json' } });
       if (!auth.ok) return { ok: false, status: null, data: null };
       let body = null;
-      try { body = await auth.json(); } catch (_) {}
-      if (!codexSessionHasUser(body)) return { ok: false, status: 401, data: null };
+      let parsed = true;
+      try { body = await auth.json(); } catch (_) { parsed = false; }
+      const sessionStatus = codexSessionStatus(body, parsed);
+      if (sessionStatus !== null) return { ok: false, status: sessionStatus, data: null };
       if (!codexSessionEmailMatches(body, ${JSON.stringify(expectedEmail ?? '')})) return { ok: false, identity: 'mismatch', status: null, data: null };
       const token = body && typeof body.accessToken === 'string' ? body.accessToken : '';
       if (!token) return { ok: false, status: 401, data: null };

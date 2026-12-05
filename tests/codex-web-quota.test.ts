@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.hoisted(() => { process.env.AI_BILLS_CONFIG = `${process.cwd()}/tests/fixtures/accounts.toml`; });
-import { codexSessionEmailMatches, codexSessionHasUser, fetchCodex, pickCodexWebQuotaFields, resetClaudeWebReadsForTests } from '../src/lib/cdp';
+import { codexSessionEmailMatches, codexSessionHasUser, codexSessionStatus, fetchCodex, pickCodexWebQuotaFields, resetClaudeWebReadsForTests } from '../src/lib/cdp';
 import { codexReading, compareReadings, consistencyChecks, proxyCodexReading, resetConsistencyChecksForTests, webCodexReading } from '../src/lib/quota-consistency';
 import { buildGuardsReport } from '../src/lib/guards';
 import type { AccountConfig } from '../src/lib/config';
@@ -106,6 +106,19 @@ describe('chatgpt.com as the second Codex quota source', () => {
     expect(await fetchCodex(account, { snapshot: snapshot(rejected429) }, vi.fn(async () => web(payload(30), 5 * 60 + 1)), now)).toMatchObject({ ok: false, status: 429 });
   });
 
+  it('keeps a good cached web quota when the session body fails to parse, instead of reading it as signed out', async () => {
+    const goodWeb = vi.fn(async () => web(payload(30, 50)));
+    const first = await fetchCodex(account, { snapshot: snapshot(rejected429) }, goodWeb, now);
+    expect(first).toMatchObject({ ok: true, source: 'web' });
+    // A parse failure (an HTML error page under a 200, for instance) must read like a real 401/403 on this
+    // endpoint: transient, status null, not a sign-out that clears the cache.
+    const unparsed: ProviderUsage = { account, ok: false, status: undefined, error: 'chatgpt.com usage request failed (HTTP unknown)',
+      fetchedAt: at(0), sourceUrl: 'chatgpt.com', source: 'web' };
+    const result = await fetchCodex(account, { snapshot: snapshot(rejected429) }, vi.fn(async () => unparsed), now + 10 * 60_000);
+    expect(result).toMatchObject({ ok: true, source: 'web' });
+    expect((result.data as CodexUsagePayload).rate_limit.primary_window?.used_percent).toBe(30);
+  });
+
   it('drops a cached web quota once nobody is signed in any more, instead of showing it stale for up to 5 h', async () => {
     const goodWeb = vi.fn(async () => web(payload(30, 50)));
     const first = await fetchCodex(account, { snapshot: snapshot(rejected429) }, goodWeb, now);
@@ -144,6 +157,15 @@ describe('chatgpt.com identity and field allow-list at the page-script boundary'
     // The old bug: a wham/usage answer with rate_limit but no email field must never be read as a silent match —
     // this function never looks at wham/usage at all, only at the session's own identity.
     expect(codexSessionEmailMatches({ user: {} }, 'personal@example.test')).toBe(false);
+  });
+
+  it('treats a session body that failed to parse as transient, unlike a parsed session with no user', () => {
+    // An HTML error page under a 200 status fails `.json()`; that must read exactly like a real 401/403 on
+    // this endpoint (transient, status null), never as a genuine sign-out.
+    expect(codexSessionStatus(null, false)).toBeNull();
+    expect(codexSessionStatus({}, true)).toBe(401);
+    expect(codexSessionStatus({ user: {} }, true)).toBe(401);
+    expect(codexSessionStatus({ user: { email: 'personal@example.test' } }, true)).toBeNull();
   });
 
   it('tells "nobody is signed in" apart from "a different account is signed in"', () => {

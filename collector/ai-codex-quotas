@@ -152,23 +152,46 @@ def load_previous(path, bucket):
     return rows if isinstance(rows, dict) else {}
 
 
+def seeded_last_usable_at(prior):
+    """When the credential last had usable quota, by the previous record alone: its own carried
+    `last_usable_at` if it already has one, else its own observed time but only when that record's
+    data was itself usable (the same rule `validate()` applies). An old `ok:true` record whose window
+    is `{}` never seeds this: it was never usable, so it must not read as a recent good reading."""
+    if not isinstance(prior, dict):
+        return None
+    carried = prior.get('last_usable_at')
+    if isinstance(carried, str):
+        return carried
+    if prior.get('ok') and isinstance(prior.get('data'), dict):
+        rate_limit = prior['data'].get('rate_limit')
+        if isinstance(rate_limit, dict) and (usable_window(rate_limit.get('primary_window')) or usable_window(rate_limit.get('secondary_window'))):
+            return prior.get('fetched_at')
+    return None
+
+
 def fallback(entry, identity, email, previous, proxy_quota, now, to_payload):
     """Replace a transiently failed direct observation with the newest honest alternative, if any.
 
     A definite rejection (401/403 and other non-retryable statuses) means the credential itself is
     the problem; no fallback may hide that behind a number, so the entry stays failed. Fields the
     entry already holds under `direct` (the 429 deadline, the original attempt time) survive. Even
-    then, `last_usable_at` is still recorded when a recent good reading exists, so a guard judging
-    staleness can tell one bad minute after a good read apart from a credential that never answers."""
+    then, `last_usable_at` is carried forward from the previous record alone (see seeded_last_usable_at),
+    so a guard judging staleness can tell one bad minute after a good read apart from a credential that
+    never answers, across any number of consecutive failures, not just the first one after success."""
     definite = entry.get('status') is not None and entry['status'] not in TRANSIENT
     direct = {'status': entry.get('status'), 'error': entry.get('error'), 'attempted_at': entry['fetched_at'], **(entry.get('direct') or {})}
+    prior = previous.get(identity)
+    if definite:
+        seeded = seeded_last_usable_at(prior)
+        if seeded:
+            entry['last_usable_at'] = seeded
+        return
     candidates = []
     row = proxy_quota.get(email) if email else None
     if isinstance(row, dict):
         observed, data = parse_time(row.get('observed_at')), to_payload(row.get('signals'))
         if observed and data and 0 <= (now - observed).total_seconds() <= STALE_SECONDS:
             candidates.append((observed, 'proxy_headers', data))
-    prior = previous.get(identity)
     if isinstance(prior, dict) and prior.get('ok') and isinstance(prior.get('data'), dict):
         observed = parse_time(prior.get('fetched_at'))
         if observed and 0 <= (now - observed).total_seconds() <= STALE_SECONDS:
@@ -176,9 +199,6 @@ def fallback(entry, identity, email, previous, proxy_quota, now, to_payload):
     if not candidates:
         return
     observed, source, data = max(candidates, key=lambda item: item[0])
-    if definite:
-        entry['last_usable_at'] = observed.isoformat()
-        return
     entry.pop('error', None)
     entry.update(ok=True, status=None, fetched_at=observed.isoformat(), data=data, source=source, direct=direct)
 

@@ -19,7 +19,9 @@ export type QuotaState = 'sign_in' | 'available' | 'exhausted' | 'unknown';
 /** Used percent per window label, plus the account state the windows imply. */
 /** `labels`: a display label per `used` key, for providers (Codex) whose key is the exact window length in
  * seconds rather than a human string. Absent for providers (Claude) whose key already is the display label. */
-export type QuotaReading = { state: QuotaState; used: Record<string, number>; labels?: Record<string, string> };
+/** `accountKeys`: which `used` keys are account-wide (session/weekly), when the reading has any key that is not —
+ * a per-model window (Fable). Absent means every key is account-wide (Codex has no model-scoped windows at all). */
+export type QuotaReading = { state: QuotaState; used: Record<string, number>; labels?: Record<string, string>; accountKeys?: Set<string> };
 export type CheckVerdict = 'consistent' | 'mismatch' | 'insufficient';
 export type CheckResult = { verdict: CheckVerdict; reason: string; proxy: QuotaReading; second: QuotaReading; maxDeltaPp: number | null };
 /** `lastMismatchAt`: the newest run that found a disagreement; a flag nobody re-confirmed for FLAG_EXPIRES_MS lapses. */
@@ -41,7 +43,9 @@ export function claudeReading(data: ClaudeUsagePayload | undefined, observedSinc
   for (const window of current) used[window.label] = window.usedPercent;
   if (!Object.keys(used).length) return { state: 'unknown', used };
   const accountWide = current.filter((window) => window.kind !== 'weekly_scoped');
-  return { state: accountWide.some((window) => window.usedPercent >= 100) ? 'exhausted' : 'available', used };
+  const hasScoped = accountWide.length !== current.length;
+  return { state: accountWide.some((window) => window.usedPercent >= 100) ? 'exhausted' : 'available', used,
+    ...(hasScoped ? { accountKeys: new Set(accountWide.map((window) => window.label)) } : {}) };
 }
 
 /** Whether a proxy observation is recent enough and the provider's own answer (direct, or quota headers of the
@@ -123,7 +127,12 @@ export function compareReadings(proxy: QuotaReading, second: QuotaReading): Chec
     return { verdict: 'insufficient', reason: 'no shared quota window between proxy and website', proxy, second, maxDeltaPp: null };
   }
   // Exhausted means a *shared* window is used up; a window only one side reports is not evidence either way.
-  const stateOverShared = (reading: QuotaReading): QuotaState => reading.state === 'sign_in' ? 'sign_in' : shared.some((key) => reading.used[key] >= 100) ? 'exhausted' : 'available';
+  // A per-model window (Fable) used up is not account exhaustion: only a shared window that both sides regard
+  // as account-wide (session/weekly) may drive this. If either side marks a shared key model-scoped, it is
+  // compared below purely by value, within tolerance, and never decides exhausted vs. available here.
+  const accountWide = (reading: QuotaReading, key: string) => !reading.accountKeys || reading.accountKeys.has(key);
+  const accountShared = shared.filter((key) => accountWide(proxy, key) && accountWide(second, key));
+  const stateOverShared = (reading: QuotaReading): QuotaState => reading.state === 'sign_in' ? 'sign_in' : accountShared.some((key) => reading.used[key] >= 100) ? 'exhausted' : 'available';
   const proxyState = stateOverShared(proxy);
   const secondState = stateOverShared(second);
   if (proxyState !== secondState) return { verdict: 'mismatch', reason: `proxy says ${proxyState}, website says ${secondState}`, proxy, second, maxDeltaPp: null };

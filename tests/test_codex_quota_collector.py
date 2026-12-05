@@ -217,6 +217,52 @@ class CodexRateLimitTests(unittest.TestCase):
         entry2, _ = self.collect(self.rejecting([401])[0])
         self.assertNotIn('last_usable_at', entry2)
 
+    def test_last_usable_at_survives_a_second_consecutive_rejection(self):
+        # success -> 401 -> 401 (6 min later): the second 401's previous record is itself a failed entry with
+        # no `data`, so last_usable_at must be carried forward from that record's own last_usable_at, not re-derived
+        # from an `ok:true` record that no longer exists two runs back.
+        good = (self.NOW - timedelta(minutes=1)).isoformat()
+        identity = hashlib.sha256(b'oauth:codex-a.json').hexdigest()[:24]
+        prior = {'ok': True, 'status': 200, 'source': 'direct', 'fetched_at': good, 'data': self.USAGE}
+        entry1, _ = self.collect(self.rejecting([401])[0], previous={identity: prior})
+        self.assertEqual((entry1['ok'], entry1['status'], entry1['last_usable_at']), (False, 401, good))
+        later = self.NOW + timedelta(minutes=6)
+        entry2, _ = self.collect(self.rejecting([401])[0], now=later, previous={identity: entry1})
+        self.assertEqual((entry2['ok'], entry2['status']), (False, 401))
+        self.assertEqual(entry2['last_usable_at'], good)
+
+    def test_last_usable_at_ages_past_five_hours_without_being_refreshed(self):
+        # Many hours of consecutive failures must not keep bumping last_usable_at to the latest failed attempt;
+        # it stays pinned to the real last-good time, so a guard judging staleness correctly reads this as down.
+        good = (self.NOW - timedelta(minutes=1)).isoformat()
+        identity = hashlib.sha256(b'oauth:codex-a.json').hexdigest()[:24]
+        entry = {'ok': True, 'status': 200, 'source': 'direct', 'fetched_at': good, 'data': self.USAGE}
+        when = self.NOW
+        for _ in range(6):
+            when += timedelta(hours=1)
+            entry, _ = self.collect(self.rejecting([401])[0], now=when, previous={identity: entry})
+            self.assertEqual((entry['ok'], entry['status'], entry['last_usable_at']), (False, 401, good))
+        self.assertGreater((when - datetime.fromisoformat(good)).total_seconds(), 5 * 3600)
+
+    def test_last_usable_at_never_appears_without_a_usable_reading_ever(self):
+        # A credential that has never answered with usable quota has nothing to carry forward, across any
+        # number of consecutive failures.
+        identity = hashlib.sha256(b'oauth:codex-a.json').hexdigest()[:24]
+        entry = None
+        for _ in range(3):
+            entry, _ = self.collect(self.rejecting([401])[0], previous={identity: entry} if entry else None)
+            self.assertNotIn('last_usable_at', entry)
+
+    def test_a_stale_ok_record_with_an_empty_window_does_not_seed_last_usable_at(self):
+        # An old ok:true record whose window is `{}` was never a usable reading (the same rule validate()
+        # applies), so a 401 right after it must not fabricate a last_usable_at from it.
+        identity = hashlib.sha256(b'oauth:codex-a.json').hexdigest()[:24]
+        stale_empty = {'ok': True, 'status': 200, 'source': 'direct', 'fetched_at': (self.NOW - timedelta(hours=10)).isoformat(),
+                       'data': {'rate_limit': {'primary_window': {}}}}
+        entry, _ = self.collect(self.rejecting([401])[0], previous={identity: stale_empty})
+        self.assertEqual((entry['ok'], entry['status']), (False, 401))
+        self.assertNotIn('last_usable_at', entry)
+
     def test_rate_limit_window_with_no_numbers_is_not_accepted_as_a_usable_observation(self):
         def request(req, timeout):
             if req.full_url.endswith('/usage'):
