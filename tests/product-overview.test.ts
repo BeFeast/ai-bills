@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { buildProductOverview } from '../src/lib/overview';
+import { unreconciledSummary } from '../src/lib/usage-reconciliation';
 import type { AppConfig } from '../src/lib/config';
 const config = { server: { timezone: 'Asia/Jerusalem' }, subscriptions: [] } as unknown as AppConfig;
 const fingerprint = (key: string) => `key:sha256:${createHash('sha256').update(key).digest('hex').slice(0, 10)}`;
@@ -17,7 +18,18 @@ describe('product overview', () => {
     expect(result.usage.tokens).toBeNull();
     expect(result.usage.byAccount?.[0].name).toBe('example');
     expect(result.usage.reconciliation).toEqual({ status: 'partial', confirmedTokens: 130,
-      confirmedRequests: 2, nativeObservations: 3 });
+      confirmedRequests: 2, nativeObservations: 3, legacyObservations: 0 });
+  });
+  it('keeps unreconciled legacy proxy records apart from native observations', () => {
+    const result = buildProductOverview(config, { usage_ledger: { generated: '2026-09-10T10:00:00Z', month: { date: '2026-09',
+      tokens_total: null, requests: null, reconciliation: { status: 'partial', confirmed_tokens: 34, confirmed_requests: 2,
+        unreconciled_native_observations: 0, unreconciled_native_token_observations: 0,
+        unreconciled_legacy_observations: 1, unreconciled_legacy_token_observations: 17 } } } }, '2026-09');
+    expect(result.usage.reconciliation).toEqual({ status: 'partial', confirmedTokens: 34, confirmedRequests: 2,
+      nativeObservations: 0, legacyObservations: 1 });
+    expect(unreconciledSummary(result.usage.reconciliation!)).toBe('1 legacy proxy record');
+    expect(unreconciledSummary({ nativeObservations: 3, legacyObservations: 2 })).toBe('3 native observations and 2 legacy proxy records');
+    expect(unreconciledSummary({ nativeObservations: 1, legacyObservations: 0 })).toBe('1 native observation');
   });
   it('defaults provider links to pages that exist (grok.com/settings and opencode.ai/workspace answer 404)', () => {
     const result = buildProductOverview(config, { subscriptions: [

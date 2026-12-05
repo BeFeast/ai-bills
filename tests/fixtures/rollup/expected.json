@@ -588,8 +588,8 @@
       "status": "partial",
       "confirmed_tokens": 1000121,
       "confirmed_requests": 8,
-      "unreconciled_native_observations": 1,
-      "unreconciled_native_token_observations": 11
+      "unreconciled_native_observations": 2,
+      "unreconciled_native_token_observations": 66
     },
     "window_hours": 24,
     "attribution": {

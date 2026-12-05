@@ -44,9 +44,23 @@ def hosts():
     except FileNotFoundError:
         return ["localhost"]
 
+TOKEN_FIELDS = ("in_uncached", "cache_read", "cache_write", "out_total")
+
+def proxy_usage_complete(r):
+    """Same rule as the report's complete token evidence (token_completeness 2): every bucket a
+    non-negative integer, and a v2 row also needs a supported schema and complete quality. A
+    legacy row with an absent bucket is incomplete: its unknown bucket is not 0."""
+    buckets = all(type(r.get(field)) is int and r[field] >= 0 for field in TOKEN_FIELDS)
+    if r.get("ledger_schema_version") is None:
+        return buckets
+    return (r.get("ledger_schema_version") == 2 and r.get("schema") in (None, 2) and r.get("quality") in (None, "complete")
+            and buckets)
+
 def proxy_request_ids():
     """Upstream ids already accounted for by the tap. A terminal summary closes a request;
-    it is not a physical call and never marks an upstream id as accounted for."""
+    it is not a physical call and never marks an upstream id as accounted for. An incomplete
+    proxy observation does not account for the call either: a native row skipped here is never
+    written, and the report could not recover its complete tokens."""
     ids = set()
     for path in glob.glob(os.path.join(LEDGER_DIR, "ledger-*.jsonl")):
         with open(path, errors="ignore") as fh:
@@ -57,7 +71,8 @@ def proxy_request_ids():
                     r = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if r.get("via") == "proxy" and r.get("terminal") is None and r.get("upstream_request_id"):
+                if (r.get("via") == "proxy" and r.get("terminal") is None and r.get("upstream_request_id")
+                        and proxy_usage_complete(r)):
                     ids.add(r["upstream_request_id"])
     return ids
 

@@ -66,12 +66,10 @@ previous token interpretation, and both kinds are read side by side.
 
 ## Attempts, terminal events and reimport
 
-The report's identity and reconciliation rules are unchanged by this contract:
-observations are deduplicated by attempt, request, upstream or native message id
-as before, and native observations are joined to proxy observations by upstream
-id or by model and token fingerprint as before. Identity by correlation and
-attempt number, legacy/v2 reimport collapsing and completeness-ranked merging of
-proxy and native observations are tracked in #169.
+The report identifies one physical attempt by correlation id and attempt number,
+resolves legacy and v2 copies of it, keeps its most complete observation and
+joins native observations to proxy observations on those winners. The rules are
+in [usage-attempt-identity.md](usage-attempt-identity.md).
 
 A non-null `terminal` identifies a request-closing event. It remains in the
 ledger with its metadata, but it contributes no tokens, cost, requests, failures

@@ -36,6 +36,20 @@ describe('usageCsv', () => {
     expect(lines[4]).toContain('(unreconciled native observations),12,,,3400,,,not priced');
     expect(lines[4].split(',')).toHaveLength(14);
   });
+  it('labels legacy proxy records apart from native observations, with their own tail row', () => {
+    const legacyOnly = { ...month, reconciliation: { status: 'partial', unreconciled_native_observations: 0, unreconciled_native_token_observations: 0,
+      unreconciled_legacy_observations: 2, unreconciled_legacy_token_observations: 34 } };
+    const lines = usageCsv(legacyOnly, 'project').csv.split('\r\n').filter(Boolean);
+    expect(lines[1]).toContain(',partial: unreconciled legacy proxy records excluded,');
+    expect(lines.slice(4)).toEqual([expect.stringContaining('(unreconciled legacy proxy records),2,,,34,,,not priced')]);
+    expect(lines.join('\n')).not.toContain('unreconciled native');
+    const both = { ...month, reconciliation: { ...month.reconciliation, unreconciled_legacy_observations: 1, unreconciled_legacy_token_observations: 17 } };
+    const mixed = usageCsv(both, 'upstream').csv.split('\r\n').filter(Boolean);
+    expect(mixed[1]).toContain(',partial: unreconciled native observations and legacy proxy records excluded,');
+    expect(mixed[2]).toContain('(unreconciled native observations),,12,,,3400,,,not priced');
+    expect(mixed[3]).toContain('(unreconciled legacy proxy records),,1,,,17,,,not priced');
+    expect(mixed[3].split(',')).toHaveLength(15);
+  });
   it('puts estimates from an earlier version in their own columns, never in the verified USD columns', () => {
     const period = { ...month, reconciliation: {}, by_model: [
       { name: 'claude-opus-5-5', requests: 4, tokens: 2000, api_equivalent_usd: null, priced_api_equivalent_usd: 0, estimated_api_equivalent_usd: 30, unpriced_requests: 0, estimated_from: { 'claude-opus-5-5': 'claude-opus-5' } },
