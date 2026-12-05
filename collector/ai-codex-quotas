@@ -59,7 +59,9 @@ def retry_after_until(value, now):
     if value is not None:
         text = str(value).strip()
         try:
-            deadline = now + timedelta(seconds=max(0, int(text)))
+            # Clamped before timedelta() ever sees it: an absurd header (e.g. far more seconds than
+            # timedelta's ~2.7e6-year range) would otherwise raise OverflowError and abort the run.
+            deadline = now + timedelta(seconds=max(0, min(int(text), STALE_SECONDS)))
         except ValueError:
             try:
                 parsed = parsedate_to_datetime(text)
@@ -178,15 +180,22 @@ def fallback(entry, identity, email, previous, proxy_quota, now, to_payload):
 
 
 def pending_backoff(prior, now):
-    """The previous run's 429 deadline for this identity while it is still in the future."""
+    """The previous run's 429 deadline for this identity while it is still in the future, re-capped to at most
+    STALE_SECONDS from now on every read: a saved deadline must not outlive its own cap just because the clock
+    stepped backward between runs."""
     direct = prior.get('direct') if isinstance(prior, dict) else None
     deadline = parse_time(direct.get('retry_after_until')) if isinstance(direct, dict) else None
+    if deadline is not None:
+        deadline = min(deadline, now + timedelta(seconds=STALE_SECONDS))
     return (deadline, direct) if deadline and deadline > now else (None, None)
 
 
 def validate(data):
     if not isinstance(data, dict) or not isinstance(data.get('rate_limit'), dict):
         raise ValueError('Missing quota payload')
+    rate_limit = data['rate_limit']
+    if not isinstance(rate_limit.get('primary_window'), dict) and not isinstance(rate_limit.get('secondary_window'), dict):
+        raise ValueError('Quota payload has no usable rate-limit window')
 
 
 def reset_credit_details(headers, open_url):
@@ -238,8 +247,11 @@ def collect(auth_dir, open_url=urlopen, previous=None, proxy_quota=None, sleep=t
             deadline, backoff = None, None
         if auth.get('disabled'):
             entry['error'] = 'Proxy account is disabled; quota was not queried'
+            # A deliberate disable must not instantly wipe a reading that was good moments ago.
+            fallback(entry, identity, email, previous, proxy_quota, attempted, proxy_quota_payload)
         elif not token or not account_id:
             entry['error'] = 'Proxy quota credentials are incomplete'
+            fallback(entry, identity, email, previous, proxy_quota, attempted, proxy_quota_payload)
         elif deadline:
             # Still inside the provider's back-off: no request, the number comes from the fallback.
             error = 'Rate limited by the provider; next attempt after %s' % deadline.astimezone(timezone.utc).strftime('%H:%M UTC')

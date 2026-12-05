@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.hoisted(() => { process.env.AI_BILLS_CONFIG = `${process.cwd()}/tests/fixtures/accounts.toml`; });
-import { fetchCodex, resetClaudeWebReadsForTests } from '../src/lib/cdp';
+import { codexSessionEmailMatches, fetchCodex, pickCodexWebQuotaFields, resetClaudeWebReadsForTests } from '../src/lib/cdp';
 import { codexReading, compareReadings, consistencyChecks, proxyCodexReading, resetConsistencyChecksForTests, webCodexReading } from '../src/lib/quota-consistency';
 import { buildGuardsReport } from '../src/lib/guards';
 import type { AccountConfig } from '../src/lib/config';
@@ -28,10 +28,16 @@ afterEach(() => { resetClaudeWebReadsForTests(); resetConsistencyChecksForTests(
 
 describe('Codex readings for the consistency checker', () => {
   it('compares the primary and secondary windows by their length, never across lengths', () => {
-    expect(codexReading(payload(20, 40))).toEqual({ state: 'available', used: { '5h usage': 20, 'Weekly usage': 40 } });
-    // A 5 h window and a weekly window are not comparable quotas: no shared label, no delta.
+    expect(codexReading(payload(20, 40))).toEqual({ state: 'available', used: { '18000': 20, '604800': 40 }, labels: { '18000': '5h usage', '604800': 'Weekly usage' } });
+    // A 5 h window and a weekly window are not comparable quotas: no shared window, no delta — and no verdict either.
     const weekOnly = { ...payload(20), rate_limit: { ...payload(20).rate_limit, primary_window: { used_percent: 90, limit_window_seconds: 604_800, reset_at: 1, reset_after_seconds: 1 } } } as CodexUsagePayload;
-    expect(compareReadings(codexReading(payload(20)), codexReading(weekOnly))).toMatchObject({ verdict: 'consistent', maxDeltaPp: null });
+    expect(compareReadings(codexReading(payload(20)), codexReading(weekOnly))).toMatchObject({ verdict: 'insufficient', maxDeltaPp: null });
+  });
+
+  it('never pairs two windows of a different exact length even when they round to the same label', () => {
+    const shortFiveHour = { rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 18_000, reset_at: 1, reset_after_seconds: 1 } } } as unknown as CodexUsagePayload;
+    const longFiveHour = { rate_limit: { primary_window: { used_percent: 90, limit_window_seconds: 19_000, reset_at: 1, reset_after_seconds: 1 } } } as unknown as CodexUsagePayload;
+    expect(compareReadings(codexReading(shortFiveHour), codexReading(longFiveHour))).toMatchObject({ verdict: 'insufficient', maxDeltaPp: null });
   });
 
   it('calls an account exhausted only when a window is used up, not from the credit-aware allowed flag', () => {
@@ -97,6 +103,41 @@ describe('chatgpt.com as the second Codex quota source', () => {
   });
 });
 
+describe('chatgpt.com identity and field allow-list at the page-script boundary', () => {
+  it('requires the signed-in session e-mail to match the configured account, case-insensitively', () => {
+    expect(codexSessionEmailMatches({ user: { email: 'Personal@Example.test' } }, 'personal@example.test')).toBe(true);
+    expect(codexSessionEmailMatches({ user: { email: 'other@example.test' } }, 'personal@example.test')).toBe(false);
+    expect(codexSessionEmailMatches({}, 'personal@example.test')).toBe(false);
+    expect(codexSessionEmailMatches(null, 'personal@example.test')).toBe(false);
+    expect(codexSessionEmailMatches({ user: { email: 'personal@example.test' } }, undefined)).toBe(false);
+    // The old bug: a wham/usage answer with rate_limit but no email field must never be read as a silent match —
+    // this function never looks at wham/usage at all, only at the session's own identity.
+    expect(codexSessionEmailMatches({ user: {} }, 'personal@example.test')).toBe(false);
+  });
+
+  it('drops everything from wham/usage except the rate-limit windows and the plan name', () => {
+    const raw = { email: 'leak@example.test', account_id: 'acct-secret', user_id: 'user-secret', access_token: 'should-not-leak',
+      credits: { balance: '42.00' }, plan_type: 'plus',
+      rate_limit: { allowed: true, limit_reached: false,
+        primary_window: { used_percent: 12, limit_window_seconds: 18_000, reset_at: 1, reset_after_seconds: 2 }, secondary_window: null } };
+    const picked = pickCodexWebQuotaFields(raw);
+    expect(picked).toEqual({ plan_type: 'plus', rate_limit: { allowed: true, limit_reached: false,
+      primary_window: { used_percent: 12, limit_window_seconds: 18_000, reset_at: 1, reset_after_seconds: 2 }, secondary_window: null } });
+    const serialized = JSON.stringify(picked);
+    expect(serialized).not.toContain('access_token');
+    expect(serialized).not.toContain('leak@example.test');
+    expect(serialized).not.toContain('acct-secret');
+    expect(serialized).not.toContain('user-secret');
+    expect(serialized).not.toContain('42.00');
+  });
+
+  it('returns null when there is no usable rate_limit window to read', () => {
+    expect(pickCodexWebQuotaFields({ access_token: 'x', rate_limit: {} })).toBeNull();
+    expect(pickCodexWebQuotaFields({ access_token: 'x' })).toBeNull();
+    expect(pickCodexWebQuotaFields(null)).toBeNull();
+  });
+});
+
 describe('stale guard covers Codex', () => {
   const codex = (key: string, overrides: Partial<ProviderUsage> = {}): ProviderUsage => ({ account: { key, provider: 'codex', label: key, email: `${key}@example.test` }, ok: true, status: 200,
     data: payload(10), fetchedAt: at(1), sourceUrl: 'fixture', ...overrides });
@@ -107,5 +148,20 @@ describe('stale guard covers Codex', () => {
     const down = buildGuardsReport({ accounts: [codex('codex-a', { fetchedAt: at(5 * 60 + 1) }), codex('codex-b', { ok: false, status: 429, data: undefined })], checks: [], snapshot: {}, now });
     expect(down.guards.stale.status).toBe('down');
     expect(down.stale.map((entry) => entry.accountKey)).toEqual(['codex-a', 'codex-b']);
+  });
+
+  it('excludes an account the operator disabled at the proxy from the stale guard', () => {
+    const disabled = codex('codex-disabled', { ok: false, status: undefined, data: undefined,
+      error: 'Proxy account is disabled; quota was not queried', fetchedAt: at(999 * 60) });
+    const report = buildGuardsReport({ accounts: [disabled], checks: [], snapshot: {}, now });
+    expect(report.guards.stale).toMatchObject({ status: 'up' });
+    expect(report.stale).toEqual([]);
+  });
+
+  it('treats an empty rate_limit as no usable data even when ok and fresh', () => {
+    const emptyWindow = codex('codex-empty', { data: { rate_limit: {} } as unknown as CodexUsagePayload, fetchedAt: at(1) });
+    const report = buildGuardsReport({ accounts: [emptyWindow], checks: [], snapshot: {}, now });
+    expect(report.guards.stale.status).toBe('down');
+    expect(report.stale.map((entry) => entry.accountKey)).toEqual(['codex-empty']);
   });
 });

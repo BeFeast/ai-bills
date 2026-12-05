@@ -57,7 +57,7 @@ class CodexQuotaTests(unittest.TestCase):
                 with self.subTest(status=status):
                     def request(req, timeout):
                         if req.full_url.endswith('/usage'):
-                            return io.BytesIO(b'{"rate_limit": {}, "rate_limit_reset_credits": {"available_count": 0}}')
+                            return io.BytesIO(b'{"rate_limit": {"primary_window": {"used_percent": 1, "limit_window_seconds": 18000, "reset_at": 1}}, "rate_limit_reset_credits": {"available_count": 0}}')
                         if status == 200:
                             return io.BytesIO(b'{"credits": [], "available_count": 0}')
                         raise HTTPError(req.full_url, status, 'fixture', {}, None)
@@ -180,6 +180,50 @@ class CodexRateLimitTests(unittest.TestCase):
         request, calls = self.rejecting([200])
         entry2, _ = self.collect(request, now=self.NOW + timedelta(minutes=5), previous={identity: entry})
         self.assertEqual((len(calls), entry2['ok'], entry2['source'], entry2['direct']['retry_after_until']), (0, True, 'retained', entry['direct']['retry_after_until']))
+
+    def test_an_absurd_retry_after_does_not_overflow_timedelta_and_aborts_cleanly(self):
+        # A Retry-After far beyond timedelta's own range must not raise OverflowError and abort the whole run.
+        request, _ = self.rejecting([429], headers={'Retry-After': '99999999999999999999999999999999'})
+        entry, _ = self.collect(request)
+        self.assertEqual(entry['direct']['retry_after_until'], (self.NOW + timedelta(hours=5)).isoformat())
+
+    def test_a_clock_rollback_cannot_stretch_a_saved_retry_after_past_five_hours(self):
+        identity = hashlib.sha256(b'oauth:codex-a.json').hexdigest()[:24]
+        # However this got onto disk — a bogus value, or a clock that has since rolled forward — a stored
+        # deadline far beyond now + 5 h must be re-capped on every read, not trusted as an absolute truth.
+        prior = {'status': 429, 'direct': {'status': 429, 'error': 'x', 'attempted_at': self.NOW.isoformat(),
+                                            'retry_after_until': (self.NOW + timedelta(hours=20)).isoformat(),
+                                            'token_fp': module.token_fingerprint('synthetic')}}
+        request, calls = self.rejecting([200])
+        run1_now = self.NOW + timedelta(hours=6)
+        entry1, _ = self.collect(request, now=run1_now, previous={identity: prior})
+        self.assertEqual((len(calls), entry1['ok'], entry1['status']), (0, False, 429))
+        self.assertEqual(entry1['direct']['retry_after_until'], (run1_now + timedelta(hours=5)).isoformat())
+        # Past the re-capped deadline (but still many hours before the stale, rollback-inflated one), the hold lifts.
+        entry2, _ = self.collect(request, now=run1_now + timedelta(hours=5, minutes=1), previous={identity: entry1})
+        self.assertEqual((len(calls), entry2['ok'], entry2['source']), (1, True, 'direct'))
+
+    def test_an_empty_rate_limit_is_not_accepted_as_a_usable_observation(self):
+        def request(req, timeout):
+            if req.full_url.endswith('/usage'):
+                return io.BytesIO(b'{"rate_limit": {}}')
+            raise HTTPError(req.full_url, 404, 'x', {}, None)
+        identity = hashlib.sha256(b'oauth:codex-a.json').hexdigest()[:24]
+        prior = {'ok': True, 'status': 200, 'source': 'direct', 'fetched_at': (self.NOW - timedelta(minutes=20)).isoformat(), 'data': self.USAGE}
+        entry, _ = self.collect(request, previous={identity: prior})
+        self.assertEqual((entry['ok'], entry['source']), (True, 'retained'))
+
+    def test_a_disabled_account_still_falls_back_to_a_recent_reading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'codex-a.json').write_text(json.dumps({'type': 'codex', 'access_token': 't', 'account_id': 'acct', 'email': 'a@example.invalid', 'disabled': True}))
+            identity = hashlib.sha256(b'oauth:codex-a.json').hexdigest()[:24]
+            prior = {'ok': True, 'status': 200, 'source': 'direct', 'fetched_at': (self.NOW - timedelta(minutes=20)).isoformat(), 'data': self.USAGE}
+
+            def must_not_be_called(req, timeout):
+                raise AssertionError('a disabled account must never be queried')
+            row = module.collect(directory, must_not_be_called, previous={identity: prior}, now=self.NOW)[identity]
+            self.assertEqual((row['ok'], row['source']), (True, 'retained'))
+            self.assertEqual(row['direct']['error'], 'Proxy account is disabled; quota was not queried')
 
     def test_header_and_retained_fallbacks_expire_after_five_hours(self):
         request, _ = self.rejecting([503])

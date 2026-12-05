@@ -843,8 +843,50 @@ async function evaluateClaudeFetch(session: CdpSession, path: string) {
   `);
 }
 
+/** The configured account's e-mail must match the page's own signed-in session, case-insensitively, before
+ * anything is read; a missing or mismatching identity is never treated as this account's quota. Embedded
+ * verbatim (by source, not by copy) into the page script below, so this exact check runs in the browser. */
+export function codexSessionEmailMatches(sessionBody: unknown, expectedEmail: string | undefined): boolean {
+  const expected = (expectedEmail ?? '').trim().toLowerCase();
+  if (!expected) return false;
+  const body = sessionBody as { user?: { email?: unknown } } | null;
+  const seen = body && body.user && typeof body.user.email === 'string' ? body.user.email.trim().toLowerCase() : '';
+  return Boolean(seen) && seen === expected;
+}
+
+/** Only these fields of chatgpt.com's `wham/usage` answer ever leave the page: the rate-limit windows and the
+ * plan name. A credential, an account id or a credit balance never crosses back out, whatever WHAM returns.
+ * Embedded verbatim (by source, not by copy) into the page script below, so this exact filter runs in the browser. */
+export function pickCodexWebQuotaFields(raw: unknown): CodexUsagePayload | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const data = raw as Record<string, unknown>;
+  const rateLimitRaw = data.rate_limit;
+  if (!rateLimitRaw || typeof rateLimitRaw !== 'object') return null;
+  const rateLimit = rateLimitRaw as Record<string, unknown>;
+  const pickWindow = (value: unknown) => {
+    if (!value || typeof value !== 'object') return null;
+    const window = value as Record<string, unknown>;
+    if (typeof window.used_percent !== 'number' || typeof window.limit_window_seconds !== 'number') return null;
+    return {
+      used_percent: window.used_percent,
+      limit_window_seconds: window.limit_window_seconds,
+      reset_after_seconds: typeof window.reset_after_seconds === 'number' ? window.reset_after_seconds : 0,
+      reset_at: typeof window.reset_at === 'number' ? window.reset_at : 0,
+    };
+  };
+  const primary_window = pickWindow(rateLimit.primary_window);
+  const secondary_window = pickWindow(rateLimit.secondary_window);
+  if (!primary_window && !secondary_window) return null;
+  const picked: Record<string, unknown> = {
+    rate_limit: { allowed: rateLimit.allowed === true, limit_reached: rateLimit.limit_reached === true, primary_window, secondary_window },
+  };
+  if (typeof data.plan_type === 'string') picked.plan_type = data.plan_type;
+  return picked as unknown as CodexUsagePayload;
+}
+
 /** chatgpt.com's own usage answer, read in a background tab of the account's profile that is closed afterwards. The page's
- * session token stays in the page; only the usage numbers come back. A session of another account is not this account's. */
+ * session token stays in the page; only the allow-listed quota fields come back. A session of another account is never
+ * read as this account's: the page checks its own signed-in e-mail against the configured one before fetching anything. */
 export async function fetchCodexWebUsage(account: ProviderConfig, signal?: AbortSignal): Promise<ProviderUsage> {
   const fetchedAt = new Date().toISOString();
   const sourceUrl = CODEX_WEB_SOURCE;
@@ -855,14 +897,13 @@ export async function fetchCodexWebUsage(account: ProviderConfig, signal?: Abort
     held = hold(account.key);
     const session = await getSession(account, signal);
     throwIfCdpStartupCancelled(signal, cdpName(account));
-    const result = await evaluateCodexFetch(session);
+    const result = await evaluateCodexFetch(session, account.email);
     const signedOut = result?.status === 401 || result?.status === 403;
+    const identityMismatch = result?.identity === 'mismatch';
     const data = result?.ok ? result.data as CodexUsagePayload : undefined;
-    const seen = typeof data?.email === 'string' ? data.email.trim().toLowerCase() : '';
-    const otherAccount = Boolean(seen && account.email && seen !== account.email.trim().toLowerCase());
-    const valid = Boolean(data?.rate_limit && typeof data.rate_limit === 'object') && !otherAccount;
-    return { account, ok: valid, status: otherAccount ? undefined : result?.status, data: valid ? data : undefined,
-      error: valid ? undefined : otherAccount ? 'chatgpt.com is signed in as another account in the account browser'
+    const valid = Boolean(data?.rate_limit && typeof data.rate_limit === 'object');
+    return { account, ok: valid, status: identityMismatch ? undefined : result?.status, data: valid ? data : undefined,
+      error: valid ? undefined : identityMismatch ? 'chatgpt.com session does not match the configured account e-mail in the account browser'
         : signedOut ? 'chatgpt.com is signed out in the account browser' : `chatgpt.com usage request failed (HTTP ${result?.status ?? 'unknown'})`,
       fetchedAt, sourceUrl, source: 'web' };
   } catch (error) {
@@ -873,25 +914,30 @@ export async function fetchCodexWebUsage(account: ProviderConfig, signal?: Abort
   }
 }
 
-/** Same-origin requests with the page's own session: the session endpoint yields the bearer the usage endpoint needs.
- * A session without a token is signed out (401); a failed session request is unknown, not signed out. */
-async function evaluateCodexFetch(session: CdpSession) {
+/** Same-origin requests with the page's own session: the session endpoint names who is signed in before it yields the
+ * bearer the usage endpoint needs. A session that does not match the configured account, or has no token, is never
+ * read further; only the allow-listed quota fields of the usage answer ever leave the page. */
+async function evaluateCodexFetch(session: CdpSession, expectedEmail: string | undefined) {
   return evaluateInPage(session, `
     (async () => {
+      const codexSessionEmailMatches = ${codexSessionEmailMatches.toString()};
+      const pickCodexWebQuotaFields = ${pickCodexWebQuotaFields.toString()};
       if (location.origin !== 'https://chatgpt.com') return { ok: false, status: null, data: null };
       const init = { credentials: 'include', cache: 'no-store', redirect: 'error' };
       const auth = await fetch('/api/auth/session', { ...init, headers: { accept: 'application/json' } });
       if (!auth.ok) return { ok: false, status: null, data: null };
       let body = null;
       try { body = await auth.json(); } catch (_) {}
+      if (!codexSessionEmailMatches(body, ${JSON.stringify(expectedEmail ?? '')})) return { ok: false, identity: 'mismatch', status: null, data: null };
       const token = body && typeof body.accessToken === 'string' ? body.accessToken : '';
       if (!token) return { ok: false, status: 401, data: null };
       const headers = { accept: 'application/json', authorization: 'Bearer ' + token };
       if (body.account && typeof body.account.id === 'string' && body.account.id) headers['chatgpt-account-id'] = body.account.id;
       const response = await fetch('/backend-api/wham/usage', { ...init, headers });
-      let data = null;
-      try { data = response.ok ? await response.json() : null; } catch (_) {}
-      return { ok: response.ok, status: response.status, data };
+      let raw = null;
+      try { raw = response.ok ? await response.json() : null; } catch (_) {}
+      const data = response.ok ? pickCodexWebQuotaFields(raw) : null;
+      return { ok: response.ok && data !== null, status: response.status, data };
     })()
   `);
 }

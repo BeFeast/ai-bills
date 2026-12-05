@@ -17,7 +17,9 @@ const PROXY_MAX_AGE_MS = 10 * 60_000;
 
 export type QuotaState = 'sign_in' | 'available' | 'exhausted' | 'unknown';
 /** Used percent per window label, plus the account state the windows imply. */
-export type QuotaReading = { state: QuotaState; used: Record<string, number> };
+/** `labels`: a display label per `used` key, for providers (Codex) whose key is the exact window length in
+ * seconds rather than a human string. Absent for providers (Claude) whose key already is the display label. */
+export type QuotaReading = { state: QuotaState; used: Record<string, number>; labels?: Record<string, string> };
 export type CheckVerdict = 'consistent' | 'mismatch' | 'insufficient';
 export type CheckResult = { verdict: CheckVerdict; reason: string; proxy: QuotaReading; second: QuotaReading; maxDeltaPp: number | null };
 /** `lastMismatchAt`: the newest run that found a disagreement; a flag nobody re-confirmed for FLAG_EXPIRES_MS lapses. */
@@ -69,16 +71,20 @@ export function webClaudeReading(web: ProviderUsage): QuotaReading {
  * `allowed` / `limit_reached` are left out because a used-up account with credits still answers (see codex-credits). */
 export function codexReading(data: CodexUsagePayload | undefined): QuotaReading {
   const used: Record<string, number> = {};
+  const labels: Record<string, string> = {};
   let exhausted = false;
   for (const window of [data?.rate_limit?.primary_window, data?.rate_limit?.secondary_window]) {
     if (!window || typeof window.used_percent !== 'number' || !Number.isFinite(window.used_percent) || !(window.limit_window_seconds > 0)) continue;
-    const label = codexWindowDurationLabel(window);
-    if (label in used) continue;
-    used[label] = window.used_percent;
+    // Keyed by the exact window length, never the rounded label: an 18 000 s window and a 19 000 s window both
+    // read as "5h usage" but are not the same quota and must never be paired for comparison.
+    const key = String(window.limit_window_seconds);
+    if (key in used) continue;
+    used[key] = window.used_percent;
+    labels[key] = codexWindowDurationLabel(window);
     exhausted ||= window.used_percent >= 100;
   }
   if (!Object.keys(used).length) return { state: 'unknown', used };
-  return { state: exhausted ? 'exhausted' : 'available', used };
+  return { state: exhausted ? 'exhausted' : 'available', used, labels };
 }
 
 /** The proxy's recent direct or header observation of a Codex account. */
@@ -103,7 +109,15 @@ export function compareReadings(proxy: QuotaReading, second: QuotaReading): Chec
     return { verdict: 'insufficient', reason: `${proxy.state === 'unknown' ? 'proxy' : 'second source'} has no current observation`, proxy, second, maxDeltaPp: null };
   }
   if (proxy.state !== second.state) return { verdict: 'mismatch', reason: `proxy says ${proxy.state}, website says ${second.state}`, proxy, second, maxDeltaPp: null };
-  const deltas = Object.keys(proxy.used).filter((label) => label in second.used).map((label) => ({ label, delta: Math.abs(proxy.used[label] - second.used[label]) }));
+  const proxyKeys = Object.keys(proxy.used);
+  const secondKeys = Object.keys(second.used);
+  const shared = proxyKeys.filter((key) => key in second.used);
+  // Both sides have windows, but none match by exact length: there is nothing in common to judge agreement from.
+  if (!shared.length && (proxyKeys.length || secondKeys.length)) {
+    return { verdict: 'insufficient', reason: 'no shared quota window between proxy and website', proxy, second, maxDeltaPp: null };
+  }
+  const label = (key: string) => proxy.labels?.[key] ?? second.labels?.[key] ?? key;
+  const deltas = shared.map((key) => ({ label: label(key), delta: Math.abs(proxy.used[key] - second.used[key]) }));
   const worst = deltas.sort((a, b) => b.delta - a.delta)[0];
   const maxDeltaPp = worst ? Math.round(worst.delta * 10) / 10 : null;
   if (worst && worst.delta > DELTA_LIMIT_PP) return { verdict: 'mismatch', reason: `${worst.label} differs by ${maxDeltaPp} pp`, proxy, second, maxDeltaPp };

@@ -67,12 +67,26 @@ const clock = (value: string | null) => value ? new Date(value).toISOString().sl
 
 /** Providers whose quota has a 5 h window and a proxy observation with a 5 h fallback cap. */
 const STALE_WATCHED: readonly string[] = ['claude', 'codex'];
+/** The collector's own marker for a credential an operator turned off on purpose (see ai-model-probe's identical
+ * check); it was never queried and must never read as a quota outage. */
+const DISABLED_ERROR_PREFIX = 'Proxy account is disabled';
+
+/** Whether a result actually carries a quota window, not just an `ok` flag: an empty `rate_limit` (WHAM answering
+ * with no primary or secondary window) or a Claude payload with no window at all is no more usable than a failure. */
+function hasUsableQuota(result: ProviderUsage): boolean {
+  if (!result.ok || !result.data) return false;
+  const data = row(result.data);
+  if (result.account.provider === 'codex') { const rateLimit = row(data.rate_limit); return Boolean(rateLimit.primary_window || rateLimit.secondary_window); }
+  if (result.account.provider === 'claude') return Boolean(data.five_hour || data.seven_day || (Array.isArray(data.limits) && data.limits.length));
+  return true;
+}
 
 function staleGuard(accounts: ProviderUsage[], now: number): { guard: Guard; stale: GuardsReport['stale'] } {
-  const watched = accounts.filter((result) => STALE_WATCHED.includes(result.account.provider) && !isPendingObservation(result));
+  const watched = accounts.filter((result) => STALE_WATCHED.includes(result.account.provider) && !isPendingObservation(result)
+    && !(result.error ?? '').startsWith(DISABLED_ERROR_PREFIX));
   const stale = watched.filter((result) => {
     const observed = time(result.fetchedAt);
-    return !result.ok || observed === null || now - observed > CLAUDE_LAST_KNOWN_MS;
+    return !hasUsableQuota(result) || observed === null || now - observed > CLAUDE_LAST_KNOWN_MS;
   }).map((result) => ({ accountKey: result.account.key, label: result.account.label, lastObservedAt: result.ok ? result.fetchedAt || null : null }));
   const message = stale.length
     ? `No usable quota for more than 5 h: ${stale.map((entry) => `${entry.accountKey} (last ${clock(entry.lastObservedAt)})`).join(', ')}`
