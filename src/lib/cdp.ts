@@ -938,7 +938,12 @@ export async function fetchCodexWebUsage(account: ProviderConfig, signal?: Abort
  * bearer the usage endpoint needs. A session that does not match the configured account, or has no token, is never
  * read further; only the allow-listed quota fields of the usage answer ever leave the page. */
 async function evaluateCodexFetch(session: CdpSession, expectedEmail: string | undefined) {
-  return evaluateInPage(session, `
+  return evaluateInPage(session, codexFetchExpression(expectedEmail));
+}
+
+/** The page script `evaluateCodexFetch` runs, exported so tests can execute the exact same source. */
+export function codexFetchExpression(expectedEmail: string | undefined): string {
+  return `
     (async () => {
       const codexSessionHasUser = ${codexSessionHasUser.toString()};
       const codexSessionStatus = ${codexSessionStatus.toString()};
@@ -951,6 +956,7 @@ async function evaluateCodexFetch(session: CdpSession, expectedEmail: string | u
       let body = null;
       let parsed = true;
       try { body = await auth.json(); } catch (_) { parsed = false; }
+      if (!parsed) return { ok: false, status: null, data: null };
       const sessionStatus = codexSessionStatus(body, parsed);
       if (sessionStatus !== null) return { ok: false, status: sessionStatus, data: null };
       if (!codexSessionEmailMatches(body, ${JSON.stringify(expectedEmail ?? '')})) return { ok: false, identity: 'mismatch', status: null, data: null };
@@ -964,7 +970,7 @@ async function evaluateCodexFetch(session: CdpSession, expectedEmail: string | u
       const data = response.ok ? pickCodexWebQuotaFields(raw) : null;
       return { ok: response.ok && data !== null, status: response.status, data };
     })()
-  `);
+  `;
 }
 
 /** Test hook: forget website reads. */

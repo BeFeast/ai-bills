@@ -231,6 +231,19 @@ class CodexRateLimitTests(unittest.TestCase):
         self.assertEqual((entry2['ok'], entry2['status']), (False, 401))
         self.assertEqual(entry2['last_usable_at'], good)
 
+    def test_last_usable_at_survives_a_transient_failure_after_a_rejection(self):
+        # success -> 401 -> 429/503 (7 min later): the transient run has no honest fallback (the previous record
+        # holds no data), yet it must still carry last_usable_at forward instead of dropping it.
+        good = (self.NOW - timedelta(minutes=1)).isoformat()
+        identity = hashlib.sha256(b'oauth:codex-a.json').hexdigest()[:24]
+        prior = {'ok': True, 'status': 200, 'source': 'direct', 'fetched_at': good, 'data': self.USAGE}
+        entry1, _ = self.collect(self.rejecting([401])[0], previous={identity: prior})
+        self.assertEqual(entry1['last_usable_at'], good)
+        for code in (429, 503):
+            entry2, _ = self.collect(self.rejecting([code] * 5)[0], now=self.NOW + timedelta(minutes=7), previous={identity: entry1})
+            self.assertFalse(entry2['ok'])
+            self.assertEqual(entry2['last_usable_at'], good, code)
+
     def test_last_usable_at_ages_past_five_hours_without_being_refreshed(self):
         # Many hours of consecutive failures must not keep bumping last_usable_at to the latest failed attempt;
         # it stays pinned to the real last-good time, so a guard judging staleness correctly reads this as down.

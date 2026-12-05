@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { runInNewContext } from 'node:vm';
 
 vi.hoisted(() => { process.env.AI_BILLS_CONFIG = `${process.cwd()}/tests/fixtures/accounts.toml`; });
-import { codexSessionEmailMatches, codexSessionHasUser, codexSessionStatus, fetchCodex, pickCodexWebQuotaFields, resetClaudeWebReadsForTests } from '../src/lib/cdp';
+import { codexFetchExpression, codexSessionEmailMatches, codexSessionHasUser, codexSessionStatus, fetchCodex, pickCodexWebQuotaFields, resetClaudeWebReadsForTests } from '../src/lib/cdp';
 import { codexReading, compareReadings, consistencyChecks, proxyCodexReading, resetConsistencyChecksForTests, webCodexReading } from '../src/lib/quota-consistency';
 import { buildGuardsReport } from '../src/lib/guards';
 import type { AccountConfig } from '../src/lib/config';
@@ -257,5 +258,31 @@ describe('stale guard covers Codex', () => {
     const downReport = buildGuardsReport({ accounts: [longDown], checks: [], snapshot: {}, now });
     expect(downReport.guards.stale.status).toBe('down');
     expect(downReport.stale.map((entry) => entry.accountKey)).toEqual(['codex-long-down']);
+  });
+});
+
+describe('codex page script (executed as shipped)', () => {
+  const run = (sessionResponse: { ok: boolean; json: () => Promise<unknown> }) => {
+    const calls: string[] = [];
+    const fetch = async (url: string) => {
+      calls.push(url);
+      if (url === '/api/auth/session') return sessionResponse;
+      return { ok: true, status: 200, json: async () => ({ rate_limit: { primary_window: { used_percent: 10, limit_window_seconds: 18000 } } }) };
+    };
+    return { result: runInNewContext(codexFetchExpression('owner@example.test'), { location: { origin: 'https://chatgpt.com' }, fetch }) as Promise<Record<string, unknown>>, calls };
+  };
+
+  it('treats an unparsable session body (HTML under 200) as transient, not as an identity mismatch or a sign-out', async () => {
+    const { result, calls } = run({ ok: true, json: async () => { throw new SyntaxError('Unexpected token <'); } });
+    const value = await result;
+    expect(value).toEqual({ ok: false, status: null, data: null });
+    expect(value).not.toHaveProperty('identity');
+    expect(calls).toEqual(['/api/auth/session']);
+  });
+
+  it('still reads a parsed session without a user as signed out', async () => {
+    const { result, calls } = run({ ok: true, json: async () => ({}) });
+    expect(await result).toEqual({ ok: false, status: 401, data: null });
+    expect(calls).toEqual(['/api/auth/session']);
   });
 });

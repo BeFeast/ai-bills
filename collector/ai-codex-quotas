@@ -181,8 +181,8 @@ def fallback(entry, identity, email, previous, proxy_quota, now, to_payload):
     definite = entry.get('status') is not None and entry['status'] not in TRANSIENT
     direct = {'status': entry.get('status'), 'error': entry.get('error'), 'attempted_at': entry['fetched_at'], **(entry.get('direct') or {})}
     prior = previous.get(identity)
+    seeded = seeded_last_usable_at(prior)
     if definite:
-        seeded = seeded_last_usable_at(prior)
         if seeded:
             entry['last_usable_at'] = seeded
         return
@@ -197,6 +197,10 @@ def fallback(entry, identity, email, previous, proxy_quota, now, to_payload):
         if observed and 0 <= (now - observed).total_seconds() <= STALE_SECONDS:
             candidates.append((observed, 'retained', prior['data']))
     if not candidates:
+        # A transient failure with no honest alternative (e.g. 401 then 429/503) still carries the last usable
+        # time forward, so one bad run after a rejection does not read as five hours without data.
+        if seeded:
+            entry['last_usable_at'] = seeded
         return
     observed, source, data = max(candidates, key=lambda item: item[0])
     entry.pop('error', None)
