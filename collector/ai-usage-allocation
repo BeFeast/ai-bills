@@ -159,12 +159,14 @@ def aggregate(rows, policy, month, day, cutoff, defaults, prices):
             warnings.append("Ledger не различает обычную квоту и credits во всех OAuth-запросах")
         if not denominator:
             warnings.append("Нет измеренной базы распределения")
-        parts = split_minor(fee, {key: c["api_micro"] for key, c in pool["consumers"].items()}) if not warnings else {}
+        weights = {key: c["api_micro"] for key, c in pool["consumers"].items()}
+        parts = split_minor(fee, weights) if fee is not None else {}
         lines = []
         for key, line in sorted(pool["consumers"].items(), key=lambda item: (-item[1]["api_micro"], item[0])):
             is_external = consumers.get(key, {}).get("group") == "external"
             lines.append({"client": key, **line, "share": str(Decimal(line["api_micro"]) / denominator) if denominator else None,
-                          "due_minor": parts.get(key) if is_external else None})
+                          "modeled_minor": parts.get(key) if is_external else None,
+                          "due_minor": parts.get(key) if is_external and not warnings else None})
         result.append({"id": pid, "label": entry["label"], "provider": entry["provider"], "currency": entry["currency"],
                        "fee_minor": fee, "counts": dict(counts), "warnings": warnings, "lines": lines,
                        "models": [{"client": k, "model": m, **c} for (k, m), c in sorted(pool["models"].items())],
@@ -208,7 +210,7 @@ def report_html(data):
     output = [f"<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>CLIProxyAPI — распределение подписок</title><style>{css}</style></head><body><main>",
               "<header><h1>Распределение стоимости подписок</h1>",
               f"<p>Месяц {esc(data['month'])} · снимок {esc(data['as_of'][:16].replace('T',' '))} по Израилю.</p>",
-              "<p>Цена каждого аккаунта делится пропорционально API-эквиваленту его потребителей. Свои и запросы без привязки остаются в знаменателе. Сумма к оплате появляется только для подтверждённого внешнего потребителя при достаточных данных.</p></header>",
+              "<p>Цена каждого аккаунта делится пропорционально API-эквиваленту его потребителей. Свои и запросы без привязки остаются в знаменателе. Сумма к оплате появляется только для подтверждённого внешнего потребителя при достаточных данных. Оценка доли цены за открытый месяц меняется с новыми запросами.</p></header>",
               f"<section><h2>Снимок за {esc(data['day'])}</h2>"]
     daily_total = sum(r["requests"] for r in data["daily_proxy"])
     external = [member["name"] for member in data["consumers"].values() if member["group"] == "external"]
@@ -224,10 +226,11 @@ def report_html(data):
                 continue
             rows.extend(cells((title, key_name(r["client"]), r["requests"], api(r["api_micro"]) if r["priced_requests"] else "—",
                                f"{Decimal(r['share'])*100:.2f}%" if r["share"] is not None else "—",
+                               display_money(r.get("modeled_minor"),p["currency"]),
                                display_money(r["due_minor"],p["currency"]))) for r in subset)
         output.append(f"<article><h2>{esc(p['label'])}</h2><p class='pool'>Фактическая цена {esc(display_money(p['fee_minor'],p['currency']))}</p>")
         output.append(f"<p class='muted'>{p['counts'].get('requests',0):,} попыток · {p['counts'].get('priced_requests',0):,} с подтверждённой ценой · {p['counts'].get('funding_unknown',0):,} с неизвестным источником финансирования.</p>".replace(",", " "))
-        output.append(table(("Группа","Потребитель","Запросы","API экв.","Доля","К оплате"),rows))
+        output.append(table(("Группа","Потребитель","Запросы","API экв.","Доля","Оценка доли цены","К оплате"),rows))
         if p["warnings"]:
             output.append("<p class='notice'>" + esc(" · ".join(p["warnings"])) + ".</p>")
         model_rows = [cells((key_name(r["client"]),r["model"],r["requests"],api(r["api_micro"]) if r["priced_requests"] else "—")) for r in p["models"]]

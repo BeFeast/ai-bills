@@ -39,6 +39,7 @@ class AllocationTests(unittest.TestCase):
         first, second = result["pools"]
         external = next(r for r in first["lines"] if r["client"] == "external")
         self.assertEqual(external["share"], "0.1")
+        self.assertEqual(external["modeled_minor"], 2000)
         self.assertEqual(external["due_minor"], 2000)
         self.assertEqual(second["lines"][0]["due_minor"], 70000)
         self.assertEqual(first["counts"]["requests"], 3)
@@ -53,6 +54,7 @@ class AllocationTests(unittest.TestCase):
         self.assertEqual(first["counts"]["funding_unknown"], 1)
         self.assertEqual(first["counts"]["price_unknown"], 2)
         self.assertTrue(all(r["due_minor"] is None for r in first["lines"]))
+        self.assertEqual(first["lines"][0]["modeled_minor"], 20000)
         self.assertTrue(all(r["due_minor"] is None for r in allocate([attempt()], datetime(2026, 6, 16, tzinfo=timezone.utc))["pools"][0]["lines"]))
 
     def test_metered_and_unknown_auth_are_not_allocated(self):
