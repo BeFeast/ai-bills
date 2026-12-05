@@ -236,10 +236,10 @@ def report_html(data):
             output.append("<p class='notice'>" + esc(" · ".join(p["warnings"])) + ".</p>")
         model_rows = [cells((key_name(r["client"]),r["model"],r["requests"],api(r["api_micro"]) if r["priced_requests"] else "—")) for r in p["models"]]
         output.append("<details><summary>Разбивка пула по моделям</summary>" + table(("Потребитель","Модель","Запросы","API экв."),model_rows) + "</details></article>")
-    pending = [[provider, stats["unlinked_requests"], stats["explicit_metered_or_api_key"]] for provider, stats in sorted(data["unresolved"].items())]
+    pending = [[provider, stats.get("unlinked_requests", 0), stats.get("explicit_metered_or_api_key", 0)] for provider, stats in sorted(data["unresolved"].items())]
     output.append("<section><h2>Запросы вне подтверждённых подписок</h2>" + table(("Provider","Аккаунт не установлен","API key или явно расход сверх плана"),[cells(r) for r in pending]))
     output.append(traffic("Весь записанный proxy-трафик за месяц",data["proxy"]) + "</section>")
-    output.append("<section><h2>Как обновляется</h2><p>Источник — append-only ledger Zecori и справочник API-цен. Попытка определяется по correlation ID и номеру попытки. При совпадении с прямой записью сохраняется proxy-атрибуция. Месяц и день считаются по Израилю.</p><p>Значения ключей и сетевые идентификаторы не публикуются. Подписки в разных валютах показаны раздельно.</p></section></main></body></html>")
+    output.append("<section><h2>Как обновляется</h2><p>Источник — append-only ledger Zecori и справочник API-цен. Попытка определяется по correlation ID и номеру попытки. При совпадении с прямой записью сохраняется proxy-атрибуция. Месяц и день считаются по Израилю. Для GPT-6.2 применён <a href='https://developers.openai.com/api/docs/pricing#latest-models'>официальный тариф API Standard</a>.</p><p>Значения ключей и сетевые идентификаторы не публикуются. Подписки в разных валютах показаны раздельно.</p></section></main></body></html>")
     return "".join(output)
 
 

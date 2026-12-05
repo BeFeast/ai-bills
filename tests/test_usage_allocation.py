@@ -116,6 +116,11 @@ class AllocationTests(unittest.TestCase):
         result = MODULE["split_minor"](100, {"c": 1, "a": 1, "b": 1})
         self.assertEqual(result, {"a": 34, "b": 33, "c": 33})
 
+    def test_saved_report_renders_with_partial_unlinked_counters(self):
+        result = allocate([attempt(auth_type=None, billing_mode=None)])
+        rendered = MODULE["report_html"](json.loads(json.dumps(result)))
+        self.assertIn("Аккаунт не установлен", rendered)
+
     def test_html_does_not_include_untrusted_raw_fields(self):
         result = allocate([attempt(client="<script>unknown</script>", model="sk-unrecognized-example")])
         html = MODULE["report_html"](result)
