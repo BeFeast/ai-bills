@@ -407,17 +407,22 @@ def matches_proxy(row, proxy_prints):
     return True
 
 def observation_identity(row, shared=lambda value: value):
-    """Read-projection identity of one observation. A proxy attempt with telemetry is one
-    physical call: correlation plus positive attempt number, scoped by client and session
-    (one request may retry the same account). Older rows keep request/message identity."""
+    """Read-projection identity of one observation, from immutable fields only. `client` and
+    `account` are keymap-derived labels: they can change between imports of the exact same
+    physical event (the operator renames a client, or a backfill runs under a different
+    keymap), so they must never be part of identity — otherwise the same event counts once
+    per label it has ever worn. A proxy attempt with telemetry is one physical call:
+    correlation id plus a positive attempt number. Without that telemetry — a legacy row
+    predating correlation tracking, or any row that never carried it — the request id (or
+    the upstream id) alone names the physical call, so a legacy row and a later v2 reimport
+    of the same attempt share one identity."""
     identity = row.get("attempt_id") or row.get("request_id") or row.get("upstream_request_id") or row.get("native_message_id")
     number = row.get("attempt_number")
     if row.get("via") == "proxy" and row.get("correlation_id") and type(number) is int and number > 0:
-        identity = ("proxy_attempt", shared(row.get("client")), shared(row.get("session_id")),
-                    row.get("correlation_id"), number)
+        identity = ("proxy_attempt", row.get("correlation_id"), number)
     if not identity:
         return None
-    return (shared(row.get("provider")), shared(row.get("account")), shared(row.get("via")),
+    return (shared(row.get("provider")), shared(row.get("via")),
             shared(row.get("session")) if row.get("native_message_id") else None, identity)
 
 def ledger_files(start=None, end=None):
@@ -493,7 +498,9 @@ def rows_for(day, keymap=None, *, start=None, end=None):
                 if identity in proxy_seen:
                     continue
                 proxy_seen.add(identity)
-            if row.get("upstream_request_id"):
+            if row.get("upstream_request_id") and token_usage_known(row):
+                # An incomplete proxy observation never counts as "already seen": a complete
+                # native observation of the same upstream call must not be dropped in its favor.
                 proxy_ids.add(row["upstream_request_id"])
             print_key, instant = fingerprint(row), parse_ts(row.get("ts"))
             if print_key and instant:
@@ -623,6 +630,7 @@ def rollup(defaults, models, days=30, projects=None):
                     ("last_24h", instant is not None and instant >= window_start))
         api, marginal, priced, estimated, source = price_row(row, defaults, models, resolved)
         tokens = sum(known_token_counts(row).values())
+        known = token_usage_known(row)
         if row.get("accounting_status") == "unreconciled_native":
             for name, chosen in selected:
                 if chosen:
@@ -639,8 +647,10 @@ def rollup(defaults, models, days=30, projects=None):
             period = periods[name]
             add(period["total"], row, api, marginal, priced, tokens, estimated)
             # `unpriced` keeps its meaning (no verified price); `estimated` is the subset
-            # an earlier version could cost, with the model that supplied the price.
-            if not priced and tokens:
+            # an earlier version could cost, with the model that supplied the price. A row
+            # with incomplete token evidence is not "unpriced" (it may have a confirmed
+            # tariff) — it stays out, so this never grows while unpriced_requests stays 0.
+            if not priced and tokens and known:
                 period["unpriced"][model] += tokens
                 if estimated is not None:
                     period["estimated"][model]["tokens"] += tokens

@@ -54,6 +54,37 @@ def drain(token):
 
 _PREFIXED_KEY = re.compile(r"^(?:sk|pk|rk|ak)[-_]", re.I)
 
+def _fingerprint(token):
+    return "key:sha256:" + hashlib.sha256(token.encode()).hexdigest()[:10]
+
+def _opaque_secret(text):
+    return len(text) >= 32 and "/" not in text and any(ch.isdigit() for ch in text) and any(ch.isalpha() for ch in text)
+
+# A secret anywhere inside free text, not only a whole-field match: a prefixed key
+# (sk-/pk-/rk-/ak-), a Bearer or x-api-key value, or a long opaque base64/hex token.
+_SECRET_TOKEN = re.compile(
+    r"(?P<bearer>\bBearer\s+)(?P<bearer_token>[A-Za-z0-9+/_.=-]{8,})"
+    r"|(?P<header>\bx-api-key\s*[:=]\s*[\"']?)(?P<header_token>[A-Za-z0-9+/_.=-]{8,})"
+    r"|(?P<prefixed>\b(?:sk|pk|rk|ak)[-_][A-Za-z0-9_-]{10,})"
+    r"|(?P<opaque>\b[A-Za-z0-9_-]{32,}\b)",
+    re.IGNORECASE,
+)
+
+def scrub_secrets(text):
+    """Mask key-shaped tokens anywhere inside free text (an error body, a terminal message, a
+    compound `source` like `Bearer sk-...`), not only when the whole string is one. Reuses the
+    #112 fingerprint so the same credential always masks to the same label."""
+    def repl(m):
+        if m["bearer_token"] is not None:
+            return m["bearer"] + _fingerprint(m["bearer_token"])
+        if m["header_token"] is not None:
+            return m["header"] + _fingerprint(m["header_token"])
+        if m["prefixed"] is not None:
+            return _fingerprint(m["prefixed"])
+        token = m["opaque"]
+        return _fingerprint(token) if _opaque_secret(token) else token
+    return _SECRET_TOKEN.sub(repl, text)
+
 def account_label(value, keymap):
     """The proxy reports the requesting client key as `source` when no credential identity applies,
     and upstream-key providers log their upstream key there. Neither may reach the ledger: a known
@@ -64,11 +95,13 @@ def account_label(value, keymap):
     if not isinstance(value, str):
         return value
     text = value.strip()
-    if not text or "@" in text or any(ch.isspace() for ch in text) or text.startswith(("client-key:", "key:sha256:")):
+    if not text or "@" in text or text.startswith(("client-key:", "key:sha256:")):
         return value
-    if _PREFIXED_KEY.match(text) or (len(text) >= 32 and "/" not in text and any(ch.isdigit() for ch in text) and any(ch.isalpha() for ch in text)):
-        return "key:sha256:" + hashlib.sha256(text.encode()).hexdigest()[:10]
-    return value
+    # A value with whitespace (e.g. "Bearer sk-...") is a compound string, not one key: fingerprint
+    # only the token(s) inside it, scrub_secrets() finds them even though the field as a whole isn't key-shaped.
+    if not any(ch.isspace() for ch in text) and (_PREFIXED_KEY.match(text) or _opaque_secret(text)):
+        return _fingerprint(text)
+    return scrub_secrets(value)
 
 # The source envelope retains future accounting metadata, never transport credentials
 # or request/response payloads. Apply the exclusions at every nesting level.
@@ -81,18 +114,23 @@ PRIVATE_FIELDS = frozenset({
 
 def usage_envelope(value, keymap):
     """`source` can hold a client or upstream key at any level (the event itself or a
-    terminal summary), so it is labelled exactly like the `account` column."""
+    terminal summary), so it is labelled exactly like the `account` column. Every other
+    free-text string (CLIProxyAPI's `fail.body`, a terminal `message`, ...) is scrubbed of
+    key-shaped tokens too — nothing in the envelope skips the scrubber."""
     if isinstance(value, dict):
         return {key: account_label(item, keymap) if key == "source" and isinstance(item, str) else usage_envelope(item, keymap)
                 for key, item in value.items()
                 if key.lower().replace("_", "").replace("-", "") not in PRIVATE_FIELDS}
     if isinstance(value, list):
         return [usage_envelope(item, keymap) for item in value]
+    if isinstance(value, str):
+        return scrub_secrets(value)
     return value
 
 def project(rec, keymap):
     """Stable accounting columns plus a versioned, sanitized source envelope."""
-    tb = rec.get("token_breakdown") or {}
+    raw_tb = rec.get("token_breakdown")
+    tb = raw_tb or {}
     inp = tb.get("input") or {}
     out = tb.get("output") or {}
     legacy = rec.get("tokens") or {}
@@ -126,13 +164,15 @@ def project(rec, keymap):
         "status": (rec.get("fail") or {}).get("status_code"),
         "latency_ms": rec.get("latency_ms"),
         "ttft_ms": rec.get("ttft_ms"),
-        # token_breakdown v2 is authoritative; `tokens` is the legacy flat view.
-        "in_uncached": inp.get("uncached_tokens", legacy.get("input_tokens")),
-        "cache_read": inp.get("cache_read_tokens", legacy.get("cache_read_tokens")),
-        "cache_write": inp.get("cache_write_tokens", legacy.get("cache_creation_tokens")),
-        "out_total": out.get("total_tokens", legacy.get("output_tokens")),
-        "out_reasoning": out.get("reasoning_tokens", legacy.get("reasoning_tokens")),
-        "total": tb.get("total_tokens", legacy.get("total_tokens")),
+        # token_breakdown v2 is authoritative; `tokens` is the legacy flat view, consulted
+        # only when token_breakdown is absent entirely. A bucket missing from a present
+        # token_breakdown stays unknown — it is never filled in from the legacy view.
+        "in_uncached": inp.get("uncached_tokens") if raw_tb is not None else legacy.get("input_tokens"),
+        "cache_read": inp.get("cache_read_tokens") if raw_tb is not None else legacy.get("cache_read_tokens"),
+        "cache_write": inp.get("cache_write_tokens") if raw_tb is not None else legacy.get("cache_creation_tokens"),
+        "out_total": out.get("total_tokens") if raw_tb is not None else legacy.get("output_tokens"),
+        "out_reasoning": out.get("reasoning_tokens") if raw_tb is not None else legacy.get("reasoning_tokens"),
+        "total": tb.get("total_tokens") if raw_tb is not None else legacy.get("total_tokens"),
         "quality": tb.get("quality"),
         "schema": tb.get("schema_version"),
         "request_id": rec.get("request_id"),

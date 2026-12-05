@@ -77,6 +77,13 @@ describe('price estimates on the usage screen', () => {
     expect(html).not.toContain('≥ $0.00');
     expect(html).toContain('1 requests · API price unknown');
   });
+  it('reads "token usage incomplete" instead of "no billable tokens" when a group is only inconsistent attempts', () => {
+    const incomplete = render('usage', ledger({
+      by_client: [{ name: 'flaky', tokens: 0, token_usage_unknown: 4, requests: 4, api_equivalent_usd: 0, priced_api_equivalent_usd: 0, unpriced_requests: 0 }],
+    }));
+    expect(incomplete).toContain('4 requests · token usage incomplete');
+    expect(incomplete).not.toContain('4 requests · no billable tokens');
+  });
   it('splits models without a verified price into estimated and unpriced', () => {
     expect(html).toContain('2 models have no verified API price');
     expect(html).toContain('Estimated from a previous version · 1');

@@ -104,13 +104,6 @@ class UsageEnvelopeTests(unittest.TestCase):
             stream.write(json.dumps(native) + '\n')
         self.assertEqual((self.rollup()['requests'], self.rollup()['tokens_total']), (1, 17))
 
-    def test_attempt_identity_is_scoped_by_consumer_session_provider_and_account(self):
-        records = [event(api_key='one'), event(api_key='two'), event(api_key='one')]
-        records[-1]['session_id'] = 'another-session'
-        records += [dict(event(api_key='one'), provider='other'), event(account='other', api_key='one')]
-        self.tap.write(records * 2, {'one': 'consumer-one', 'two': 'consumer-two'})
-        self.assertEqual(self.rollup()['requests'], 5)
-
     def test_reimport_does_not_add_native_fingerprint_slots(self):
         proxy = event()
         self.tap.write([proxy, proxy], {})
@@ -219,6 +212,103 @@ class UsageEnvelopeTests(unittest.TestCase):
         self.assertEqual(unknown['account'], unknown['usage_event']['source'])
         self.assertTrue(unknown['account'].startswith('key:sha256:'))
         self.assertEqual(self.tap.project(event(account='person@example.com'), {})['usage_event']['source'], 'person@example.com')
+
+    def test_free_text_fields_are_scrubbed_of_embedded_keys_not_just_whole_fields(self):
+        # CLIProxyAPI puts upstream error text into fail.body and a terminal summary's message,
+        # and reports `source` as a compound "Bearer <key>" that whole-field masking skips
+        # because of the space. One scrubber must catch a key-shaped token anywhere in any
+        # of these strings, nested included.
+        bearer_key = 'sk-fixture-bearer-0123456789abcdef'
+        opaque = 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8'
+        raw = event(account=f'Bearer {bearer_key}',
+                    fail={'status_code': 401, 'body': f'upstream rejected credentials: Bearer {bearer_key}'},
+                    terminal={'reason': 'auth_failed', 'message': f'retry denied, x-api-key: {opaque} was rejected'})
+        row = self.tap.project(raw, {})
+        serialized = json.dumps(row)
+        for secret in (bearer_key, opaque):
+            self.assertNotIn(secret, serialized)
+        self.assertTrue(row['account'].startswith('Bearer key:sha256:'))
+        self.assertTrue(row['usage_event']['source'].startswith('Bearer key:sha256:'))
+        self.assertIn('key:sha256:', row['usage_event']['fail']['body'])
+        self.assertIn('key:sha256:', row['terminal']['message'])
+        self.assertIn('key:sha256:', row['usage_event']['terminal']['message'])
+
+    def test_reimport_after_keymap_change_does_not_double_count(self):
+        # The dedup identity must never include a keymap-derived label: the same physical
+        # queue event drained twice (once under each keymap) is one request, not two.
+        raw = event(api_key='fixture-key')
+        self.tap.write([raw], {'fixture-key': 'consumer-old'})
+        self.tap.write([raw], {'fixture-key': 'consumer-renamed'})
+        self.assertEqual(self.rollup()['requests'], 1)
+        self.assertEqual(len(list(self.report.rows_for(None))), 1)
+
+    def test_legacy_and_v2_duplicates_of_one_physical_attempt_collapse(self):
+        # A row written before correlation tracking existed, and a later reimport of the same
+        # physical attempt (now labelled under a different keymap) must collapse to one request.
+        legacy = dict(via='proxy', ts='2026-09-30T10:00:00Z', client='client-key:consumer-old',
+                      provider='fixture', model='fixture', account='client-key:consumer-old',
+                      failed=False, status=None, request_id='shared-request',
+                      in_uncached=10, cache_read=2, cache_write=0, out_total=5, total=17,
+                      quality='complete', schema=2)
+        path = Path(self.directory.name, 'ledger-2026-09.jsonl')
+        with path.open('a') as stream:
+            stream.write(json.dumps(legacy) + '\n')
+        reimported = event(account='fixture-key', api_key='fixture-key')
+        del reimported['correlation_id']
+        del reimported['attempt_number']
+        reimported['request_id'] = 'shared-request'
+        self.tap.write([reimported], {'fixture-key': 'consumer-renamed'})
+        self.assertEqual(self.rollup()['requests'], 1)
+
+    def test_identity_ignores_mutable_client_account_and_session(self):
+        # Only provider and the physical correlation/attempt pair (or request id) tell two
+        # observations apart — never the keymap-derived client/account label or the session id.
+        records = [event(api_key='one'), event(api_key='two'), event(api_key='one')]
+        records[-1]['session_id'] = 'another-session'
+        records += [dict(event(api_key='one'), provider='other'), event(account='other', api_key='one')]
+        self.tap.write(records * 2, {'one': 'consumer-one', 'two': 'consumer-two'})
+        # Four records share provider/correlation/attempt and collapse to one; the
+        # fifth has a different provider and stays distinct.
+        self.assertEqual(self.rollup()['requests'], 2)
+
+    def test_incomplete_proxy_observation_never_shadows_a_complete_native_one(self):
+        # An exact upstream_request_id join must prefer the observation with complete
+        # token evidence: the only complete observation must never be dropped.
+        incomplete = dict(event(api_key='fixture-key', failed=True, fail={'status_code': 502}),
+                          response_headers={'Request-Id': 'shared-upstream'})
+        del incomplete['token_breakdown']
+        self.tap.write([incomplete], self.keymap)
+        native = dict(via='direct', client='native', native_kind='claude', native_message_id='message',
+                      account='account-a', provider='fixture', upstream_request_id='shared-upstream',
+                      ts=incomplete['timestamp'], model='fixture',
+                      in_uncached=10, cache_read=2, cache_write=0, out_total=5)
+        path = Path(self.directory.name, 'ledger-2026-09.jsonl')
+        with path.open('a') as stream:
+            stream.write(json.dumps(native) + '\n')
+        summary = self.rollup()
+        self.assertEqual(sum(summary['counts'].values()), 17)
+
+    def test_direct_collector_does_not_treat_an_incomplete_proxy_row_as_already_counted(self):
+        # proxy_request_ids() feeds ai-usage-collect-direct's double-count guard; an
+        # incomplete proxy observation must not make it skip the matching native row.
+        incomplete = dict(event(api_key='fixture-key', failed=True, fail={'status_code': 502}),
+                          response_headers={'Request-Id': 'shared-upstream'})
+        del incomplete['token_breakdown']
+        self.tap.write([incomplete], self.keymap)
+        self.assertEqual(self.direct.proxy_request_ids(), set())
+        self.tap.write([event(api_key='fixture-key', response_headers={'Request-Id': 'complete-upstream'})], self.keymap)
+        self.assertEqual(self.direct.proxy_request_ids(), {'complete-upstream'})
+
+    def test_unpriced_never_grows_for_incomplete_evidence_without_an_unpriced_request(self):
+        # A model with a confirmed tariff but one invalid token bucket is incomplete, not
+        # unpriced: it must not appear in `unpriced` while `unpriced_requests` stays at 0.
+        incomplete = event()
+        incomplete['token_breakdown']['input']['uncached_tokens'] = 'not-a-number'
+        self.tap.write([incomplete], {})
+        summary = self.rollup()
+        self.assertEqual(summary['unpriced'], {})
+        self.assertEqual(summary['unpriced_requests'], 0)
+        self.assertGreater(summary['token_usage_unknown'], 0)
 
     def test_terminal_row_of_a_failed_attempt_is_not_a_second_failure(self):
         # Live shape: the failed attempt carries explicit zero usage, and the terminal row

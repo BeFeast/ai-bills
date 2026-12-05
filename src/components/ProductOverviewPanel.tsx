@@ -81,7 +81,7 @@ function verifiedAmount(verified: number | null | undefined, lowerBound: boolean
 }
 /** One group's API-equivalent: verified amount first, any estimate beside it, never summed. */
 function groupPrice(r: OverviewUsageGroup): ReactNode {
-  if (r.tokens === 0) return 'no billable tokens';
+  if (r.tokens === 0) return r.tokenUsageUnknown ? 'token usage incomplete' : 'no billable tokens';
   if (r.apiEquivalentUsd !== null) return `${fmtMoney(r.apiEquivalentUsd)} at API prices`;
   const estimated = r.estimatedApiEquivalentUsd ?? null;
   if (estimated !== null) return <>{verifiedAmount(r.pricedApiEquivalentUsd, Boolean(r.unpricedRequests))} · <EstimateBadge amount={estimated} title={estimateSource(r.name, r.estimatedFrom)} />{r.unpricedRequests ? ` · ${r.unpricedRequests.toLocaleString()} requests unpriced` : ''}</>;
