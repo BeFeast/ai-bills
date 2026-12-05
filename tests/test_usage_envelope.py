@@ -391,16 +391,42 @@ class UsageEnvelopeTests(unittest.TestCase):
         self.tap.write([raw], {})
         self.assertEqual(self.rollup()['requests'], 0)
 
+    def test_trailing_newline_never_passes_a_typed_pattern_and_invalid_failed_is_null(self):
+        # `$` also matches before a final newline; every typed pattern must be a full match.
+        self.assertIsNone(self.tap.typed_code('rate_limited\n'))
+        self.assertIsNone(self.tap.typed_id('upstream-1\n'))
+        self.assertIsNone(self.tap.typed_model('fixture\n'))
+        self.assertEqual(self.tap.typed_code('rate_limited'), 'rate_limited')
+        # Real request ids are UUIDs or prefixed; a bare 32+ run is not kept as an id.
+        self.assertEqual(self.tap.typed_id('3f2a9c1e-5b2d-4086-ab90-cd1e7f3a9c1e'), '3f2a9c1e-5b2d-4086-ab90-cd1e7f3a9c1e')
+        self.assertEqual(self.tap.typed_id('req_011CVxYz1234567890abcdEF'), 'req_011CVxYz1234567890abcdEF')
+        self.assertIsNone(self.tap.typed_id('a3f9c1e5b2d4086ab90cd1e7f3a9c1e5'))
+        self.assertEqual(self.tap.endpoint_template('/v1/zecorileakmarkerabcdefghijklmnopqr'), '/v1/{param}')
+        self.assertEqual(self.tap.endpoint_template('POST /v1/chat/completions'), 'POST /v1/chat/completions')
+        self.tap.write([dict(event(), failed='yes')], self.keymap)
+        rows = [json.loads(line) for path in Path(self.directory.name).glob('ledger-*.jsonl') for line in path.read_text().splitlines()]
+        self.assertIsNone(rows[-1]['failed'])
+
     def test_key_marker_in_any_input_field_never_reaches_the_ledger_line(self):
         # Property-style: every node of a full queue record (nested included) and every
         # dict level's extra field gets a synthetic key marker in several shapes. Whatever
         # survives typing, the serialised ledger line never contains the marker.
         markers = ('sk-zecori-leak-marker-7f3a9c1e5b2d',      # prefixed, lowercase: fits the code pattern
                    'zecorileakmarker7f3a9c1e5b2d4086ab90cd1e',  # unprefixed opaque token
-                   '90071992547409931234567890123456')         # int-like
+                   '90071992547409931234567890123456',         # int-like
+                   'a3f9c1e5b2d4086ab90cd1e7f3a9c1e5',         # bare 32-hex, the shape of an id
+                   'zecorileakmarkerabcdefghijklmnopqr')       # all letters, no digit
+        def encoded(marker):
+            return ''.join('%%%02X' % ord(ch) for ch in marker)
         def variants(marker):
             return (marker, f'Bearer {marker}', f'person@example.com key={marker}', f'/v1/{marker}?k={marker}',
+                    f'https://callback.example.test/cb?token={encoded(marker)}',
+                    f'person@example.com key={marker[:12]}\n{marker[12:]}',
                     {'nested': marker}, {marker: marker}, [marker], [{'deeper': [marker]}])
+        def fragments_absent(line, marker, where):
+            # A key split by a newline must not survive as its larger half either.
+            self.assertNotIn(marker, line, where)
+            self.assertNotIn(marker[12:], line, where)
         def full_record():
             breakdown = {'schema_version': 2, 'quality': 'complete', 'total_tokens': 17,
                          'input': {'uncached_tokens': 10, 'cache_read_tokens': 2, 'cache_write_tokens': 0},
@@ -452,7 +478,7 @@ class UsageEnvelopeTests(unittest.TestCase):
                     record = copy.deepcopy(base)
                     at(record, path[:-1])[path[-1]] = value
                     line = ledger_text([record], self.keymap)
-                    self.assertNotIn(marker, line, (path, value))
+                    fragments_absent(line, marker, (path, value))
                     self.assertNotIn(markers[2], line, (path, value))
                     cases += 1
             for path in all_containers:

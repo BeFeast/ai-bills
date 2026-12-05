@@ -60,7 +60,9 @@ def _fingerprint(token):
 def _opaque_secret(text):
     # A long run with digits and no path separator. An all-digit run counts too: a
     # 32-digit number is not an identity either.
-    return len(text) >= 32 and "/" not in text and any(ch.isdigit() for ch in text)
+    # A bare 32+ alphanumeric run with no separator at all counts even without a digit:
+    # no account or client label looks like that, a letters-only key does.
+    return len(text) >= 32 and "/" not in text and (any(ch.isdigit() for ch in text) or text.isalnum())
 
 def key_shaped(value):
     """A credential rather than an identity: a prefixed key (sk-/pk-/rk-/ak-), or a long
@@ -109,7 +111,14 @@ def scrub_secrets(text):
     return _SECRET_TOKEN.sub(repl, text)
 
 def _masked_text(text):
-    return _fingerprint(text.strip()) if key_shaped(text) else scrub_secrets(text)
+    if key_shaped(text):
+        return _fingerprint(text.strip())
+    # A key hidden by percent-encoding or split across lines is only visible once the
+    # text is decoded and joined; if that form reveals one, the whole label is masked.
+    joined = urllib.parse.unquote(text).replace("\r", "").replace("\n", "")
+    if joined != text and (key_shaped(joined) or scrub_secrets(joined) != joined):
+        return _fingerprint(text.strip())
+    return scrub_secrets(text)
 
 def account_label(value, keymap):
     """The proxy reports the requesting client key as `source` when no credential identity
@@ -146,6 +155,12 @@ _TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z
 _EMBEDDED_KEY = re.compile(r"(?:^|[._:/@+\[\]-])(?:sk|pk|rk|ak)[-_]", re.I)
 _ALNUM_RUN = re.compile(r"[A-Za-z0-9]+")
 
+def _long_run(text, length):
+    """Any separator-free alphanumeric run of at least `length` characters, all-hex,
+    all-letter or all-digit alike: real ids keep their random part shorter and split by
+    separators (UUIDs, req_/msg_/chatcmpl- prefixes); a bare key does not."""
+    return any(len(run) >= length for run in _ALNUM_RUN.findall(text))
+
 MAX_TOKENS = 10**12          # one call never reports more
 MAX_DURATION_MS = 86_400_000  # one day
 MAX_COUNTER = 10_000          # attempt numbers, retry rounds, attempts per request
@@ -178,7 +193,8 @@ def typed_status(value):
 def typed_code(value):
     """An enum-like code: lowercase, starts with a letter, at most 64 characters, and
     neither a key prefix nor an opaque token anywhere in it."""
-    if not isinstance(value, str) or not _CODE.match(value) or _EMBEDDED_KEY.search(value) or _opaque_run(value, 16):
+    if (not isinstance(value, str) or not _CODE.fullmatch(value) or _EMBEDDED_KEY.search(value) or _opaque_run(value, 16)
+            or _long_run(value, 24)):
         return None
     return value
 
@@ -187,8 +203,10 @@ def typed_id(value):
     key prefix, an all-digit id only up to the length of an int64, and no separator-free
     random run of 40+ characters (provider ids keep their random part shorter than that
     and behind a prefix such as req_ or chatcmpl-; an unprefixed bare key does not)."""
-    if (not isinstance(value, str) or not _ID.match(value) or _EMBEDDED_KEY.search(value)
-            or _opaque_run(value, 40)):
+    if (not isinstance(value, str) or not _ID.fullmatch(value) or _EMBEDDED_KEY.search(value)
+            or (len(value) >= 32 and _ALNUM_RUN.fullmatch(value)) or _long_run(value, 48)):
+        # A bare separator-free run of 32+ (hex, letters or digits) is a key, not an id;
+        # a prefixed id may carry a longer random part (req-<32 hex>), but not 48+.
         return None
     if value.isdigit() and len(value) > 20:
         return None
@@ -200,13 +218,13 @@ def typed_id_or_int(value):
 def typed_model(value):
     """A model name: model characters only, at least one letter, no key prefix and no
     opaque token run (a dated suffix like -20251101 is fine; a 24-character random run is not)."""
-    if (not isinstance(value, str) or not _MODEL.match(value) or not any(ch.isalpha() for ch in value)
-            or _EMBEDDED_KEY.search(value) or _opaque_run(value, 24)):
+    if (not isinstance(value, str) or not _MODEL.fullmatch(value) or not any(ch.isalpha() for ch in value)
+            or _EMBEDDED_KEY.search(value) or _opaque_run(value, 24) or _long_run(value, 24)):
         return None
     return value
 
 def typed_timestamp(value):
-    return value if isinstance(value, str) and _TIMESTAMP.match(value) else None
+    return value if isinstance(value, str) and _TIMESTAMP.fullmatch(value) else None
 
 def typed_error_code(value):
     return _int(value, 0, 99_999) if type(value) is int else typed_code(value)
@@ -242,9 +260,9 @@ def endpoint_template(value):
     for segment in segments:
         if segment == "":
             template.append("")
-        elif _ID_SEGMENT.match(segment):
+        elif _ID_SEGMENT.fullmatch(segment):
             template.append("{id}")
-        elif not _SEGMENT.match(segment) or _EMBEDDED_KEY.search(segment) or _opaque_run(segment, 20):
+        elif not _SEGMENT.fullmatch(segment) or _EMBEDDED_KEY.search(segment) or _opaque_run(segment, 20) or _long_run(segment, 24):
             template.append("{param}")
         else:
             template.append(segment)
@@ -429,7 +447,7 @@ def project(rec, keymap):
         "account": account_label(rec.get("source"), keymap),
         "auth_type": typed_code(rec.get("auth_type")),
         "auth_index": typed_id_or_int(rec.get("auth_index")),
-        "failed": typed_bool(rec.get("failed")) is True,
+        "failed": typed_bool(rec.get("failed")),
         "status": fail["status_code"] if fail else None,
         "latency_ms": typed_duration(rec.get("latency_ms")),
         "ttft_ms": typed_duration(rec.get("ttft_ms")),
