@@ -413,7 +413,8 @@ def ledger_files(start=None, end=None):
             continue
         yield path, os.path.getsize(path)
 
-def ledger_rows(files, day=None):
+def ledger_rows(files):
+    """Every usage row of the snapshot. Day filters belong after identity resolution (rows_for)."""
     for path, size in files:
         with open(path, "rb") as fh:
             # Both passes see the same prefix if a collector appends meanwhile.
@@ -431,8 +432,7 @@ def ledger_rows(files, day=None):
                     # Terminal summaries close a request; they are not physical calls.
                     # Keep them in the ledger, outside usage totals and native joins.
                     continue
-                if not day or local_day(row.get("ts")) == day:
-                    yield row
+                yield row
 
 def routed_rows(records):
     """Keep routing joins bounded too; each request query still sees all its attempts."""
@@ -621,10 +621,12 @@ class AttemptIndex:
             JOIN obs AS n ON n.seq = nu.wseq JOIN obs AS p ON p.seq = pu.wseq
             WHERE n.via = 'direct' AND n.keep = 1 AND p.via = 'proxy' AND p.keep = 1 AND p.status IS NULL""")
         db.execute("""CREATE TEMP TABLE pairs (native INTEGER PRIMARY KEY, proxy INTEGER UNIQUE, native_wins INTEGER,
-            account TEXT, provider TEXT)""")
-        db.execute(f"""INSERT INTO pairs SELECT native, proxy, native_wins, account, provider FROM (
+            account TEXT, provider TEXT, native_epoch REAL, native_ts TEXT, proxy_epoch REAL, proxy_ts TEXT)""")
+        db.execute(f"""INSERT INTO pairs SELECT native, proxy, native_wins, account, provider,
+                   native_epoch, native_ts, proxy_epoch, proxy_ts FROM (
             SELECT c.native AS native, c.proxy AS proxy, n.comp > p.comp AS native_wins, p.account AS account,
-                   p.provider AS provider,
+                   p.provider AS provider, n.epoch AS native_epoch, COALESCE(n.carry_ts, n.ts) AS native_ts,
+                   p.epoch AS proxy_epoch, COALESCE(p.carry_ts, p.ts) AS proxy_ts,
                    ROW_NUMBER() OVER (PARTITION BY c.native ORDER BY {_rank("p")}) AS by_native,
                    ROW_NUMBER() OVER (PARTITION BY c.proxy ORDER BY {_rank("n")}) AS by_proxy
             FROM candidates AS c JOIN obs AS n ON n.seq = c.native JOIN obs AS p ON p.seq = c.proxy)
@@ -637,6 +639,12 @@ class AttemptIndex:
         db.execute("""UPDATE obs SET carry_account = (SELECT account FROM pairs WHERE native = obs.seq),
                       carry_provider = (SELECT provider FROM pairs WHERE native = obs.seq)
                       WHERE seq IN (SELECT native FROM pairs WHERE native_wins)""")
+        # A pair is one call: a winner without a time takes its dropped partner's (the only known one).
+        for winner, loser, wins in (("native", "proxy", "native_wins"), ("proxy", "native", "NOT native_wins")):
+            db.execute(f"""UPDATE obs SET epoch = (SELECT {loser}_epoch FROM pairs WHERE {winner} = obs.seq),
+                          carry_ts = (SELECT {loser}_ts FROM pairs WHERE {winner} = obs.seq)
+                          WHERE epoch IS NULL AND seq IN (
+                              SELECT {winner} FROM pairs WHERE {wins} AND {loser}_epoch IS NOT NULL)""")
         # Section 5, fingerprint join: natives in (ts, digest) order take the nearest unconsumed proxy winner
         # that took part in no exact join. Two rows that both carry upstream ids never fingerprint-join.
         last = (float("-inf"), "", -1)
@@ -695,13 +703,22 @@ def rows_for(day, keymap=None, *, start=None, end=None):
     keymap = load_keymap() if keymap is None else keymap
     if not os.path.isdir(LEDGER_DIR):
         raise FileNotFoundError('Token ledger source is unavailable')
+    if day and start is None and end is None:
+        try:
+            start = end = date.fromisoformat(day)
+        except ValueError:
+            pass  # not a date: nothing matches, but read as before
     files = list(ledger_files(start, end))
     with tempfile.TemporaryDirectory(prefix="ai-usage-identity-") as directory:
         index = AttemptIndex(directory)
         try:
-            index.load(ledger_rows(files, day))
+            # Resolve identities over the whole snapshot, then filter by day on the winner's
+            # carried time, exactly as rollup() does: one call never lands on two days.
+            index.load(ledger_rows(files))
             index.resolve()
-            for row in routed_rows(_selected(ledger_rows(files, day), index.kept())):
+            for row in routed_rows(_selected(ledger_rows(files), index.kept())):
+                if day and local_day(row.get("ts")) != day:
+                    continue
                 if row.get("via") == "direct" and row.get("native_kind") != "codex" and not row.get("account"):
                     # Without a join and without the signed-in identity the row cannot be placed.
                     row = dict(row, accounting_status=UNRECONCILED_NATIVE)

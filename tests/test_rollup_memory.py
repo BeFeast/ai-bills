@@ -153,12 +153,12 @@ class RollupMemoryTests(unittest.TestCase):
             path.write_text(json.dumps(row) + '\n')
             original = report.ledger_rows
             calls = []
-            def read(files, day=None):
+            def read(files):
                 calls.append(True)
                 if len(calls) == 2:
                     with path.open('a') as fh:
                         fh.write(json.dumps(dict(row, out_total=99)) + '\n')
-                yield from original(files, day)
+                yield from original(files)
             with patch.object(report, 'ledger_rows', side_effect=read):
                 rows = list(report.rows_for(None, keymap={}))
             self.assertEqual([row['out_total'] for row in rows], [1])

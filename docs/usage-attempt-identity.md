@@ -108,6 +108,14 @@ re-imports.
 - A winner without a parsable `ts` takes the `ts` of the best-ranked copy that
   has one, so it lands in the same day, month and rolling 24 h as that copy. The
   emitted row carries that `ts`.
+- Day, month and rolling-window filters apply to the emitted rows, after
+  identities are resolved and times carried. `ai-usage-report --day D` resolves
+  over the ledger partitions around `D` and then keeps the rows whose carried
+  `ts` falls on `D`, exactly as the rollup assigns days. A day filter applied
+  while reading would hide copies from resolution: an incomplete dated copy
+  would win on its own day while the complete undated copy of the same attempt
+  counted on another, so one call would appear on two days. The sum over the
+  days of a month equals the month.
 
 ## 5. Native ↔ proxy join on winners
 
@@ -119,7 +127,9 @@ one-to-one: each native takes its best-ranked candidate proxy, and the pair join
 only when that proxy's best-ranked candidate native is the same row. The proxy
 row is kept unless the native row has strictly higher token completeness. When
 the native row wins, it takes the proxy row's `account` and `provider` if it has
-none of its own, so it can still be attributed. The loser is dropped.
+none of its own, so it can still be attributed. A pair is one call, so its time
+is carried the same way: a winner without a time (after section 4) takes the
+loser's, otherwise it keeps its own. The loser is dropped.
 
 **Fingerprint join.** A non-Codex native winner that took part in no exact join
 is matched to a proxy winner with known token usage, the same base model and the

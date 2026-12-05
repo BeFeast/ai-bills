@@ -250,6 +250,51 @@ class AttemptIdentityProperties(unittest.TestCase):
         del undated['ts']
         self.check([dated, undated], requests=1, tokens_total=17, last_24h_requests=1, last_24h_tokens=17)
 
+    def test_exact_join_winner_without_ts_takes_the_time_of_its_partner(self):
+        served = proxy(upstream='up1')  # complete, wins the pair on rank, but has no time of its own
+        del served['ts']
+        observed = native('m1', upstream='up1', account='native@example.test')  # dated, equally complete
+        self.check([served, observed], requests=1, tokens_total=17, status='observations_only',
+                   last_24h_requests=1, last_24h_tokens=17, accounts=[('proxy-account', 17, 1)])
+
+    # Review round 2 on #170: --day filters after identity resolution, so every day agrees with the month.
+    def per_day(self, rows, days):
+        """(requests, tokens) of confirmed rows that `--day` reads for each of `days`."""
+        self.ledger.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        original = REPORT.local_day
+        totals = {}
+        with patch.object(REPORT, 'local_day', side_effect=lambda ts=None: DAY if ts is None else original(ts)):
+            for day in days:
+                confirmed = [row for row in REPORT.rows_for(day, keymap={})
+                             if row.get('accounting_status') not in REPORT.UNRECONCILED_STATUSES]
+                totals[day] = (len(confirmed), sum(sum(REPORT.known_token_counts(row).values()) for row in confirmed))
+        return totals
+
+    def check_days(self, rows, expected, month_requests, month_tokens):
+        days = sorted(expected)
+        for order in itertools.permutations(rows):
+            for name, build in self.VARIANTS.items():
+                variant = build(list(order))
+                with self.subTest(variant=name, order=[rows.index(row) for row in order]):
+                    actual = self.per_day(variant, days)
+                    self.assertEqual(actual, expected)
+                    month = self.summary(variant)
+                    self.assertEqual((month['requests'], month['tokens_total']), (month_requests, month_tokens))
+                    self.assertEqual(sum(value[0] for value in actual.values()), month['requests'])
+                    self.assertEqual(sum(value[1] for value in actual.values()), month['tokens_total'])
+
+    def test_day_filter_runs_after_the_winner_takes_its_time(self):
+        dated = proxy(complete=False, ts='2026-09-29T10:00:00Z')  # incomplete copy on the previous day
+        undated = proxy(ts='2026-09-29T10:00:00Z')
+        del undated['ts']  # complete copy of the same C; without a time it would fall on "today"
+        self.check_days([dated, undated], {'2026-09-29': (1, 17), DAY: (0, 0)}, 1, 17)
+
+    def test_day_filter_sees_the_exact_join_partners_time(self):
+        served = proxy(upstream='up1')
+        del served['ts']
+        observed = native('m1', ts='2026-09-29T10:00:30Z', upstream='up1', account='native@example.test')
+        self.check_days([served, observed], {'2026-09-29': (1, 17), DAY: (0, 0)}, 1, 17)
+
     def test_byte_identical_rows_without_any_key_count_once(self):
         row = legacy()
         del row['ts']  # request_id alone is no key without the attempt's time
