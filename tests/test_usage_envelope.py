@@ -424,6 +424,8 @@ class UsageEnvelopeTests(unittest.TestCase):
                     f'person@example.com key={marker[:12]}\n{marker[12:]}',
                     f'person@example.com key={marker[:12]}\r\n    {marker[12:]}',
                     f'person@example.com key={marker[:12]} \n\t{marker[12:]}',
+                    f'person@example.com key={marker[:12]}\r{marker[12:]}',
+                    f'person@example.com key={marker[:12]}%0D{marker[12:]}',
                     {'nested': marker}, {marker: marker}, [marker], [{'deeper': [marker]}])
         def fragments_absent(line, marker, where):
             # A key split by a newline must not survive as its larger half either.
