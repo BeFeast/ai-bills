@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Allocate fixed subscription fees using reconciled API-equivalent usage."""
+import argparse
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+import html
+import json
+from pathlib import Path
+import re
+import runpy
+
+
+REPORT = runpy.run_path(str(Path(__file__).with_name("ai-usage-report")))
+TZ = REPORT["REPORT_TZ"]
+MICRO_USD = 1_000_000
+EXTRA_FUNDING = {"metered", "credits", "promo_credits", "overage"}
+UNATTRIBUTED = "@unattributed"
+DIRECT = "@direct"
+NAMES = {UNATTRIBUTED: "Без привязки к ключу", DIRECT: "Прямой вызов без proxy key"}
+
+
+def provider_id(value):
+    return {"claude": "anthropic", "codex": "openai"}.get(value, value) if isinstance(value, str) else None
+
+
+def load_policy(path):
+    data = json.loads(path.read_text())
+    pools, aliases = {}, {}
+    for entry in data["pools"]:
+        pid = entry["id"]
+        provider = provider_id(entry["provider"])
+        currency = entry["currency"]
+        fee = entry["fee_minor"]
+        if pid in pools or not re.fullmatch("[A-Z]{3}", currency) or type(fee) is not int or fee < 0:
+            raise ValueError("Invalid or duplicate subscription")
+        if not re.fullmatch(r"\d{4}-\d{2}", entry["effective_month"]):
+            raise ValueError("Expected a subscription effective month YYYY-MM")
+        pools[pid] = {**entry, "provider": provider}
+        for alias in entry["accounts"]:
+            binding = (provider, alias.casefold())
+            if binding in aliases:
+                raise ValueError("Overlapping subscription account aliases")
+            aliases[binding] = pid
+    consumers = data["consumers"]
+    for key, entry in consumers.items():
+        if key in NAMES or entry["group"] not in ("external", "own"):
+            raise ValueError("Invalid or reserved consumer")
+    return pools, aliases, consumers
+
+
+def split_minor(fee, weights):
+    """Largest remainder rounding preserves the total, also across unclaimed shares."""
+    total = sum(weights.values())
+    if not total:
+        return {}
+    parts = {key: divmod(fee * weight, total) for key, weight in weights.items()}
+    remaining = fee - sum(amount for amount, _ in parts.values())
+    ranked = sorted(parts, key=lambda key: (-parts[key][1], key))
+    bumped = set(ranked[:remaining])
+    return {key: amount + (key in bumped) for key, (amount, _) in parts.items()}
+
+
+def blank_pool():
+    return {"counters": Counter(), "consumers": defaultdict(Counter), "models": defaultdict(Counter),
+            "days": defaultdict(Counter)}
+
+
+def aggregate(rows, policy, month, day, cutoff, defaults, prices):
+    pools, aliases, consumers = policy
+    ps = {pid: blank_pool() for pid in pools}
+    unresolved = defaultdict(Counter)
+    proxy = defaultdict(Counter)
+    daily_proxy = defaultdict(Counter)
+    price_cache = {}
+    providers = {pool["provider"] for pool in pools.values()}
+    day_after = (date.fromisoformat(month + "-01") + timedelta(days=32)).replace(day=1)
+    closed = day_after <= cutoff.astimezone(TZ).date()
+    for row in rows:
+        instant = REPORT["parse_ts"](row.get("ts"))
+        if instant is None or instant > cutoff:
+            continue
+        stamp = instant.astimezone(TZ).date().isoformat()
+        if stamp[:7] != month:
+            continue
+        joined = row.get("proxy_attribution")
+        is_proxy = bool(joined) or row.get("via") == "proxy"
+        meta = joined or row
+        provider = provider_id(meta.get("provider"))
+        account = meta.get("account")
+        client = meta.get("client")
+        billing = meta.get("billing_mode")
+        status = row.get("accounting_status")
+        if not isinstance(billing, str):
+            billing = None
+        client_id = DIRECT
+        if is_proxy:
+            client_id = client if isinstance(client, str) and client in consumers else UNATTRIBUTED
+        tokens = REPORT["known_token_counts"](row)
+        token_total = sum(tokens.values())
+        raw_model = row.get("model")
+        if not isinstance(raw_model, str):
+            raw_model = None
+            row = {**row, "model": None}
+        # Display only known catalog identifiers, never arbitrary ledger text.
+        if raw_model not in price_cache:
+            price_cache[raw_model] = REPORT["resolve_price"](raw_model, prices, REPORT["route_prefixes"](defaults))
+        model = raw_model if raw_model and (raw_model in prices or price_cache[raw_model][1] == "alias") else "Модель без подтверждённого прайса"
+        price_usd, _, priced, _, _ = REPORT["price_row"](row, defaults, prices, price_cache)
+        # Legacy rows with incomplete buckets cannot establish the denominator.
+        complete = all(type(row.get(field)) is int and row[field] >= 0 for field in REPORT["TOKEN_FIELDS"])
+        no_usage = row.get("failed") is True and complete and not token_total
+        priced = priced and complete
+        micro = round(price_usd * MICRO_USD) if priced else 0
+        if is_proxy:
+            portal = proxy[(client_id, provider if provider in providers else "other", model)]
+            portal.update(tokens)
+            portal.update(requests=1, failed=int(row.get("failed") is True), api_micro=micro,
+                          priced_requests=int(priced), unresolved_requests=int(bool(status)))
+            if stamp == day:
+                daily_proxy[(client_id, provider if provider in providers else "other", model)].update(
+                    tokens | {"requests": 1, "failed": int(row.get("failed") is True), "api_micro": micro,
+                              "priced_requests": int(priced), "unresolved_requests": int(bool(status))})
+        pid = aliases.get((provider, account.casefold())) if isinstance(account, str) else None
+        if billing in EXTRA_FUNDING or meta.get("auth_type") == "api_key":
+            unresolved[provider if provider in providers else "other"]["explicit_metered_or_api_key"] += 1
+            continue
+        # Require the matching account plus affirmative OAuth or included evidence.
+        # Do not guess subscription membership from model names alone.
+        if pid is None or (meta.get("auth_type") != "oauth" and billing != "included"):
+            unresolved[provider if provider in providers else "other"]["unlinked_requests"] += not no_usage
+            continue
+        pool = ps[pid]
+        if status in REPORT["UNRECONCILED_STATUSES"]:
+            pool["counters"]["unreconciled_requests"] += 1
+            continue
+        flags = Counter(requests=1, failed=int(row.get("failed") is True), api_micro=micro,
+                        priced_requests=int(priced), price_unknown=int(not priced and not no_usage),
+                        funding_unknown=int(billing != "included" and not no_usage))
+        pool["counters"].update(flags)
+        pool["consumers"][client_id].update(flags)
+        pool["models"][(client_id, model)].update(flags)
+        pool["days"][stamp].update(flags)
+
+    result = []
+    for pid, pool in ps.items():
+        entry = pools[pid]
+        counts = pool["counters"]
+        fee = entry["fee_minor"] if month >= entry["effective_month"] else None
+        denominator = counts["api_micro"]
+        warnings = []
+        if not closed:
+            warnings.append("Месяц ещё открыт")
+        if fee is None:
+            warnings.append("Цена подписки за этот месяц не подтверждена")
+        if counts["price_unknown"] or counts["unreconciled_requests"] or unresolved[entry["provider"]]["unlinked_requests"]:
+            warnings.append("Неполное покрытие цен, попыток или аккаунта")
+        if counts["funding_unknown"]:
+            warnings.append("Ledger не различает обычную квоту и credits во всех OAuth-запросах")
+        if not denominator:
+            warnings.append("Нет измеренной базы распределения")
+        parts = split_minor(fee, {key: c["api_micro"] for key, c in pool["consumers"].items()}) if not warnings else {}
+        lines = []
+        for key, line in sorted(pool["consumers"].items(), key=lambda item: (-item[1]["api_micro"], item[0])):
+            is_external = consumers.get(key, {}).get("group") == "external"
+            lines.append({"client": key, **line, "share": str(Decimal(line["api_micro"]) / denominator) if denominator else None,
+                          "due_minor": parts.get(key) if is_external else None})
+        result.append({"id": pid, "label": entry["label"], "provider": entry["provider"], "currency": entry["currency"],
+                       "fee_minor": fee, "counts": dict(counts), "warnings": warnings, "lines": lines,
+                       "models": [{"client": k, "model": m, **c} for (k, m), c in sorted(pool["models"].items())],
+                       "day": dict(pool["days"][day])})
+    def traffic(data):
+        return [{"client": k, "provider": p, "model": m, **c} for (k, p, m), c in sorted(data.items())]
+    return {"month": month, "day": day, "as_of": cutoff.astimezone(TZ).isoformat(), "closed": closed,
+            "pools": result, "unresolved": unresolved, "proxy": traffic(proxy), "daily_proxy": traffic(daily_proxy),
+            "consumers": consumers}
+
+
+def display_money(minor, currency):
+    return "—" if minor is None else f"{Decimal(minor) / 100:.2f} {currency}"
+
+
+def report_html(data):
+    esc = html.escape
+    names = {key: value["name"] for key, value in data["consumers"].items()} | NAMES
+    def key_name(key):
+        if key in NAMES:
+            return NAMES[key]
+        return f"{names[key]} · {key}"
+    def api(value):
+        return f"${Decimal(value) / MICRO_USD:,.2f}"
+    def cells(values):
+        return "<tr>" + "".join("<td>" + esc(str(value)) + "</td>" for value in values) + "</tr>"
+    def table(headers, rows):
+        if not rows:
+            return "<p>За этот период строк нет.</p>"
+        heading = "".join("<th scope='col'>" + esc(text) + "</th>" for text in headers)
+        return "<div class='table' tabindex='0'><table><thead><tr>" + heading + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
+    def traffic(title, rows):
+        rows = sorted(rows, key=lambda row: (-row.get("api_micro", 0), -row["requests"], row["client"]))
+        return f"<details><summary>{title}</summary>" + table(
+            ("Потребитель", "Provider", "Модель", "Запросы", "Input", "Output", "Cache read", "Cache write", "API экв."),
+            [cells((key_name(r["client"]), r["provider"], r["model"], r["requests"], r.get("in_uncached", 0),
+                    r.get("out_total", 0), r.get("cache_read", 0), r.get("cache_write", 0),
+                    api(r.get("api_micro", 0)) if r.get("priced_requests", 0) else "—")) for r in rows]
+        ) + "</details>"
+    css = """*{box-sizing:border-box}body{margin:0;background:#f6f9ff;color:#182b4e;font:15px/1.6 Arial,sans-serif}main{max-width:1180px;margin:auto;padding:32px 22px 45px}h1,h2,h3{line-height:1.18;color:#163065}h1{font-size:clamp(1.7rem,4vw,2.65rem)}a{color:#1d50ba}article,section{margin:20px 0;background:white;border:1px solid #dce4f1;border-radius:7px;padding:16px 19px}header p,.muted{color:#526a93}.table{overflow:auto}table{width:100%;border-collapse:collapse;min-width:620px}th,td{padding:8px 10px;text-align:left;border-bottom:1px solid #dce4f1;font-size:.86rem}th{background:#edf2fc}td{white-space:nowrap}summary{cursor:pointer;color:#163065;padding:9px 0;font-weight:bold}.notice{background:#fff6df;padding:7px 10px;border-left:3px solid #c58a28}.pool{font-weight:bold}.linkline{display:flex;flex-wrap:wrap;gap:1em}@media(max-width:500px){main{padding:19px 11px}article,section{padding:12px}}"""
+    output = [f"<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>CLIProxyAPI — распределение подписок</title><style>{css}</style></head><body><main>",
+              "<header><h1>Распределение стоимости подписок</h1>",
+              f"<p>Месяц {esc(data['month'])} · снимок {esc(data['as_of'][:16].replace('T',' '))} по Израилю.</p>",
+              "<p>Цена каждого аккаунта делится пропорционально API-эквиваленту его потребителей. Свои и запросы без привязки остаются в знаменателе. Сумма к оплате появляется только для подтверждённого внешнего потребителя при достаточных данных.</p></header>",
+              f"<section><h2>Снимок за {esc(data['day'])}</h2>"]
+    daily_total = sum(r["requests"] for r in data["daily_proxy"])
+    external = [member["name"] for member in data["consumers"].values() if member["group"] == "external"]
+    if external:
+        output.append("<p>Подтверждённые внешние потребители · " + esc(", ".join(external)) + ".</p>")
+    output.append(f"<p>{daily_total:,} записанных запросов через proxy.</p>".replace(",", " "))
+    output.append(traffic("Потребители, providers и модели за день", data["daily_proxy"]) + "</section>")
+    for p in data["pools"]:
+        rows = []
+        for group, title in [("external", "Внешние"), ("own", "Свои"), ("unassigned", "Без привязки")]:
+            subset = [r for r in p["lines"] if data["consumers"].get(r["client"], {}).get("group", "unassigned") == group]
+            if not subset:
+                continue
+            rows.extend(cells((title, key_name(r["client"]), r["requests"], api(r["api_micro"]) if r["priced_requests"] else "—",
+                               f"{Decimal(r['share'])*100:.2f}%" if r["share"] is not None else "—",
+                               display_money(r["due_minor"],p["currency"]))) for r in subset)
+        output.append(f"<article><h2>{esc(p['label'])}</h2><p class='pool'>Фактическая цена {esc(display_money(p['fee_minor'],p['currency']))}</p>")
+        output.append(f"<p class='muted'>{p['counts'].get('requests',0):,} попыток · {p['counts'].get('priced_requests',0):,} с подтверждённой ценой · {p['counts'].get('funding_unknown',0):,} с неизвестным источником финансирования.</p>".replace(",", " "))
+        output.append(table(("Группа","Потребитель","Запросы","API экв.","Доля","К оплате"),rows))
+        if p["warnings"]:
+            output.append("<p class='notice'>" + esc(" · ".join(p["warnings"])) + ".</p>")
+        model_rows = [cells((key_name(r["client"]),r["model"],r["requests"],api(r["api_micro"]) if r["priced_requests"] else "—")) for r in p["models"]]
+        output.append("<details><summary>Разбивка пула по моделям</summary>" + table(("Потребитель","Модель","Запросы","API экв."),model_rows) + "</details></article>")
+    pending = [[provider, stats["unlinked_requests"], stats["explicit_metered_or_api_key"]] for provider, stats in sorted(data["unresolved"].items())]
+    output.append("<section><h2>Запросы вне подтверждённых подписок</h2>" + table(("Provider","Аккаунт не установлен","API key или явно расход сверх плана"),[cells(r) for r in pending]))
+    output.append(traffic("Весь записанный proxy-трафик за месяц",data["proxy"]) + "</section>")
+    output.append("<section><h2>Как обновляется</h2><p>Источник — append-only ledger Zecori и справочник API-цен. Попытка определяется по correlation ID и номеру попытки. При совпадении с прямой записью сохраняется proxy-атрибуция. Месяц и день считаются по Израилю.</p><p>Значения ключей и сетевые идентификаторы не публикуются. Подписки в разных валютах показаны раздельно.</p></section></main></body></html>")
+    return "".join(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--policy", type=Path, required=True, help="Private subscription and consumer aliases")
+    parser.add_argument("--month", help="Ledger month in report timezone (YYYY-MM)")
+    parser.add_argument("--day", help="Daily snapshot within month (YYYY-MM-DD)")
+    parser.add_argument("--format", choices=("json", "html"), default="json")
+    args = parser.parse_args()
+    now = datetime.now(TZ)
+    day = date.fromisoformat(args.day) if args.day else now.date()
+    month = args.month or str(day)[:7]
+    start = date.fromisoformat(month + "-01")
+    end = (start + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+    if not start <= day <= end or day > now.date():
+        parser.error("The snapshot day must be a current or past day within the requested month")
+    defaults, prices = REPORT["load_pricing"]()
+    rows = REPORT["rows_for"](None, start=start, end=end, include_proxy_attribution=True)
+    result = aggregate(rows, load_policy(args.policy), month, str(day), now, defaults, prices)
+    print(report_html(result) if args.format == "html" else json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

@@ -510,7 +510,8 @@ def _observation(seq, row):
             token_completeness(row, known), 1 if row.get("ledger_schema_version") == 2 else 0, sum(counts.values()),
             row_digest(row), print_key,
             instant.timestamp() if instant else None, row.get("ts") if instant else None,
-            1 if row.get("native_kind") == "codex" else 0, _text(row.get("account")), _text(row.get("provider")))
+            1 if row.get("native_kind") == "codex" else 0, _text(row.get("account")), _text(row.get("provider")),
+            _text(row.get("client")), _text(row.get("auth_type")), _text(row.get("billing_mode")))
 
 _RANK_COLUMNS = ("comp DESC", "rich DESC", "epoch DESC", "total DESC", "digest DESC", "seq")
 
@@ -531,7 +532,8 @@ class AttemptIndex:
         self.db.execute("""CREATE TABLE obs (
             seq INTEGER PRIMARY KEY, via TEXT, anchor TEXT, aid TEXT, up TEXT, rt TEXT, nat TEXT,
             comp INTEGER, rich INTEGER, total INTEGER, digest TEXT, fp TEXT, epoch REAL, ts TEXT,
-            codex INTEGER, account TEXT, provider TEXT, canon TEXT, status TEXT, wseq INTEGER,
+            codex INTEGER, account TEXT, provider TEXT, client TEXT, auth_type TEXT, billing_mode TEXT,
+            canon TEXT, status TEXT, wseq INTEGER,
             keep INTEGER DEFAULT 1, joined INTEGER DEFAULT 0, consumed INTEGER DEFAULT 0,
             carry_account TEXT, carry_provider TEXT, carry_ts TEXT)""")
 
@@ -547,7 +549,8 @@ class AttemptIndex:
     def _insert(self, batch):
         if batch:
             self.db.executemany("INSERT INTO obs (seq, via, anchor, aid, up, rt, nat, comp, rich, total, digest,"
-                                " fp, epoch, ts, codex, account, provider) VALUES (" + ",".join("?" * 17) + ")", batch)
+                                " fp, epoch, ts, codex, account, provider, client, auth_type, billing_mode) VALUES ("
+                                + ",".join("?" * 20) + ")", batch)
 
     def _pages(self, query, params=()):
         """Rows of `query` (which selects seq first and orders by seq) in bounded pages."""
@@ -668,8 +671,17 @@ class AttemptIndex:
             last = natives[-1][:3]
         db.commit()
 
-    def kept(self):
-        """(seq, status, carry_account, carry_provider, carry_ts) of every kept row, in ledger order."""
+    def kept(self, include_proxy_attribution=False):
+        """Return retained ledger positions and, optionally, the ingress of an exact native join."""
+        if include_proxy_attribution:
+            return self._pages(
+                "SELECT kept.seq, kept.status, kept.carry_account, kept.carry_provider, kept.carry_ts, "
+                "p.seq, p.client, p.provider, p.account, p.auth_type, p.billing_mode "
+                "FROM (SELECT seq, status, carry_account, carry_provider, carry_ts FROM obs "
+                "WHERE keep = 1 AND {after} ORDER BY seq LIMIT ?) kept "
+                "LEFT JOIN pairs ON pairs.native = kept.seq AND pairs.native_wins = 1 "
+                "LEFT JOIN obs p ON p.seq = pairs.proxy ORDER BY kept.seq"
+            )
         return self._pages("SELECT seq, status, carry_account, carry_provider, carry_ts FROM obs WHERE keep = 1"
                            " AND {after} ORDER BY seq LIMIT ?")
 
@@ -684,7 +696,7 @@ def _selected(rows, kept):
             return
         if seq != wanted[0]:
             continue
-        _, status, account, provider, ts = wanted
+        _, status, account, provider, ts, *ingress = wanted
         wanted = next(kept, None)
         carry = {}
         if account and not row.get("account"):
@@ -695,9 +707,15 @@ def _selected(rows, kept):
             carry["ts"] = ts
         if status:
             carry["accounting_status"] = status
+        if ingress and ingress[0] is not None:
+            _, client, proxy_provider, proxy_account, auth_type, billing_mode = ingress
+            carry["proxy_attribution"] = {
+                "client": client, "provider": proxy_provider, "account": proxy_account,
+                "auth_type": auth_type, "billing_mode": billing_mode,
+            }
         yield dict(row, **carry) if carry else row
 
-def rows_for(day, keymap=None, *, start=None, end=None):
+def rows_for(day, keymap=None, *, start=None, end=None, include_proxy_attribution=False):
     # Preserve raw ledger; reconcile observations in the read projection only.
     # Account values are reduced to publishable labels on the way out (credential_label).
     keymap = load_keymap() if keymap is None else keymap
@@ -721,7 +739,7 @@ def rows_for(day, keymap=None, *, start=None, end=None):
             # carried time, exactly as rollup() does: one call never lands on two days.
             index.load(ledger_rows(files))
             index.resolve()
-            for row in routed_rows(_selected(ledger_rows(files), index.kept())):
+            for row in routed_rows(_selected(ledger_rows(files), index.kept(include_proxy_attribution))):
                 if day and local_day(row.get("ts")) != day:
                     continue
                 if row.get("via") == "direct" and row.get("native_kind") != "codex" and not row.get("account"):
