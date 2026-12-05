@@ -5,15 +5,19 @@ full re-import appended, and with a re-import under other client/account labels.
 tokens must be identical in every variant; accounts must be identical across orders."""
 import importlib.machinery
 import itertools
+import sys
 import json
 import os
 import tempfile
+import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 DAY = '2026-09-30'
+NOW = datetime(2026, 9, 30, 12, 0, tzinfo=timezone.utc)  # every fixture timestamp is inside the rolling 24 h
 PRICES = {'fixture': {'in': 1, 'out': 2}}
 
 
@@ -82,10 +86,16 @@ class AttemptIdentityProperties(unittest.TestCase):
     def summary(self, rows):
         self.ledger.write_text(''.join(json.dumps(row) + '\n' for row in rows))
         original = REPORT.local_day
-        with patch.object(REPORT, 'local_day', side_effect=lambda ts=None: DAY if ts is None else original(ts)):
-            month = REPORT.rollup({}, PRICES, projects=[])['month']
+        with patch.object(REPORT, 'local_day', side_effect=lambda ts=None: DAY if ts is None else original(ts)), \
+                patch.object(REPORT, 'utc_now', return_value=NOW):
+            payload = REPORT.rollup({}, PRICES, projects=[])
+        month, recent = payload['month'], payload['last_24h']
         reconciliation = month['reconciliation']
         return {'requests': month['requests'], 'tokens_total': month['tokens_total'], 'counts': month['counts'],
+                'last_24h_requests': recent['reconciliation']['confirmed_requests'],
+                'last_24h_tokens': recent['reconciliation']['confirmed_tokens'],
+                'unreconciled_native_tokens': reconciliation['unreconciled_native_token_observations'],
+                'unreconciled_legacy_tokens': reconciliation.get('unreconciled_legacy_token_observations', 0),
                 'token_usage_unknown': month['token_usage_unknown'], 'status': reconciliation['status'],
                 'confirmed_requests': reconciliation['confirmed_requests'],
                 'confirmed_tokens': reconciliation['confirmed_tokens'],
@@ -93,15 +103,17 @@ class AttemptIdentityProperties(unittest.TestCase):
                 'unreconciled_legacy': reconciliation.get('unreconciled_legacy_observations', 0),
                 'accounts': sorted((entry['name'], entry['tokens'], entry['requests']) for entry in month['by_account'])}
 
-    def check(self, rows, **expected):
+    VARIANTS = {'plain': lambda order: order,
+                'duplicated': lambda order: [row for row in order for _ in range(2)],
+                'reimported': lambda order: order + order,
+                'relabelled': lambda order: order + [relabel(row) for row in order]}
+
+    def check(self, rows, variants=tuple(VARIANTS), **expected):
         """Every order and re-import variant gives `expected`; accounts agree across orders per variant."""
-        variants = {'plain': lambda order: order,
-                    'duplicated': lambda order: [row for row in order for _ in range(2)],
-                    'reimported': lambda order: order + order,
-                    'relabelled': lambda order: order + [relabel(row) for row in order]}
         accounts = {}
         for order in itertools.permutations(rows):
-            for name, build in variants.items():
+            for name in variants:
+                build = self.VARIANTS[name]
                 actual = self.summary(build(list(order)))
                 with self.subTest(variant=name, order=[rows.index(row) for row in order]):
                     for field, value in expected.items():
@@ -148,7 +160,15 @@ class AttemptIdentityProperties(unittest.TestCase):
         same_instant = '2026-09-30T10:00:00Z'
         attempts = [proxy(1, ts=same_instant, failed=True), proxy(2, ts=same_instant, account='fallback-account')]
         self.check(attempts + [legacy(ts=same_instant)], requests=None, tokens_total=None, unreconciled_legacy=1,
-                   unreconciled_native=0, status='partial', confirmed_requests=2, confirmed_tokens=34)
+                   unreconciled_native=0, status='partial', confirmed_requests=2, confirmed_tokens=34,
+                   unreconciled_native_tokens=0, unreconciled_legacy_tokens=17)
+
+    def test_unreconciled_native_and_legacy_tokens_stay_separate(self):
+        same_instant = '2026-09-30T10:00:00Z'
+        attempts = [proxy(1, ts=same_instant, failed=True), proxy(2, ts=same_instant, account='fallback-account')]
+        stray = native('stray', ts='2026-09-30T11:00:00Z', out=9)  # no account, no join: unreconciled native
+        self.check(attempts + [legacy(ts=same_instant), stray], requests=None, unreconciled_legacy=1, unreconciled_native=1,
+                   unreconciled_native_tokens=21, unreconciled_legacy_tokens=17, confirmed_requests=2, confirmed_tokens=34)
 
     def test_legacy_reimport_under_another_keymap_counts_once(self):
         old = legacy(upstream=None, account='client-key:old')
@@ -162,6 +182,78 @@ class AttemptIdentityProperties(unittest.TestCase):
         second = native('m2', ts='2026-09-30T10:02:00Z')
         self.check([served, first, second], requests=None, status='partial', confirmed_requests=1,
                    confirmed_tokens=17, unreconciled_native=1, accounts=[('proxy-account', 17, 1)])
+
+    # Review round on #170. Join keys are the union over all copies of one identity (design section 4).
+    def test_native_snapshot_without_upstream_keeps_the_upstream_of_an_earlier_snapshot(self):
+        served = proxy(upstream='up1')
+        early = native('n1', ts='2026-09-30T10:00:30Z', upstream='up1', account='native@example.test')
+        late = native('n1', ts='2026-09-30T10:00:40Z', out=10, account='native@example.test')  # updated tokens, no id
+        self.check([served, early, late], requests=1, tokens_total=17, token_usage_unknown=0, status='observations_only',
+                   accounts=[('proxy-account', 17, 1)])
+
+    def test_upstream_only_on_the_incomplete_proxy_copy_still_joins(self):
+        incomplete = proxy(upstream='up1', complete=False)
+        complete = proxy()  # same attempt, the complete copy has no upstream id
+        observed = native(upstream='up1', out=6, account='native@example.test')
+        self.check([incomplete, complete, observed], requests=1, tokens_total=17, token_usage_unknown=0,
+                   status='observations_only', accounts=[('proxy-account', 17, 1)])
+
+    # The native/proxy join is strictly one-to-one (design section 5).
+    def test_exactly_joined_proxy_never_absorbs_a_second_native(self):
+        served = proxy(upstream='up1')
+        joined = native('m1', upstream='up1', account='native@example.test')
+        other = native('m2', ts='2026-09-30T10:01:00Z', upstream='up2', account='native@example.test')
+        self.check([served, joined, other], requests=2, tokens_total=34, status='observations_only',
+                   accounts=[('native@example.test', 17, 1), ('proxy-account', 17, 1)])
+
+    def test_exactly_joined_proxy_is_no_fingerprint_candidate(self):
+        served = proxy(upstream='up1')
+        joined = native('m1', upstream='up1', account='native@example.test')
+        other = native('m2', ts='2026-09-30T10:01:00Z', account='native@example.test')  # same buckets, no id
+        self.check([served, joined, other], requests=2, tokens_total=34,
+                   accounts=[('native@example.test', 17, 1), ('proxy-account', 17, 1)])
+
+    def test_native_with_another_upstream_never_fingerprint_joins(self):
+        served = proxy(upstream='up1')
+        other = native('m2', ts='2026-09-30T10:01:00Z', upstream='up2')  # same buckets, different upstream call
+        self.check([served, other], requests=None, status='partial', confirmed_requests=1, confirmed_tokens=17,
+                   unreconciled_native=1, unreconciled_native_tokens=17)
+
+    # Incomplete proxy evidence never accounts for a call; an unknown bucket never equals 0.
+    def test_incomplete_legacy_proxy_yields_to_the_complete_native(self):
+        incomplete = legacy(upstream='up1')
+        del incomplete['out_total']
+        observed = native(upstream='up1')
+        self.check([incomplete, observed], requests=1, tokens_total=17, token_usage_unknown=0,
+                   counts={'in_uncached': 10, 'cache_read': 2, 'cache_write': 0, 'out_total': 5},
+                   accounts=[('client-key:old', 17, 1)])
+
+    def test_missing_proxy_bucket_never_fingerprint_matches_an_explicit_zero(self):
+        served = legacy()
+        del served['cache_write']
+        observed = native('m1', write=0)
+        self.check([served, observed], requests=None, status='partial', confirmed_requests=1, confirmed_tokens=17,
+                   unreconciled_native=1, unreconciled_native_tokens=17)
+
+    def test_absent_bucket_matches_only_another_absent_bucket(self):
+        served = legacy()
+        del served['cache_write']
+        observed = native('m1')
+        del observed['cache_write']
+        self.check([served, observed], requests=1, tokens_total=17, status='observations_only',
+                   accounts=[('client-key:old', 17, 1)])
+
+    # Time and byte-identical copies.
+    def test_winner_without_ts_takes_the_time_of_the_dated_copy(self):
+        dated = proxy(complete=False, ts='2026-09-30T10:00:00Z')
+        undated = proxy()
+        del undated['ts']
+        self.check([dated, undated], requests=1, tokens_total=17, last_24h_requests=1, last_24h_tokens=17)
+
+    def test_byte_identical_rows_without_any_key_count_once(self):
+        row = legacy()
+        del row['ts']  # request_id alone is no key without the attempt's time
+        self.check([row], variants=('plain', 'duplicated', 'reimported'), requests=1, tokens_total=17)
 
     def test_retry_chain_with_terminal_counts_each_attempt(self):
         attempts = [proxy(1, failed=True, fail={'status_code': 502}), proxy(2, failed=True, fail={'status_code': 429}),
@@ -209,6 +301,60 @@ class AttemptIdentityUnits(unittest.TestCase):
                 proxy(2, upstream='complete-upstream'), legacy(upstream='legacy-upstream')]
         self.ledger.write_text(''.join(json.dumps(row) + '\n' for row in rows))
         self.assertEqual(DIRECT.proxy_request_ids(), {'complete-upstream', 'legacy-upstream'})
+
+    def test_direct_collector_ignores_incomplete_legacy_proxy_rows(self):
+        missing = legacy(upstream='legacy-missing-out')
+        del missing['out_total']
+        rows = [missing, legacy(upstream='legacy-null-write', write=None), legacy(upstream='legacy-complete')]
+        self.ledger.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        self.assertEqual(DIRECT.proxy_request_ids(), {'legacy-complete'})
+
+
+def exact_pairs(count):
+    """`count` incomplete proxy attempts, each with a complete native row for the same upstream call:
+    every pair is an exact join the native wins, so the account carry runs for every row."""
+    template = proxy(complete=False)
+    rows = []
+    for number in range(count):
+        ts = f'2026-09-30T{number % 24:02d}:{number % 60:02d}:{number // 60 % 60:02d}.{number:06d}Z'
+        rows.append(dict(template, ts=ts, correlation_id=f'correlation-{number}', request_id=f'request-{number}',
+                         upstream_request_id=f'upstream-{number}'))
+        rows.append(native(f'message-{number}', ts=ts, upstream=f'upstream-{number}'))
+    return rows
+
+
+class AttemptIdentityPerformance(unittest.TestCase):
+    PAIRS = 10_000
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        REPORT.LEDGER_DIR = self.directory.name
+
+    def elapsed(self, count):
+        """Seconds spent in resolve() (the joins), and the rows the report then emits."""
+        Path(self.directory.name, 'ledger-2026-09.jsonl').write_text(
+            ''.join(json.dumps(row) + '\n' for row in exact_pairs(count)))
+        files = list(REPORT.ledger_files())
+        with tempfile.TemporaryDirectory() as scratch:
+            index = REPORT.AttemptIndex(scratch)
+            try:
+                index.load(REPORT.ledger_rows(files))
+                started = time.perf_counter()
+                index.resolve()
+                elapsed = time.perf_counter() - started
+                emitted = list(REPORT._selected(REPORT.ledger_rows(files), index.kept()))
+            finally:
+                index.close()
+        self.assertEqual(len(emitted), count)
+        self.assertTrue(all(row['account'] == 'proxy-account' for row in emitted))
+        return elapsed
+
+    def test_exact_join_carry_is_not_quadratic(self):
+        small, large = self.elapsed(self.PAIRS // 10), self.elapsed(self.PAIRS)
+        print(f'resolve: {self.PAIRS // 10} exact pairs {small:.2f} s, {self.PAIRS} exact pairs {large:.2f} s', file=sys.stderr)
+        # Linear work grows 10x; the correlated carry over unindexed pairs grew ~70x (3.4 s at 10 000 pairs).
+        self.assertLess(large, max(small, 0.05) * 25)
 
 
 if __name__ == '__main__':

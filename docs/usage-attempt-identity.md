@@ -65,14 +65,18 @@ attempt telemetry) is resolved against the anchors:
 This replaces the earlier "link the legacy row to the lowest attempt number",
 which attached a legacy copy of attempt 2 to attempt 1.
 
-Rows that have none of the keys get no identity and are counted as they are.
+A row that has none of the keys is identified by its content: the SHA-256 of its
+canonical JSON (section 4, step 5). Byte-identical copies of such a row (an exact
+re-import) count once; rows that differ in any field still count separately. A
+`request_id` without a parsable `ts` is no key (section 1), so such a row falls in
+this case.
 
 ## 3. Native observations
 
 A native row's identity is `N` when it has a message id, otherwise `U`, otherwise
-none. After the winner of each identity is chosen (section 4), native winners
-that share one `U` are the same call recorded on several lines, and only the
-best-ranked of them is kept.
+its content digest (section 2). After the winner of each identity is chosen
+(section 4), native identities that share one `U` are the same call recorded on
+several lines, and only the best-ranked winner is kept.
 
 ## 4. Most complete observation wins
 
@@ -94,32 +98,58 @@ either can be used. Import position never takes part in the rank. The same set
 of rows therefore produces the same winners in any order, with any number of
 re-imports.
 
+**The winner supplies the tokens; the identity keeps every copy's keys and time.**
+
+- Join keys are the union over all copies of the identity. The winner's buckets
+  are used as they are, but the identity carries every `U` that any copy carries.
+  A final native snapshot without `upstream_request_id` still joins the proxy
+  through the `U` of an earlier snapshot, and a complete proxy copy without `U`
+  joins through the `U` of an incomplete copy of the same attempt.
+- A winner without a parsable `ts` takes the `ts` of the best-ranked copy that
+  has one, so it lands in the same day, month and rolling 24 h as that copy. The
+  emitted row carries that `ts`.
+
 ## 5. Native ↔ proxy join on winners
 
 The join runs only after both sides have been reduced to winners.
 
-**Exact join.** A native winner and the best proxy winner with the same `U` are
-one call. The proxy row is kept unless the native row has strictly higher token
-completeness. When the native row wins, it takes the proxy row's `account` and
-`provider` if it has none of its own, so it can still be attributed. The loser
-is dropped.
+**Exact join.** A native identity and a proxy identity that share a `U` (over
+the union of their copies' keys, section 4) are one call. The join is strictly
+one-to-one: each native takes its best-ranked candidate proxy, and the pair joins
+only when that proxy's best-ranked candidate native is the same row. The proxy
+row is kept unless the native row has strictly higher token completeness. When
+the native row wins, it takes the proxy row's `account` and `provider` if it has
+none of its own, so it can still be attributed. The loser is dropped.
 
 **Fingerprint join.** A non-Codex native winner that took part in no exact join
-is matched to a proxy winner with complete token evidence, the same base model
-and the same four buckets, within 10 minutes. One proxy winner explains at most
-one native row. Natives are matched in `(ts, hash)` order and each takes the
-nearest unconsumed proxy candidate (ties go to the earlier, then the smaller
-hash), so the result does not depend on import order. Re-imports add no extra
-candidates because only winners are candidates. As before this patch, a proxy
-row kept by an exact join is still a fingerprint candidate; one dropped by it
-is not.
+is matched to a proxy winner with known token usage, the same base model and the
+same four buckets, within 10 minutes. An absent bucket is unknown, never 0: it
+matches only another absent bucket, so a legacy proxy row without `cache_write`
+never matches a native row with an explicit `cache_write: 0`. One proxy winner
+explains at most one native row, and a proxy that took part in an exact join
+(kept or dropped) is no candidate. A native and a proxy that both carry `U` keys
+never fingerprint-join: when they share one the exact join decided, and when they
+do not they are different upstream calls. Natives are matched in `(ts, hash)`
+order and each takes the nearest unconsumed proxy candidate (ties go to the
+earlier, then the smaller hash), so the result does not depend on import order.
+Re-imports add no extra candidates because only winners are candidates.
 
 A surviving non-Codex native row with no account after the join is
 `unreconciled_native`, as before.
 
 `ai-usage-collect-direct` skips writing a native row whose request id the proxy
-already accounted for. It now counts only proxy rows with complete token
-evidence, because a skipped native row can never be recovered by the report.
+already accounted for. It counts only proxy rows with complete token evidence
+(token completeness 2: every bucket a non-negative integer, and for a v2 row a
+supported schema and complete quality), because a skipped native row can never
+be recovered by the report. A legacy proxy row with an absent bucket does not
+account for its call.
+
+**Reporting unreconciled rows.** Unreconciled native rows and unreconciled legacy
+proxy rows are withheld from the totals and reported separately:
+`unreconciled_native_observations` and `unreconciled_native_token_observations`
+count native rows only; `unreconciled_legacy_observations` and
+`unreconciled_legacy_token_observations` are present when legacy rows are. The
+dashboard and the CSV export name and count the two kinds separately.
 
 ## 6. Bounded memory
 
@@ -132,7 +162,11 @@ keeps no per-row Python structure:
    (keys, rank, fingerprint, account) in batches of 1 000.
 2. Sections 2–5 run as SQL over indexed tables (window functions for winners);
    the per-row loops (legacy resolution and fingerprint matching) read bounded
-   pages.
+   pages. Every per-row lookup goes through an index or a primary key (the
+   identity's winner, its `U` keys, the exact-join pairs), so resolution stays
+   close to linear: carrying the account over 10 000 exact pairs went from 3.1 s
+   (correlated scans of an unindexed pair table) to 0.3–0.7 s on a loaded
+   development host.
 3. Pass 2 streams the same snapshot again and walks the kept row numbers in
    lockstep, so rows are emitted in ledger order.
 
@@ -168,8 +202,9 @@ insert per row. At 50 000 rows a full `rows_for` took 2.4–4 s against 2.7 s fo
 ## 7. Unchanged rules
 
 - Terminal rows stay outside usage and joins.
-- Incomplete token evidence stays unknown: it is never priced and never matched
-  by fingerprint; a winner's buckets are never merged with another copy's.
+- Incomplete token evidence stays unknown: it is never priced, an unknown
+  bucket never matches 0 in a fingerprint, and a winner's buckets are never
+  merged with another copy's (only its keys and, when it has none, its time).
 - Payments, accrued costs and API-equivalent figures stay separate.
 - Routing attribution (`ROUTING_DB`) enriches the emitted rows only and does not
   change identity.
@@ -181,5 +216,12 @@ insert per row. At 50 000 rows a full `rows_for` took 2.4–4 s against 2.7 s fo
   of each review scenario, each also with an in-place duplicate of every row and
   with a full re-import appended; counts, tokens and accounts must match the
   expected values in every variant.
+  The suite covers the review scenarios of #170: key union over copies, the
+  one-to-one join, incomplete proxy rows, unknown buckets, undated winners,
+  byte-identical keyless rows and separate legacy counts.
+- `AttemptIdentityPerformance` in the same file: `resolve()` over 10 000 exact
+  pairs may take at most 25 times as long as over 1 000 (linear work grows 10x;
+  the quadratic carry grew about 50x).
 - `tests/test_rollup_memory.py`: the existing golden and streaming tests, and the
-  50 000-row memory budget.
+  50 000-row memory budget. The golden changed once on purpose for the one-to-one
+  join (`tests/fixtures/rollup/README.md`).

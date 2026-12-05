@@ -47,13 +47,14 @@ def hosts():
 TOKEN_FIELDS = ("in_uncached", "cache_read", "cache_write", "out_total")
 
 def proxy_usage_complete(r):
-    """Same rule as the report's token_usage_known: a v2 row is complete only with a supported
-    schema, complete quality and every bucket a non-negative integer; legacy rows keep their
-    previous reading."""
+    """Same rule as the report's complete token evidence (token_completeness 2): every bucket a
+    non-negative integer, and a v2 row also needs a supported schema and complete quality. A
+    legacy row with an absent bucket is incomplete: its unknown bucket is not 0."""
+    buckets = all(type(r.get(field)) is int and r[field] >= 0 for field in TOKEN_FIELDS)
     if r.get("ledger_schema_version") is None:
-        return True
+        return buckets
     return (r.get("ledger_schema_version") == 2 and r.get("schema") in (None, 2) and r.get("quality") in (None, "complete")
-            and all(type(r.get(field)) is int and r[field] >= 0 for field in TOKEN_FIELDS))
+            and buckets)
 
 def proxy_request_ids():
     """Upstream ids already accounted for by the tap. A terminal summary closes a request;

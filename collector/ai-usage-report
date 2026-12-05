@@ -385,12 +385,17 @@ FINGERPRINT_WINDOW_SECONDS = 600
 def base_model(model):
     return re.sub(r"-\d{8}$", "", (model or "").split(":", 1)[0])
 
-def fingerprint(row):
-    """Model plus known token buckets. Unknown and all-zero usage never match."""
+def fingerprint_buckets(row):
+    """The four buckets for a fingerprint. An absent (or invalid) bucket stays None: unknown is
+    never 0, so it matches only another absent bucket. None when token usage is unknown."""
     if not token_usage_known(row):
         return None
-    key = (base_model(row.get("model")),) + tuple(known_token_counts(row).values())
-    return key if any(key[1:]) else None
+    return tuple(row[field] if type(row.get(field)) is int and row[field] >= 0 else None for field in TOKEN_FIELDS)
+
+def fingerprint(row):
+    """Model plus the four token buckets. Unknown and all-zero usage never match."""
+    buckets = fingerprint_buckets(row)
+    return (base_model(row.get("model")),) + buckets if buckets and any(buckets) else None
 
 def ledger_files(start=None, end=None):
     """Snapshot append-only partitions before either pass reads them.
@@ -498,16 +503,22 @@ def _observation(seq, row):
     keys = attempt_keys(row, instant)
     known = token_usage_known(row)
     counts = known_token_counts(row)
-    # fingerprint(): base model plus known buckets; unknown and all-zero usage never match.
-    print_key = (_key(base_model(row.get("model")), *counts.values())
-                 if known and instant and any(counts.values()) else None)
+    # fingerprint(): an absent bucket is unknown, never 0; unknown and all-zero usage never match.
+    buckets = fingerprint_buckets(row)
+    print_key = _key(base_model(row.get("model")), *buckets) if buckets and any(buckets) else None
     return (seq, _text(row.get("via")), keys.get("C"), keys.get("A"), keys.get("U"), keys.get("R"), keys.get("N"),
-            token_completeness(row, known), 1 if row.get("ledger_schema_version") == 2 else 0,
-            sum(counts.values()), row_digest(row), print_key, instant.timestamp() if instant else None,
+            token_completeness(row, known), 1 if row.get("ledger_schema_version") == 2 else 0, sum(counts.values()),
+            row_digest(row), print_key,
+            instant.timestamp() if instant else None, row.get("ts") if instant else None,
             1 if row.get("native_kind") == "codex" else 0, _text(row.get("account")), _text(row.get("provider")))
 
-# Most complete first; content digest last, never import position (design section 4).
-_RANK = "comp DESC, rich DESC, epoch DESC, total DESC, digest DESC, seq"
+_RANK_COLUMNS = ("comp DESC", "rich DESC", "epoch DESC", "total DESC", "digest DESC", "seq")
+
+def _rank(alias=None):
+    """Most complete first; content digest last, never import position (design section 4)."""
+    return ", ".join((alias + "." if alias else "") + column for column in _RANK_COLUMNS)
+
+_RANK = _rank()
 
 class AttemptIndex:
     """Per-call on-disk index of observations; keeps no per-row Python state."""
@@ -519,10 +530,10 @@ class AttemptIndex:
             self.db.execute("PRAGMA " + pragma)
         self.db.execute("""CREATE TABLE obs (
             seq INTEGER PRIMARY KEY, via TEXT, anchor TEXT, aid TEXT, up TEXT, rt TEXT, nat TEXT,
-            comp INTEGER, rich INTEGER, total INTEGER, digest TEXT, fp TEXT, epoch REAL,
-            codex INTEGER, account TEXT, provider TEXT, canon TEXT, status TEXT,
+            comp INTEGER, rich INTEGER, total INTEGER, digest TEXT, fp TEXT, epoch REAL, ts TEXT,
+            codex INTEGER, account TEXT, provider TEXT, canon TEXT, status TEXT, wseq INTEGER,
             keep INTEGER DEFAULT 1, joined INTEGER DEFAULT 0, consumed INTEGER DEFAULT 0,
-            carry_account TEXT, carry_provider TEXT)""")
+            carry_account TEXT, carry_provider TEXT, carry_ts TEXT)""")
 
     def load(self, rows):
         batch = []
@@ -536,7 +547,7 @@ class AttemptIndex:
     def _insert(self, batch):
         if batch:
             self.db.executemany("INSERT INTO obs (seq, via, anchor, aid, up, rt, nat, comp, rich, total, digest,"
-                                " fp, epoch, codex, account, provider) VALUES (" + ",".join("?" * 16) + ")", batch)
+                                " fp, epoch, ts, codex, account, provider) VALUES (" + ",".join("?" * 17) + ")", batch)
 
     def _pages(self, query, params=()):
         """Rows of `query` (which selects seq first and orders by seq) in bounded pages."""
@@ -577,42 +588,72 @@ class AttemptIndex:
         db.executemany("UPDATE obs SET canon = ?, status = ? WHERE seq = ?", updates)
         # Section 3: native identity is the message, else the upstream id.
         db.execute("UPDATE obs SET canon = COALESCE(nat, up) WHERE via = 'direct'")
-        # Section 4: one winner per identity.
-        db.execute(f"""UPDATE obs SET keep = 0 WHERE seq IN (SELECT seq FROM (
-            SELECT seq, ROW_NUMBER() OVER (PARTITION BY via, canon ORDER BY {_RANK}) AS rank
-            FROM obs WHERE canon IS NOT NULL) WHERE rank > 1)""")
+        # A row without any key is its content: byte-identical copies are one observation.
+        db.execute("UPDATE obs SET canon = 'D' || char(31) || digest WHERE canon IS NULL")
+        # Section 4: one winner per identity; wseq names the winner of every copy.
+        db.execute("CREATE TEMP TABLE winner (seq INTEGER PRIMARY KEY, wseq INTEGER)")
+        db.execute(f"INSERT INTO winner SELECT seq, FIRST_VALUE(seq) OVER (PARTITION BY via, canon ORDER BY {_RANK}) FROM obs")
+        db.execute("UPDATE obs SET wseq = (SELECT wseq FROM winner WHERE winner.seq = obs.seq)")
+        db.execute("DROP TABLE winner")
+        db.execute("UPDATE obs SET keep = 0 WHERE seq != wseq")
+        db.execute("CREATE INDEX obs_wseq ON obs(wseq)")
         db.execute("""UPDATE obs SET status = ? WHERE keep = 1 AND via = 'proxy' AND status IS NULL AND canon IN (
             SELECT canon FROM obs WHERE via = 'proxy' AND status = ?)""", (UNRECONCILED_LEGACY, UNRECONCILED_LEGACY))
+        # A winner without a time takes the time of the best-ranked copy that has one.
+        db.execute("CREATE TEMP TABLE dated (wseq INTEGER PRIMARY KEY, epoch REAL, ts TEXT)")
+        db.execute(f"""INSERT INTO dated SELECT wseq, epoch, ts FROM (
+            SELECT wseq, epoch, ts, ROW_NUMBER() OVER (PARTITION BY wseq ORDER BY {_RANK}) AS rank FROM obs
+            WHERE epoch IS NOT NULL AND wseq IN (SELECT seq FROM obs WHERE keep = 1 AND epoch IS NULL)) WHERE rank = 1""")
+        db.execute("""UPDATE obs SET epoch = (SELECT epoch FROM dated WHERE dated.wseq = obs.seq),
+                      carry_ts = (SELECT ts FROM dated WHERE dated.wseq = obs.seq) WHERE seq IN (SELECT wseq FROM dated)""")
+        # Join keys of an identity are the union over all its copies; the winner only supplies the tokens.
+        db.execute("CREATE TEMP TABLE ident_up (wseq INTEGER, up TEXT, PRIMARY KEY (wseq, up)) WITHOUT ROWID")
+        db.execute("INSERT OR IGNORE INTO ident_up SELECT wseq, up FROM obs WHERE up IS NOT NULL")
+        db.execute("CREATE INDEX ident_up_up ON ident_up(up, wseq)")
         # Native winners sharing one upstream id are one call recorded on several lines.
         db.execute(f"""UPDATE obs SET keep = 0 WHERE seq IN (SELECT seq FROM (
-            SELECT seq, ROW_NUMBER() OVER (PARTITION BY up ORDER BY {_RANK}) AS rank
-            FROM obs WHERE via = 'direct' AND keep = 1 AND up IS NOT NULL) WHERE rank > 1)""")
-        # Section 5, exact join: the best proxy winner per upstream id against the native winner.
+            SELECT o.seq AS seq, ROW_NUMBER() OVER (PARTITION BY i.up ORDER BY {_rank("o")}) AS rank
+            FROM ident_up AS i JOIN obs AS o ON o.seq = i.wseq WHERE o.via = 'direct' AND o.keep = 1) WHERE rank > 1)""")
+        # Section 5, exact join: strictly one-to-one, each side takes its best-ranked partner.
         # An unreconciled legacy copy may duplicate another attempt, so it never joins.
-        db.execute(f"""CREATE TEMP TABLE pairs AS
-            SELECT n.seq AS native, p.seq AS proxy, n.comp > p.comp AS native_wins, p.account AS account, p.provider AS provider
-            FROM (SELECT seq, up, comp, account, provider FROM (
-                    SELECT seq, up, comp, account, provider, ROW_NUMBER() OVER (PARTITION BY up ORDER BY {_RANK}) AS rank
-                    FROM obs WHERE via = 'proxy' AND keep = 1 AND status IS NULL AND up IS NOT NULL) WHERE rank = 1) AS p
-            JOIN obs AS n ON n.up = p.up AND n.via = 'direct' AND n.keep = 1""")
+        db.execute("""CREATE TEMP TABLE candidates AS SELECT DISTINCT n.seq AS native, p.seq AS proxy
+            FROM ident_up AS nu JOIN ident_up AS pu ON pu.up = nu.up
+            JOIN obs AS n ON n.seq = nu.wseq JOIN obs AS p ON p.seq = pu.wseq
+            WHERE n.via = 'direct' AND n.keep = 1 AND p.via = 'proxy' AND p.keep = 1 AND p.status IS NULL""")
+        db.execute("""CREATE TEMP TABLE pairs (native INTEGER PRIMARY KEY, proxy INTEGER UNIQUE, native_wins INTEGER,
+            account TEXT, provider TEXT)""")
+        db.execute(f"""INSERT INTO pairs SELECT native, proxy, native_wins, account, provider FROM (
+            SELECT c.native AS native, c.proxy AS proxy, n.comp > p.comp AS native_wins, p.account AS account,
+                   p.provider AS provider,
+                   ROW_NUMBER() OVER (PARTITION BY c.native ORDER BY {_rank("p")}) AS by_native,
+                   ROW_NUMBER() OVER (PARTITION BY c.proxy ORDER BY {_rank("n")}) AS by_proxy
+            FROM candidates AS c JOIN obs AS n ON n.seq = c.native JOIN obs AS p ON p.seq = c.proxy)
+            WHERE by_native = 1 AND by_proxy = 1""")
+        db.execute("DROP TABLE candidates")
         db.execute("UPDATE obs SET joined = 1 WHERE seq IN (SELECT native FROM pairs) OR seq IN (SELECT proxy FROM pairs)")
         db.execute("UPDATE obs SET keep = 0 WHERE seq IN (SELECT proxy FROM pairs WHERE native_wins)"
                    " OR seq IN (SELECT native FROM pairs WHERE NOT native_wins)")
+        # pairs.native is the primary key: one indexed lookup per carried row.
         db.execute("""UPDATE obs SET carry_account = (SELECT account FROM pairs WHERE native = obs.seq),
                       carry_provider = (SELECT provider FROM pairs WHERE native = obs.seq)
                       WHERE seq IN (SELECT native FROM pairs WHERE native_wins)""")
-        # Section 5, fingerprint join: natives in (ts, digest) order take the nearest unconsumed proxy winner.
+        # Section 5, fingerprint join: natives in (ts, digest) order take the nearest unconsumed proxy winner
+        # that took part in no exact join. Two rows that both carry upstream ids never fingerprint-join.
         last = (float("-inf"), "", -1)
         while True:
-            natives = db.execute("""SELECT epoch, digest, seq, fp FROM obs WHERE via = 'direct' AND keep = 1 AND joined = 0
-                AND codex = 0 AND fp IS NOT NULL AND (epoch, digest, seq) > (?, ?, ?)
+            natives = db.execute("""SELECT epoch, digest, seq, fp, EXISTS (SELECT 1 FROM ident_up WHERE wseq = obs.seq)
+                FROM obs WHERE via = 'direct' AND keep = 1 AND joined = 0 AND codex = 0 AND fp IS NOT NULL
+                AND epoch IS NOT NULL AND (epoch, digest, seq) > (?, ?, ?)
                 ORDER BY epoch, digest, seq LIMIT ?""", (*last, IDENTITY_BATCH)).fetchall()
             if not natives:
                 break
-            for epoch, digest, seq, print_key in natives:
+            for epoch, digest, seq, print_key, has_upstream in natives:
                 match = db.execute("""SELECT seq FROM obs WHERE fp = ? AND epoch BETWEEN ? AND ? AND via = 'proxy'
-                    AND keep = 1 AND status IS NULL AND consumed = 0 ORDER BY ABS(epoch - ?), epoch, digest, seq LIMIT 1""",
-                    (print_key, epoch - FINGERPRINT_WINDOW_SECONDS, epoch + FINGERPRINT_WINDOW_SECONDS, epoch)).fetchone()
+                    AND keep = 1 AND status IS NULL AND joined = 0 AND consumed = 0
+                    AND (? = 0 OR NOT EXISTS (SELECT 1 FROM ident_up WHERE wseq = obs.seq))
+                    ORDER BY ABS(epoch - ?), epoch, digest, seq LIMIT 1""",
+                    (print_key, epoch - FINGERPRINT_WINDOW_SECONDS, epoch + FINGERPRINT_WINDOW_SECONDS,
+                     has_upstream, epoch)).fetchone()
                 if match:
                     db.execute("UPDATE obs SET consumed = 1 WHERE seq = ?", match)
                     db.execute("UPDATE obs SET keep = 0 WHERE seq = ?", (seq,))
@@ -620,28 +661,30 @@ class AttemptIndex:
         db.commit()
 
     def kept(self):
-        """(seq, status, carry_account, carry_provider) of every kept row, in ledger order."""
-        return self._pages("SELECT seq, status, carry_account, carry_provider FROM obs WHERE keep = 1"
+        """(seq, status, carry_account, carry_provider, carry_ts) of every kept row, in ledger order."""
+        return self._pages("SELECT seq, status, carry_account, carry_provider, carry_ts FROM obs WHERE keep = 1"
                            " AND {after} ORDER BY seq LIMIT ?")
 
     def close(self):
         self.db.close()
 
 def _selected(rows, kept):
-    """Rows whose position is kept, with the exact join's account/provider carried over."""
+    """Rows whose position is kept, with the exact join's account/provider and the identity's time carried over."""
     wanted = next(kept, None)
     for seq, row in enumerate(rows):
         if wanted is None:
             return
         if seq != wanted[0]:
             continue
-        _, status, account, provider = wanted
+        _, status, account, provider, ts = wanted
         wanted = next(kept, None)
         carry = {}
         if account and not row.get("account"):
             carry["account"] = account
         if provider and not row.get("provider"):
             carry["provider"] = provider
+        if ts:
+            carry["ts"] = ts
         if status:
             carry["accounting_status"] = status
         yield dict(row, **carry) if carry else row
@@ -766,7 +809,9 @@ def rollup(defaults, models, days=30, projects=None):
                 if chosen:
                     add(periods[name]["unreconciled"], row, api, marginal, priced, tokens, estimated)
                     # A legacy copy that may duplicate one of several attempts (docs/usage-attempt-identity.md).
-                    periods[name]["unreconciled"]["legacy"] += row["accounting_status"] == UNRECONCILED_LEGACY
+                    if row["accounting_status"] == UNRECONCILED_LEGACY:
+                        periods[name]["unreconciled"]["legacy"] += 1
+                        periods[name]["unreconciled"]["legacy_tokens"] += tokens
             # The retained observations remain readable via rows_for; neither
             # trends nor ranked unique-usage totals combine them with proxy data.
             continue
@@ -825,10 +870,12 @@ def rollup(defaults, models, days=30, projects=None):
                   "reconciliation": {"status": "partial" if unresolved["requests"] else "incomplete_usage" if total["token_usage_unknown"] else "observations_only",
                       "confirmed_tokens": total["tokens"], "confirmed_requests": total["requests"],
                       "unreconciled_native_observations": unresolved["requests"] - unresolved["legacy"],
-                      "unreconciled_native_token_observations": unresolved["tokens"]}}
+                      "unreconciled_native_token_observations": unresolved["tokens"] - unresolved["legacy_tokens"]}}
         if unresolved["legacy"]:
-            # Present only when it applies, so existing payloads keep their shape.
+            # Present only when it applies, so existing payloads keep their shape. Legacy proxy
+            # copies are never native observations: their counts stay separate.
             result["reconciliation"]["unreconciled_legacy_observations"] = unresolved["legacy"]
+            result["reconciliation"]["unreconciled_legacy_token_observations"] = unresolved["legacy_tokens"]
         if name == "last_24h":
             result.update(period="rolling_24h", window_hours=ROLLING_WINDOW_HOURS,
                           period_start=stamp(window_start), period_end=stamp(now))
