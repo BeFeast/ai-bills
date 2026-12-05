@@ -12,7 +12,7 @@ import {
   waitForCdpStartup,
 } from './cdp-startup';
 import { parseCursorUsagePayload, parseKimiPlan, parseKimiUsagePayload, type AntigravityUsagePayload, type AnyUsagePayload, type ClaudeUsagePayload, type CodexUsagePayload, type CursorUsagePayload, type KimiUsagePayload, type MetaUsagePayload, type ProviderConfig, type ProviderUsage, type ProxyAuthEvidence, type XaiUsagePayload, usageUrl } from './usage';
-import { checkDue, compareReadings, proxyClaudeReading, recordCheck, webClaudeReading } from './quota-consistency';
+import { checkDue, compareReadings, proxyClaudeReading, proxyCodexReading, recordCheck, webClaudeReading, webCodexReading, type QuotaReading } from './quota-consistency';
 import { CLAUDE_LAST_KNOWN_MS, FRESH_MS } from './usage-evidence';
 import { quotaEntry } from './snapshot-keys';
 
@@ -90,11 +90,7 @@ export async function fetchUsageThroughCdp(account: ProviderConfig, options: Cdp
   let lease: BrowserLease | null = null;
   let held = false;
   try {
-    if (account.provider === 'codex') {
-      const proxyQuota = fetchCodexFromSnapshot(account, options.snapshot, options.accounts);
-      if (proxyQuota) return proxyQuota;
-      return await fetchCodexStatus(account, fetchedAt, sourceUrl);
-    }
+    if (account.provider === 'codex') return await fetchCodex(account, options);
     if (account.provider === 'claude') return await fetchClaude(account, options);
     if (account.provider === 'antigravity') return fetchAntigravityFromSnapshot(account, options.snapshot, options.accounts);
     if (account.provider === 'meta') return fetchMetaFromSnapshot(account, options.snapshot, options.accounts);
@@ -348,7 +344,8 @@ async function establishSession(account: ProviderConfig, endpoint: string, signa
     await startupSend('Runtime.enable', {}, session.sessionId);
     // Kimi moved its international site to kimi.ai (2026-09); the token lives in the page's localStorage there.
     // Claude only needs a same-origin document for its usage request; robots.txt loads without the app.
-    const navUrl = account.provider === 'kimi' ? 'https://www.kimi.ai/' : account.provider === 'claude' ? CLAUDE_WEB_PAGE : 'https://cursor.com';
+    // Codex likewise: chatgpt.com's robots.txt is a same-origin document for the session and usage requests.
+    const navUrl = account.provider === 'kimi' ? 'https://www.kimi.ai/' : account.provider === 'claude' ? CLAUDE_WEB_PAGE : account.provider === 'codex' ? CODEX_WEB_PAGE : 'https://cursor.com';
     await startupSend('Page.navigate', { url: navUrl }, session.sessionId);
     await waitForReady(session, budget);
     await waitForExecutionContext(session, budget);
@@ -689,8 +686,10 @@ function extractError(data: unknown) {
 const CLAUDE_SNAPSHOT_SOURCE = 'https://api.anthropic.com/api/oauth/usage (maestro collector, cliproxy OAuth token)';
 const CLAUDE_WEB_SOURCE = 'claude.ai usage (account browser)';
 const CLAUDE_WEB_PAGE = 'https://claude.ai/robots.txt';
+const CODEX_WEB_SOURCE = 'chatgpt.com usage (account browser)';
+const CODEX_WEB_PAGE = 'https://chatgpt.com/robots.txt';
 /** While the proxy's observation fails, the website is read at most this often. */
-const CLAUDE_WEB_FALLBACK_INTERVAL_MS = 5 * 60_000;
+const WEB_FALLBACK_INTERVAL_MS = 5 * 60_000;
 
 /** Claude usage comes from snapshot.json, fetched on the collector host by ai-bill-collect.sh with
  *  cliproxy-refreshed OAuth tokens. The browser/CDP transport died with the example-host
@@ -740,15 +739,35 @@ const webChecks = new Map<string, Promise<unknown>>();
 const age = (result: ProviderUsage, now: number) => now - (Date.parse(result.fetchedAt) || 0);
 const isDirect = (result: ProviderUsage) => result.source === undefined || result.source === 'direct';
 
+/** How one provider's proxy and website observations project onto the consistency checker. */
+type WebReadings = { proxy: (proxy: ProviderUsage, now: number) => QuotaReading; web: (web: ProviderUsage) => QuotaReading };
+type WebReader = (account: ProviderConfig, signal?: AbortSignal) => Promise<ProviderUsage>;
+
 /**
  * The proxy's observation (the collector snapshot) is the primary Claude source. With `claude_web_quota` the signed-in
  * claude.ai session is the second one: read when the primary has no current answer, and every CHECK_INTERVAL for the
  * consistency checker. Whichever usable observation is newest is shown; how the proxy failed and its credential state
  * stay attached, so a website number never hides a dead proxy credential.
  */
-export async function fetchClaude(account: ProviderConfig, options: CdpFetchOptions, readWeb = fetchClaudeWebUsage, now = Date.now()): Promise<ProviderUsage> {
+export async function fetchClaude(account: ProviderConfig, options: CdpFetchOptions, readWeb: WebReader = fetchClaudeWebUsage, now = Date.now()): Promise<ProviderUsage> {
   const proxy = fetchClaudeFromSnapshot(account, options.snapshot, options.accounts);
   if (!account.claude_web_quota) return proxy;
+  return withWebQuota(account, proxy, options, readWeb, { proxy: proxyClaudeReading, web: webClaudeReading }, now);
+}
+
+/**
+ * Codex: the proxy's observation (direct WHAM read with the proxy token, or its quota headers) is the primary source;
+ * without one the local CLI token is read as before. With `codex_web_quota` the signed-in chatgpt.com session is the
+ * second source, on the same terms as claude.ai for Claude.
+ */
+export async function fetchCodex(account: ProviderConfig, options: CdpFetchOptions, readWeb: WebReader = fetchCodexWebUsage, now = Date.now()): Promise<ProviderUsage> {
+  const proxy = fetchCodexFromSnapshot(account, options.snapshot, options.accounts);
+  if (!account.codex_web_quota) return proxy ?? await fetchCodexStatus(account, new Date(now).toISOString(), usageUrl(account));
+  const missing: ProviderUsage = { account, ok: false, error: 'No proxy quota observation for this account', fetchedAt: '', sourceUrl: 'proxy-collector:codex-quota' };
+  return withWebQuota(account, proxy ?? missing, options, readWeb, { proxy: proxyCodexReading, web: webCodexReading }, now);
+}
+
+async function withWebQuota(account: ProviderConfig, proxy: ProviderUsage, options: CdpFetchOptions, readWeb: WebReader, readings: WebReadings, now: number): Promise<ProviderUsage> {
   const scope = options.scope ?? null;
   const proxyCurrent = proxy.ok && isDirect(proxy) && age(proxy, now) <= FRESH_MS && !proxy.proxyAuth;
   const cached = webReads.get(account.key);
@@ -760,7 +779,7 @@ export async function fetchClaude(account: ProviderConfig, options: CdpFetchOpti
     const kept = read.ok || signedOut || !cached?.result.ok ? read : cached.result;
     webReads.set(account.key, { result: kept, at: now });
     // Fallback reads in between only feed the card; the checker counts one run per interval.
-    if (due) recordCheck(scope, account.key, account.provider, compareReadings(proxyClaudeReading(proxy, now), webClaudeReading(read)), now);
+    if (due) recordCheck(scope, account.key, account.provider, compareReadings(readings.proxy(proxy, now), readings.web(read)), now);
     return kept;
   };
   if (proxyCurrent) {
@@ -773,7 +792,7 @@ export async function fetchClaude(account: ProviderConfig, options: CdpFetchOpti
     return proxy;
   }
   let web = cached?.result;
-  if (due || !cached || now - cached.at >= CLAUDE_WEB_FALLBACK_INTERVAL_MS) web = await readWebNow();
+  if (due || !cached || now - cached.at >= WEB_FALLBACK_INTERVAL_MS) web = await readWebNow();
   if (!web?.ok || age(web, now) > CLAUDE_LAST_KNOWN_MS) return proxy;
   if (proxy.ok && age(proxy, now) <= age(web, now)) return proxy;
   const failure = proxy.ok ? proxy.direct : undefined;
@@ -817,6 +836,59 @@ async function evaluateClaudeFetch(session: CdpSession, path: string) {
     (async () => {
       if (location.origin !== 'https://claude.ai') return { ok: false, status: null, data: null };
       const response = await fetch(${JSON.stringify(path)}, { credentials: 'include', cache: 'no-store', redirect: 'error', headers: { accept: 'application/json' } });
+      let data = null;
+      try { data = response.ok ? await response.json() : null; } catch (_) {}
+      return { ok: response.ok, status: response.status, data };
+    })()
+  `);
+}
+
+/** chatgpt.com's own usage answer, read in a background tab of the account's profile that is closed afterwards. The page's
+ * session token stays in the page; only the usage numbers come back. A session of another account is not this account's. */
+export async function fetchCodexWebUsage(account: ProviderConfig, signal?: AbortSignal): Promise<ProviderUsage> {
+  const fetchedAt = new Date().toISOString();
+  const sourceUrl = CODEX_WEB_SOURCE;
+  let lease: BrowserLease | null = null;
+  let held = false;
+  try {
+    lease = await acquireBrowserLease(account.cdp_profile_id, 'quota');
+    held = hold(account.key);
+    const session = await getSession(account, signal);
+    throwIfCdpStartupCancelled(signal, cdpName(account));
+    const result = await evaluateCodexFetch(session);
+    const signedOut = result?.status === 401 || result?.status === 403;
+    const data = result?.ok ? result.data as CodexUsagePayload : undefined;
+    const seen = typeof data?.email === 'string' ? data.email.trim().toLowerCase() : '';
+    const otherAccount = Boolean(seen && account.email && seen !== account.email.trim().toLowerCase());
+    const valid = Boolean(data?.rate_limit && typeof data.rate_limit === 'object') && !otherAccount;
+    return { account, ok: valid, status: otherAccount ? undefined : result?.status, data: valid ? data : undefined,
+      error: valid ? undefined : otherAccount ? 'chatgpt.com is signed in as another account in the account browser'
+        : signedOut ? 'chatgpt.com is signed out in the account browser' : `chatgpt.com usage request failed (HTTP ${result?.status ?? 'unknown'})`,
+      fetchedAt, sourceUrl, source: 'web' };
+  } catch (error) {
+    return { account, ok: false, error: error instanceof Error ? error.message : String(error), fetchedAt, sourceUrl, source: 'web' };
+  } finally {
+    if (held) await unhold(account.key);
+    await releaseBrowserLease(lease);
+  }
+}
+
+/** Same-origin requests with the page's own session: the session endpoint yields the bearer the usage endpoint needs.
+ * A session without a token is signed out (401); a failed session request is unknown, not signed out. */
+async function evaluateCodexFetch(session: CdpSession) {
+  return evaluateInPage(session, `
+    (async () => {
+      if (location.origin !== 'https://chatgpt.com') return { ok: false, status: null, data: null };
+      const init = { credentials: 'include', cache: 'no-store', redirect: 'error' };
+      const auth = await fetch('/api/auth/session', { ...init, headers: { accept: 'application/json' } });
+      if (!auth.ok) return { ok: false, status: null, data: null };
+      let body = null;
+      try { body = await auth.json(); } catch (_) {}
+      const token = body && typeof body.accessToken === 'string' ? body.accessToken : '';
+      if (!token) return { ok: false, status: 401, data: null };
+      const headers = { accept: 'application/json', authorization: 'Bearer ' + token };
+      if (body.account && typeof body.account.id === 'string' && body.account.id) headers['chatgpt-account-id'] = body.account.id;
+      const response = await fetch('/backend-api/wham/usage', { ...init, headers });
       let data = null;
       try { data = response.ok ? await response.json() : null; } catch (_) {}
       return { ok: response.ok, status: response.status, data };

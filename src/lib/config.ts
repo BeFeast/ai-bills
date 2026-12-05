@@ -30,6 +30,9 @@ export type AccountConfig = {
   /** Claude only: also read quota from the signed-in claude.ai session in the `cdp_http` profile, as the fallback
    * when the proxy's observation fails and as the second source of the consistency checker. Needs `claude_org_id`. */
   claude_web_quota?: boolean;
+  /** Codex only: also read quota from the signed-in chatgpt.com session in the `cdp_http` profile (`cdp_profile_id`), as
+   * the fallback when the proxy's observation fails and as the second source of the consistency checker. */
+  codex_web_quota?: boolean;
   codex_home?: string;
   manage_url?: string;
   quota_snapshot_key?: string;

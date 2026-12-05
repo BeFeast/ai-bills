@@ -330,6 +330,8 @@ export const isPendingObservation = (result: ProviderUsage) => !result.ok && res
 /** Where an observation came from when the direct quota request did not succeed: the collector's two
  * fallbacks, or the signed-in website read through the account's own browser profile (Claude). */
 export type UsageFallbackSource = 'proxy_headers' | 'retained' | 'web';
+/** The website a `web` observation was read from. */
+export const webQuotaHost = (provider: string): string => provider === 'codex' ? 'chatgpt.com' : 'claude.ai';
 
 /** The proxy's OAuth credential for the account needs an interactive re-login. Evidence is the proxy's own
  * auth-file status or a definite 401/403 to the direct request, never a 429 or a missing browser tab. */

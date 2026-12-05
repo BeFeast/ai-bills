@@ -1,9 +1,9 @@
-import { claudeWindows, type ClaudeUsagePayload, type ProviderUsage } from './usage';
+import { claudeWindows, codexWindowDurationLabel, type ClaudeUsagePayload, type CodexUsagePayload, type ProviderUsage } from './usage';
 
 /**
  * Cross-checks two independent quota observations of one account and remembers the verdicts per
  * tenant and account. The framework is provider-agnostic: a provider contributes a `QuotaReading`
- * projection of its payload; only Claude has a second source today.
+ * projection of its payload. Claude (claude.ai) and Codex (chatgpt.com) have a second source.
  *
  * One differing run is not a finding (the two sources are read minutes apart and a session window
  * moves quickly), so an account is flagged only after FLAG_AFTER consecutive mismatching runs.
@@ -42,13 +42,19 @@ export function claudeReading(data: ClaudeUsagePayload | undefined, observedSinc
   return { state: accountWide.some((window) => window.usedPercent >= 100) ? 'exhausted' : 'available', used };
 }
 
+/** Whether a proxy observation is recent enough and the provider's own answer (direct, or quota headers of the
+ * account's own traffic) to be compared; a retained number is an older observation, not current evidence. */
+function proxyCurrent(proxy: ProviderUsage, now: number): boolean {
+  const observed = Date.parse(proxy.fetchedAt);
+  const derived = proxy.source === undefined || proxy.source === 'direct' || proxy.source === 'proxy_headers';
+  return proxy.ok && derived && Number.isFinite(observed) && now - observed <= PROXY_MAX_AGE_MS;
+}
+
 /** What the proxy knows about the account: its credential state first, then a recent direct or header observation.
  * Windows older than PROXY_MAX_AGE_MS (a Fable allowance a header fallback carried from hours ago) are not compared. */
 export function proxyClaudeReading(proxy: ProviderUsage, now: number): QuotaReading {
   if (proxy.proxyAuth?.state === 'expired') return { state: 'sign_in', used: {} };
-  const observed = Date.parse(proxy.fetchedAt);
-  const derived = proxy.source === undefined || proxy.source === 'direct' || proxy.source === 'proxy_headers';
-  if (!proxy.ok || !derived || !Number.isFinite(observed) || now - observed > PROXY_MAX_AGE_MS) return { state: 'unknown', used: {} };
+  if (!proxyCurrent(proxy, now)) return { state: 'unknown', used: {} };
   return claudeReading(proxy.data as ClaudeUsagePayload | undefined, now - PROXY_MAX_AGE_MS);
 }
 
@@ -56,6 +62,40 @@ export function proxyClaudeReading(proxy: ProviderUsage, now: number): QuotaRead
 export function webClaudeReading(web: ProviderUsage): QuotaReading {
   if (!web.ok) return { state: web.status === 401 || web.status === 403 ? 'sign_in' : 'unknown', used: {} };
   return claudeReading(web.data as ClaudeUsagePayload | undefined);
+}
+
+/** The primary and secondary Codex windows, labelled by their length ("5h usage", "Weekly usage"): windows of different
+ * lengths are different quotas and never share a label, so they are never compared. Exhausted means a window is used up;
+ * `allowed` / `limit_reached` are left out because a used-up account with credits still answers (see codex-credits). */
+export function codexReading(data: CodexUsagePayload | undefined): QuotaReading {
+  const used: Record<string, number> = {};
+  let exhausted = false;
+  for (const window of [data?.rate_limit?.primary_window, data?.rate_limit?.secondary_window]) {
+    if (!window || typeof window.used_percent !== 'number' || !Number.isFinite(window.used_percent) || !(window.limit_window_seconds > 0)) continue;
+    const label = codexWindowDurationLabel(window);
+    if (label in used) continue;
+    used[label] = window.used_percent;
+    exhausted ||= window.used_percent >= 100;
+  }
+  if (!Object.keys(used).length) return { state: 'unknown', used };
+  return { state: exhausted ? 'exhausted' : 'available', used };
+}
+
+/** The proxy's recent direct or header observation of a Codex account. */
+export function proxyCodexReading(proxy: ProviderUsage, now: number): QuotaReading {
+  if (!proxyCurrent(proxy, now)) return { state: 'unknown', used: {} };
+  return codexReading(proxy.data as CodexUsagePayload | undefined);
+}
+
+/** chatgpt.com's own answer: signed out (401/403), or its windows. A session signed in as another account than the
+ * configured one is no evidence about this account. */
+export function webCodexReading(web: ProviderUsage): QuotaReading {
+  if (!web.ok) return { state: web.status === 401 || web.status === 403 ? 'sign_in' : 'unknown', used: {} };
+  const data = web.data as CodexUsagePayload | undefined;
+  const seen = typeof data?.email === 'string' ? data.email.trim().toLowerCase() : '';
+  const expected = (web.account.email ?? '').trim().toLowerCase();
+  if (seen && expected && seen !== expected) return { state: 'unknown', used: {} };
+  return codexReading(data);
 }
 
 export function compareReadings(proxy: QuotaReading, second: QuotaReading): CheckResult {

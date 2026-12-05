@@ -100,6 +100,16 @@ observation fails (at most every 5 minutes) and the second source of the
 consistency checker (every 30 minutes). The card names the source; a dead proxy
 credential stays visible beside website numbers. Without the flag nothing changes.
 
+### Codex quota from the signed-in website
+
+`codex_web_quota = true` on a Codex `[[accounts]]` entry (with `cdp_http` and
+`cdp_profile_id` of the account's resident profile) does the same for Codex: a
+background tab on `chatgpt.com` asks the page's own session endpoint for its token
+and reads `wham/usage` with it; the token stays in the page and only the usage
+numbers come back. A session signed in as another e-mail than the account's is
+ignored. The checker compares the primary and secondary windows by their length
+(a 5 h window is never compared with a weekly one). Without the flag nothing changes.
+
 ### Reconnect proxy
 
 `[proxy_management]` (`base_url`, `management_key`, optional `client_key`, both

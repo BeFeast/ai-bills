@@ -2,7 +2,7 @@
 
 import type { ReactNode } from 'react';
 import type { HeroActivity, HeroFallback, HeroWindow, LimitsHero as LimitsHeroData, LimitsHeroCard } from '@/lib/limits-hero';
-import type { ProxyAuthEvidence } from '@/lib/usage';
+import { webQuotaHost, type ProxyAuthEvidence } from '@/lib/usage';
 import type { ProductSubscription } from '@/lib/overview';
 import { countdown, fmtDate, fmtMoney, refillLabel } from './format';
 import { ProviderIcon } from './ProviderIcon';
@@ -36,10 +36,11 @@ function activityText(activity: HeroActivity | null, recencyKnown: boolean, now:
   return `${parts.join(' · ')} · 24h${last}`;
 }
 const stateLabel: Record<'error' | 'stale' | 'unknown', string> = { error: 'Source error', stale: 'Stale observation', unknown: 'Quota unknown' };
-const fallbackSource: Record<HeroFallback['kind'], string> = { proxy_headers: "quota read by the proxy from the account's own traffic", retained: 'last successful observation', web: 'signed-in claude.ai session' };
+const fallbackSource = (kind: HeroFallback['kind'], provider: string): string => kind === 'web' ? `signed-in ${webQuotaHost(provider)} session`
+  : kind === 'proxy_headers' ? "quota read by the proxy from the account's own traffic" : 'last successful observation';
 /** Our own direct check failing does not change the number on the card (it comes from the fallback), so it is a tooltip, not a badge. */
-function fallbackNote(fallback: HeroFallback): string {
-  return `${fallback.status === 429 ? 'Check rate-limited' : 'Check failed'}: ${fallback.error}. Showing the ${fallbackSource[fallback.kind]}.`;
+function fallbackNote(fallback: HeroFallback, provider: string): string {
+  return `${fallback.status === 429 ? 'Check rate-limited' : 'Check failed'}: ${fallback.error}. Showing the ${fallbackSource(fallback.kind, provider)}.`;
 }
 /** Only a proxy re-login fixes this; the account browser is a separate website login. */
 function ProxyAuthPill({ proxyAuth }: { proxyAuth: ProxyAuthEvidence }) {
@@ -75,7 +76,7 @@ function HeroCard({ card, now, recencyKnown, subscriptions, notes = [] }: { card
     </article>;
   }
   const others = card.windows.filter((window) => window !== card.limiting);
-  const tooltip = [...(card.fallback ? [fallbackNote(card.fallback)] : []), ...notes].join('\n') || undefined;
+  const tooltip = [...(card.fallback ? [fallbackNote(card.fallback, card.account.provider)] : []), ...notes].join('\n') || undefined;
   const drain = card.creditDrain;
   const badge = drain ? <Pill tone={spendingCredits(drain) ? 'bad' : 'warn'} title={creditDrainSentence(drain)}>Paying from credits</Pill>
     : card.limiting.exhausted ? <Pill tone="bad">Limit reached</Pill> : card.tone === 'warn' ? <Pill tone="warn">Running low</Pill> : null;
@@ -95,7 +96,7 @@ function HeroCard({ card, now, recencyKnown, subscriptions, notes = [] }: { card
       </li>)}</ul> : null}
       {drain ? <span className="t-small hero-card__note">{creditDrainSummary(drain)}</span> : null}
     </div>
-    <div className="hero-card__foot"><span className="t-small">{activityText(card.activity, recencyKnown, now)}{card.fallback ? ` · ${fallbackSource[card.fallback.kind]}` : ''}{card.fallback || card.lastKnown ? ` · observed ${fmtDate(card.observedAt, TZ)}` : ''}{card.proxyAuth ? ' · Proxy OAuth expired — re-login proxy' : ''}</span>{access}</div>
+    <div className="hero-card__foot"><span className="t-small">{activityText(card.activity, recencyKnown, now)}{card.fallback ? ` · ${fallbackSource(card.fallback.kind, card.account.provider)}` : ''}{card.fallback || card.lastKnown ? ` · observed ${fmtDate(card.observedAt, TZ)}` : ''}{card.proxyAuth ? ' · Proxy OAuth expired — re-login proxy' : ''}</span>{access}</div>
   </article>;
 }
 
