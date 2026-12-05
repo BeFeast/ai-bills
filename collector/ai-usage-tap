@@ -115,7 +115,9 @@ def _masked_text(text):
         return _fingerprint(text.strip())
     # A key hidden by percent-encoding or split across lines is only visible once the
     # text is decoded and joined; if that form reveals one, the whole label is masked.
-    joined = urllib.parse.unquote(text).replace("\r", "").replace("\n", "")
+    # Line breaks are joined together with the indentation around them (a folded
+    # header or a wrapped log line continues on an indented line).
+    joined = re.sub(r"[ \t]*\r?\n[ \t]*", "", urllib.parse.unquote(text))
     if joined != text and (key_shaped(joined) or scrub_secrets(joined) != joined):
         return _fingerprint(text.strip())
     return scrub_secrets(text)
