@@ -45,14 +45,14 @@ read-only WHAM request with the proxy-owned access token and account header. It
 never refreshes tokens. Each account has its opaque registry ID; an email lookup
 is added only when unique. Failures retain their observation time and HTTP status.
 
-`ai-claude-quotas` and `ai-codex-quotas` retry a rejected (HTTP 5xx, and 429 for Codex) or failed direct
+`ai-claude-quotas` and `ai-codex-quotas` retry a rejected (HTTP 5xx) or failed direct
 request twice with jittered delays. When the direct request still fails, the entry falls
 back to the newer of two honest alternatives and says so in `source`: `proxy_headers`,
 the quota the proxy read from response headers of the account's own traffic (passed by
 the wrapper through `AI_BILLS_PROXY_QUOTA_FILE`, no extra provider request), or
 `retained`, the last successful observation from the previous snapshot
-(`AI_BILLS_PREVIOUS_SNAPSHOT`, the collector's own copy of what it last delivered), kept for at most six hours
-(Claude: five hours, one session window, which also bounds the age of proxy header quota and carried per-model limits). A fallback entry keeps `ok`
+(`AI_BILLS_PREVIOUS_SNAPSHOT`, the collector's own copy of what it last delivered), kept for at most five hours
+(one session window), which also bounds the age of proxy header quota (and, for Claude, carried per-model limits). A fallback entry keeps `ok`
 and `data` with the fallback's own `fetched_at`, has `status: null`, and records how the
 direct request ended under `direct` (`status`, `error`, `attempted_at`). The dashboard
 shows the number with the fallback's observation time and names the failed check
@@ -61,10 +61,12 @@ failures fall back: a definite rejection such as HTTP 401 or 403 means the crede
 the problem and the entry stays `ok: false` with the direct status and error, as it does
 when no alternative exists.
 
-Claude never retries a 429 in the same run. The entry records `direct.retry_after_until`
+Claude and Codex never retry a 429 in the same run. The entry records `direct.retry_after_until`
 (from `Retry-After`, seconds or HTTP date, default 15 minutes, capped at five hours), and
 later runs send no direct request until then: the entry is a failed 429 observation ("next
-attempt after HH:MM UTC") that keeps the deadline and still falls back as above. The wrapper
+attempt after HH:MM UTC") that keeps the deadline and still falls back as above. The deadline
+is stamped with a fingerprint of the refused token (`direct.token_fp`), so a re-issued credential
+reads directly at once. For Claude the wrapper
 also passes each auth file's `status`, `status_message` (300 chars) and `unavailable` (also
 in `proxy_auths`); when the proxy holds the credential in error (or unavailable) with a message
 that reads like a dead refresh token (`invalid_grant`, `authentication_error`, `re-authenticate`,

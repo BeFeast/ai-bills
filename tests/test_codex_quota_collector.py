@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+from datetime import datetime, timedelta, timezone
 import unittest
 from urllib.error import HTTPError
 
@@ -99,6 +100,100 @@ class CodexStableKeyTests(unittest.TestCase):
             (Path(directory) / 'codex-c0ffee42-a@example.invalid-pro.json').write_text(json.dumps({'type': 'codex', 'email': 'a@example.invalid', 'access_token': 't', 'account_id': 'acct'}))
             result = module.collect(directory, lambda req, timeout: io.BytesIO(b'{"rate_limit":{"allowed":true}}'), sleep=lambda _: None)
         self.assertIs(result[stable], result['a@example.invalid'])
+
+
+class CodexRateLimitTests(unittest.TestCase):
+    """#96: the same Retry-After handling and 5 h cap as the Claude collector (#95)."""
+    NOW = datetime(2026, 9, 21, 8, 35, tzinfo=timezone.utc)
+    USAGE = {'rate_limit': {'primary_window': {'used_percent': 12, 'limit_window_seconds': 18000, 'reset_at': 1790000000}}}
+
+    def write(self, directory, token='synthetic', name='codex-a.json'):
+        (Path(directory) / name).write_text(json.dumps({'type': 'codex', 'access_token': token, 'account_id': 'acct', 'email': 'a@example.invalid'}))
+        return hashlib.sha256(('oauth:' + name).encode()).hexdigest()[:24]
+
+    def rejecting(self, codes, headers=None):
+        calls = []
+        def request(req, timeout):
+            if not req.full_url.endswith('/usage'):
+                raise HTTPError(req.full_url, 404, 'x', {}, None)
+            calls.append(req.full_url)
+            code = codes[min(len(calls), len(codes)) - 1]
+            if code == 200:
+                return io.BytesIO(json.dumps(self.USAGE).encode())
+            raise HTTPError(req.full_url, code, 'x', headers or {}, None)
+        return request, calls
+
+    def collect(self, request, now=None, previous=None, proxy_quota=None, token='synthetic', slept=None):
+        with tempfile.TemporaryDirectory() as directory:
+            identity = self.write(directory, token)
+            result = module.collect(directory, request, previous=previous, proxy_quota=proxy_quota,
+                                    sleep=(slept.append if slept is not None else (lambda _: None)), now=now or self.NOW)
+        return result[identity], identity
+
+    def test_rate_limit_is_not_retried_and_the_next_runs_wait_for_retry_after(self):
+        slept = []
+        request, calls = self.rejecting([429, 200], headers={'Retry-After': '120'})
+        entry, identity = self.collect(request, slept=slept)
+        self.assertEqual((len(calls), slept, entry['ok'], entry['status']), (1, [], False, 429))
+        self.assertEqual(entry['direct']['retry_after_until'], (self.NOW + timedelta(seconds=120)).isoformat())
+        self.assertEqual(entry['direct']['token_fp'], module.token_fingerprint('synthetic'))
+        # Inside the deadline the next run sends nothing and says when it will try again.
+        request, calls = self.rejecting([200])
+        later = self.NOW + timedelta(seconds=60)
+        entry2, _ = self.collect(request, now=later, previous={identity: entry})
+        self.assertEqual((len(calls), entry2['ok'], entry2['status']), (0, False, 429))
+        self.assertEqual(entry2['error'], 'Rate limited by the provider; next attempt after 08:37 UTC')
+        self.assertEqual(entry2['direct']['retry_after_until'], entry['direct']['retry_after_until'])
+        # After the deadline the direct request runs again.
+        entry3, _ = self.collect(request, now=self.NOW + timedelta(seconds=121), previous={identity: entry2})
+        self.assertEqual((len(calls), entry3['ok'], entry3['source']), (1, True, 'direct'))
+
+    def test_retry_after_forms_default_and_cap(self):
+        request, _ = self.rejecting([429])
+        self.assertEqual(self.collect(request)[0]['direct']['retry_after_until'], (self.NOW + timedelta(minutes=15)).isoformat())
+        request, _ = self.rejecting([429], headers={'retry-after': 'Mon, 21 Sep 2026 08:45:00 GMT'})
+        self.assertEqual(self.collect(request)[0]['direct']['retry_after_until'], '2026-09-21T08:45:00+00:00')
+        request, _ = self.rejecting([429], headers={'Retry-After': '999999'})
+        self.assertEqual(self.collect(request)[0]['direct']['retry_after_until'], (self.NOW + timedelta(hours=5)).isoformat())
+
+    def test_server_errors_are_still_retried(self):
+        slept = []
+        request, calls = self.rejecting([503, 200])
+        entry, _ = self.collect(request, slept=slept)
+        self.assertEqual((len(calls), len(slept), entry['ok'], entry['source']), (2, 1, True, 'direct'))
+
+    def test_a_backoff_belongs_to_the_refused_token(self):
+        request, _ = self.rejecting([429], headers={'Retry-After': '600'})
+        entry, identity = self.collect(request)
+        request, calls = self.rejecting([200])
+        fresh, _ = self.collect(request, now=self.NOW + timedelta(minutes=1), previous={identity: entry}, token='re-issued')
+        self.assertEqual((len(calls), fresh['ok'], fresh['source']), (1, True, 'direct'))
+
+    def test_a_rate_limited_run_falls_back_to_recent_numbers_with_its_deadline(self):
+        request, _ = self.rejecting([429], headers={'Retry-After': '600'})
+        prior = {'ok': True, 'status': 200, 'source': 'direct', 'fetched_at': (self.NOW - timedelta(minutes=20)).isoformat(), 'data': self.USAGE}
+        identity = hashlib.sha256(b'oauth:codex-a.json').hexdigest()[:24]
+        entry, _ = self.collect(request, previous={identity: prior})
+        self.assertEqual((entry['ok'], entry['source'], entry['direct']['status']), (True, 'retained', 429))
+        self.assertEqual(entry['direct']['retry_after_until'], (self.NOW + timedelta(minutes=10)).isoformat())
+        # The next run, still inside the deadline, keeps the deadline and the fallback number.
+        request, calls = self.rejecting([200])
+        entry2, _ = self.collect(request, now=self.NOW + timedelta(minutes=5), previous={identity: entry})
+        self.assertEqual((len(calls), entry2['ok'], entry2['source'], entry2['direct']['retry_after_until']), (0, True, 'retained', entry['direct']['retry_after_until']))
+
+    def test_header_and_retained_fallbacks_expire_after_five_hours(self):
+        request, _ = self.rejecting([503])
+        signals = {'x-codex-primary-used-percent': '30', 'x-codex-primary-window-minutes': '300', 'x-codex-primary-reset-at': '1790000000'}
+        old = (self.NOW - timedelta(hours=5, minutes=1)).isoformat()
+        recent = (self.NOW - timedelta(hours=4, minutes=59)).isoformat()
+        with tempfile.TemporaryDirectory() as directory:
+            identity = self.write(directory)
+        prior = lambda when: {identity: {'ok': True, 'fetched_at': when, 'data': self.USAGE, 'source': 'direct'}}
+        headers = lambda when: {'a@example.invalid': {'observed_at': when, 'signals': signals}}
+        self.assertFalse(self.collect(request, previous=prior(old))[0]['ok'])
+        self.assertFalse(self.collect(request, proxy_quota=headers(old))[0]['ok'])
+        self.assertEqual(self.collect(request, previous=prior(recent))[0]['source'], 'retained')
+        self.assertEqual(self.collect(request, proxy_quota=headers(recent))[0]['source'], 'proxy_headers')
 
 
 if __name__ == '__main__':
