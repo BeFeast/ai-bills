@@ -21,6 +21,18 @@ describe('consistency checker', () => {
     expect(claudeReading({}).state).toBe('unknown');
   });
 
+  it('never reads a model-scoped window at 100% as account exhaustion (Claude #95 regression)', () => {
+    // Fable at 100% on one side and 96% on the other, with session and weekly agreeing on both sides: this is a
+    // 4 pp difference well within tolerance, not account-wide exhaustion, so it must stay consistent even after
+    // a second consecutive check.
+    const fable = (percent: number) => ({ kind: 'weekly_scoped' as const, percent, scope: { model: { display_name: 'Fable' } } });
+    const payload = (percent: number) => ({ five_hour: { utilization: 10 }, seven_day: { utilization: 40 }, limits: [fable(percent)] });
+    const result = compareReadings(claudeReading(payload(100)), claudeReading(payload(96)));
+    expect(result).toMatchObject({ verdict: 'consistent' });
+    recordCheck(null, 'claude-work', 'claude', result, now);
+    expect(recordCheck(null, 'claude-work', 'claude', result, now + 30 * 60_000)).toMatchObject({ verdict: 'consistent', streak: 0, flagged: false });
+  });
+
   it('flags more than 10 pp only on the second consecutive run', () => {
     const first = recordCheck(null, 'claude-work', 'claude', compareReadings(reading(40), reading(55)), now);
     expect(first).toMatchObject({ verdict: 'mismatch', streak: 1, flagged: false, maxDeltaPp: 15, reason: 'Weekly all models differs by 15 pp' });

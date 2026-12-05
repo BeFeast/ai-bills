@@ -50,6 +50,7 @@ import {
   type MetaUsagePayload,
   type ProviderUsage,
   type UsageFallbackSource,
+  webQuotaHost,
   type XaiUsagePayload,
   quotaTone,
 } from '@/lib/usage';
@@ -165,8 +166,9 @@ function KvCard({ title, rows }: { title: string; rows: KvRows }) {
   return <div className="bf-card acct-kv-card"><h3 className="t-h3">{title}</h3><KvStrip rows={rows} flat /></div>;
 }
 
-const fallbackSource: Record<UsageFallbackSource, string> = { proxy_headers: "quota read by the proxy from the account's own traffic", retained: 'the last successful observation', web: 'the signed-in claude.ai session (account browser)' };
-const sourceLabel: Record<UsageFallbackSource, string> = { proxy_headers: 'proxy headers', retained: 'last success', web: 'claude.ai' };
+const fallbackSource = (kind: UsageFallbackSource, provider: string): string => kind === 'web' ? `the signed-in ${webQuotaHost(provider)} session (account browser)`
+  : kind === 'proxy_headers' ? "quota read by the proxy from the account's own traffic" : 'the last successful observation';
+const sourceLabel = (kind: UsageFallbackSource, provider: string): string => kind === 'web' ? webQuotaHost(provider) : kind === 'proxy_headers' ? 'proxy headers' : 'last success';
 
 /** The proxy credential is dead: only a proxy re-login fixes it; the website sign-in is a separate login. */
 function ProxyAuthNotice({ result }: { result: ProviderUsage }) {
@@ -177,7 +179,7 @@ function ProxyAuthNotice({ result }: { result: ProviderUsage }) {
 
 /** Last known numbers: when they were seen, which source they came from and why nothing newer exists. */
 function LastKnownNotice({ result, tz }: { result: ProviderUsage; tz: string }) {
-  const source = result.source && result.source !== 'direct' ? sourceLabel[result.source] : 'proxy';
+  const source = result.source && result.source !== 'direct' ? sourceLabel(result.source, result.account.provider) : 'proxy';
   return <Notice tone="warn">Last known quota · observed {fmtDate(result.fetchedAt, tz)} · source: {source} · refresh failed: {result.direct?.error ?? 'no newer observation'}</Notice>;
 }
 
@@ -185,7 +187,7 @@ function Meta({ result, tz, prefix }: { result: ProviderUsage; tz: string; prefi
   const fallback = result.source === 'proxy_headers' || result.source === 'retained' || result.source === 'web' ? result.source : null;
   // A fallback has no HTTP answer of its own: show how the direct request ended instead of "n/a".
   const status = fallback ? `${result.direct?.status ?? 'n/a'} (direct request)` : `${result.status ?? 'n/a'}`;
-  return <>{prefix}HTTP {status} · {fallback ? 'observed' : 'fetched'} {fmtDate(result.fetchedAt, tz)}{fallback ? ` · ${result.direct?.error ?? 'The direct quota request failed'}; showing ${fallbackSource[fallback]}` : ''}</>;
+  return <>{prefix}HTTP {status} · {fallback ? 'observed' : 'fetched'} {fmtDate(result.fetchedAt, tz)}{fallback ? ` · ${result.direct?.error ?? 'The direct quota request failed'}; showing ${fallbackSource(fallback, result.account.provider)}` : ''}</>;
 }
 
 /** The last known limiting window of a stale observation, so the card keeps a number with its age instead of only "Unknown". */

@@ -330,6 +330,8 @@ export const isPendingObservation = (result: ProviderUsage) => !result.ok && res
 /** Where an observation came from when the direct quota request did not succeed: the collector's two
  * fallbacks, or the signed-in website read through the account's own browser profile (Claude). */
 export type UsageFallbackSource = 'proxy_headers' | 'retained' | 'web';
+/** The website a `web` observation was read from. */
+export const webQuotaHost = (provider: string): string => provider === 'codex' ? 'chatgpt.com' : 'claude.ai';
 
 /** The proxy's OAuth credential for the account needs an interactive re-login. Evidence is the proxy's own
  * auth-file status or a definite 401/403 to the direct request, never a 429 or a missing browser tab. */
@@ -352,6 +354,12 @@ export type ProviderUsage = {
   /** Codex only: the used-up account still answers and charges its credits; the burn rate comes from earlier stored observations. */
   creditDrain?: CreditDrain;
   activeSessions?: boolean;
+  /** Set when this observation itself is not usable: the collector's own record of when the credential last had a
+   * usable quota (from a definite rejection, e.g. 401, that declined to show a possibly-stale number). */
+  lastUsableAt?: string | null;
+  /** Codex web read only: a *different* account's session was signed in, not this one. Like a sign-out, this is
+   * never evidence this account's quota and must never be hidden behind an older cached web reading. */
+  identityMismatch?: boolean;
 };
 
 export function usageUrl(account: ProviderConfig): string {

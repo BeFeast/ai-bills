@@ -13,7 +13,7 @@ import { codexUsedUp, compactCredits, spendingCredits } from './codex-credits';
 /**
  * Guards against a quota display that silently stops telling the truth, or money spent that need not be. Each one
  * is a plain up/down with a message, so an external push monitor can relay it and deduplicate transitions:
- * - stale: an account had no usable quota observation from any source for longer than one Claude session window;
+ * - stale: a Claude or Codex account had no usable quota observation from any source for longer than 5 h (one session window);
  * - consistency: the proxy and the website disagreed on consecutive cross-checks (see quota-consistency);
  * - probe: the collector's daily synthetic call found a catalogued model that cannot be called. Quota is account
  *   state, not a model fault: when every account is out of quota the probe sends nothing (`pool: exhausted`) and the
@@ -65,15 +65,53 @@ const text = (value: unknown): string | null => typeof value === 'string' && val
 const time = (value: string | null | undefined) => { const parsed = Date.parse(value ?? ''); return Number.isFinite(parsed) ? parsed : null; };
 const clock = (value: string | null) => value ? new Date(value).toISOString().slice(11, 16) + ' UTC' : 'never';
 
+/** Providers whose quota has a 5 h window and a proxy observation with a 5 h fallback cap. */
+const STALE_WATCHED: readonly string[] = ['claude', 'codex'];
+/** The collector's own marker for a credential an operator turned off on purpose (see ai-model-probe's identical
+ * check); it was never queried and must never read as a quota outage. */
+const DISABLED_ERROR_PREFIX = 'Proxy account is disabled';
+
+/** A Codex window is usable only with a numeric used_percent and a positive window length; `{}` (the header shape
+ * when the provider reports no such window) is a dict but carries no number to judge anything by. */
+function usableCodexWindow(window: unknown): boolean {
+  const w = row(window);
+  return typeof w.used_percent === 'number' && Number.isFinite(w.used_percent) && typeof w.limit_window_seconds === 'number' && w.limit_window_seconds > 0;
+}
+
+/** Whether a result actually carries a quota window, not just an `ok` flag: an empty `rate_limit` (WHAM answering
+ * with no primary or secondary window, or with a window object that has no usable numbers) or a Claude payload
+ * with no window at all is no more usable than a failure. */
+function hasUsableQuota(result: ProviderUsage): boolean {
+  if (!result.ok || !result.data) return false;
+  const data = row(result.data);
+  if (result.account.provider === 'codex') { const rateLimit = row(data.rate_limit); return usableCodexWindow(rateLimit.primary_window) || usableCodexWindow(rateLimit.secondary_window); }
+  if (result.account.provider === 'claude') return Boolean(data.five_hour || data.seven_day || (Array.isArray(data.limits) && data.limits.length));
+  return true;
+}
+
+/** The collector's disabled marker, wherever it landed: on the result itself (no fallback was available) or under
+ * `direct` (a retained reading was shown, but the credential was never queried this run). */
+function isDisabledAccount(result: ProviderUsage): boolean {
+  return (result.error ?? '').startsWith(DISABLED_ERROR_PREFIX) || (result.direct?.error ?? '').startsWith(DISABLED_ERROR_PREFIX);
+}
+
+/** The time of the newest quota this account is known to have had, whether or not the current observation is
+ * itself usable: a definite rejection (e.g. 401) that could not fall back to a number still carries forward
+ * when the credential last answered, so one bad minute does not read as 5 h of silence. */
+function usableObservedAt(result: ProviderUsage): number | null {
+  if (hasUsableQuota(result)) return time(result.fetchedAt);
+  return time(result.lastUsableAt ?? null);
+}
+
 function staleGuard(accounts: ProviderUsage[], now: number): { guard: Guard; stale: GuardsReport['stale'] } {
-  const claude = accounts.filter((result) => result.account.provider === 'claude' && !isPendingObservation(result));
-  const stale = claude.filter((result) => {
-    const observed = time(result.fetchedAt);
-    return !result.ok || observed === null || now - observed > CLAUDE_LAST_KNOWN_MS;
-  }).map((result) => ({ accountKey: result.account.key, label: result.account.label, lastObservedAt: result.ok ? result.fetchedAt || null : null }));
+  const watched = accounts.filter((result) => STALE_WATCHED.includes(result.account.provider) && !isPendingObservation(result) && !isDisabledAccount(result));
+  const stale = watched.filter((result) => {
+    const observed = usableObservedAt(result);
+    return observed === null || now - observed > CLAUDE_LAST_KNOWN_MS;
+  }).map((result) => ({ accountKey: result.account.key, label: result.account.label, lastObservedAt: result.ok ? result.fetchedAt || null : (result.lastUsableAt ?? null) }));
   const message = stale.length
     ? `No usable quota for more than 5 h: ${stale.map((entry) => `${entry.accountKey} (last ${clock(entry.lastObservedAt)})`).join(', ')}`
-    : claude.length ? `All ${claude.length} Claude account${claude.length === 1 ? '' : 's'} observed within 5 h` : 'No Claude account configured';
+    : watched.length ? `All ${watched.length} Claude/Codex account${watched.length === 1 ? '' : 's'} observed within 5 h` : 'No Claude or Codex account configured';
   return { guard: { status: stale.length ? 'down' : 'up', message, lastRunAt: new Date(now).toISOString() }, stale };
 }
 
@@ -162,7 +200,7 @@ export function mappingCheck(config: Pick<AppConfig, 'accounts' | 'account_brows
     if (keys.has(account.quota_snapshot_key)) continue;
     // Say what the card does, by the card's own rule.
     const fallback = quotaEntry(bucket as Record<string, unknown>, account, accounts).viaEmailFallback;
-    const meanwhile = fallback ? 'the card uses the e-mail key meanwhile' : account.provider === 'claude' && account.claude_web_quota ? 'the card shows only the website reading' : 'the card has no proxy observation';
+    const meanwhile = fallback ? 'the card uses the e-mail key meanwhile' : (account.provider === 'claude' && account.claude_web_quota) || (account.provider === 'codex' && account.codex_web_quota) ? 'the card shows only the website reading' : 'the card has no proxy observation';
     problems.push({ subject: account.key, problem: `quota_snapshot_key is not in the snapshot; ${meanwhile}` });
   }
   // proxy_account_id is the routing policy's account id. It is judged only where it has the shape of a collector id

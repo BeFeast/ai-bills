@@ -100,6 +100,23 @@ observation fails (at most every 5 minutes) and the second source of the
 consistency checker (every 30 minutes). The card names the source; a dead proxy
 credential stays visible beside website numbers. Without the flag nothing changes.
 
+### Codex quota from the signed-in website
+
+`codex_web_quota = true` on a Codex `[[accounts]]` entry (with `cdp_http` and
+`cdp_profile_id` of the account's resident profile) does the same for Codex: a
+background tab on `chatgpt.com` first asks the page's own `/api/auth/session` and
+requires its e-mail to match the account's configured one, case-insensitively; a
+missing or mismatching identity is never read as this account's quota, before
+`wham/usage` is even requested. Only the rate-limit windows and the plan name
+cross back out of the page — never the raw WHAM response. The checker compares
+the primary and secondary windows by their exact length in seconds, never two
+windows of a different length even when they round to the same label (a 5 h
+window is never compared with a weekly one, and two 5 h-ish windows of a
+different exact length are never paired either). Without the flag, this website
+path does not run at all, but it is the only thing the flag gates: the proxy-side
+Retry-After handling, its 5 h fallback cap and the 5 h stale guard apply to every
+Codex account regardless of `codex_web_quota`.
+
 ### Reconnect proxy
 
 `[proxy_management]` (`base_url`, `management_key`, optional `client_key`, both
