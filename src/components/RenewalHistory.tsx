@@ -68,7 +68,7 @@ export function RenewalHistory({ subscriptionId, subscription, onClose, initial 
     return () => { live = false; };
   }, [subscriptionId, initial]);
 
-  const label = subscription?.label ?? subscriptionId;
+  const label = subscription ? `${subscription.label} · ${subscription.plan}` : subscriptionId;
   const entries = state.id === subscriptionId ? state.entries : null;
   const cell = (entry: HistoryEntry, column: Column<'at' | 'period' | 'event'>): ReactNode => {
     if (column.key === 'at') return <span className="tabular">{fmtDate(entry.at)}</span>;
