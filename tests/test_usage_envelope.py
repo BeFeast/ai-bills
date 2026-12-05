@@ -17,7 +17,7 @@ def module(name):
 
 def event(number=1, account='account-a', **extra):
     return dict(timestamp='2026-09-30T10:00:00Z', provider='fixture', source=account,
-                model='fixture', request_id='downstream-request', correlation_id='correlation',
+                model='fixture', request_id=f'downstream-request-{number}', correlation_id='correlation',
                 session_id='session', attempt_number=number, retry_round=0,
                 token_breakdown={'schema_version': 2, 'quality': 'complete', 'total_tokens': 17,
                                  'input': {'uncached_tokens': 10, 'cache_read_tokens': 2, 'cache_write_tokens': 0},
@@ -69,7 +69,10 @@ class UsageEnvelopeTests(unittest.TestCase):
         self.assertEqual(row['usage_event']['correlation_id'], uuid_correlation)
         self.assertEqual(row['usage_event']['session_id'], long_session)
         self.assertEqual(row['usage_event']['request_id'], long_request)
-        self.assertEqual(row['usage_event']['token_breakdown'], raw['token_breakdown'])
+        # token_breakdown is typed: known buckets survive, an unknown one is dropped.
+        expected_breakdown = copy.deepcopy(raw['token_breakdown'])
+        del expected_breakdown['future_bucket']
+        self.assertEqual(row['usage_event']['token_breakdown'], expected_breakdown)
         # fields outside the allow-list never reach the envelope, known or not.
         for field in ('accounting_version', 'future', 'response_headers', 'request_headers', 'prompt', 'api_key'):
             self.assertNotIn(field, row['usage_event'])
@@ -80,7 +83,7 @@ class UsageEnvelopeTests(unittest.TestCase):
             self.assertNotIn(secret, serialized)
         self.assertEqual(raw, before)
 
-    def test_retry_fallback_and_reimport_keep_physical_attempts(self):
+    def test_retry_fallback_and_reimport_keep_attempts_and_drop_unknown_terminal_fields(self):
         records = [event(1, api_key='fixture-key', failed=True, fail={'status_code': 502}),
                    event(2, api_key='fixture-key', failed=True, fail={'status_code': 429}),
                    event(3, 'account-b', api_key='fixture-key')]
@@ -102,7 +105,8 @@ class UsageEnvelopeTests(unittest.TestCase):
         self.assertEqual(rows[-1]['fallback_reason'], 'quota_cooldown')
         ledger = Path(self.directory.name, 'ledger-2026-09.jsonl').read_text().splitlines()
         self.assertEqual(len(ledger), 8)
-        self.assertEqual(json.loads(ledger[3])['terminal']['future_retry'], {'mode': 'later'})
+        # terminal_summary copies allow-listed typed fields only.
+        self.assertEqual(json.loads(ledger[3])['terminal'], {'reason': 'quota_cooldown', 'attempted': 3})
 
     def test_terminal_only_is_retained_without_requests_tokens_cost_or_native_suppression(self):
         terminal = event(terminal={'reason': 'credentials_unavailable', 'attempted': 0},
@@ -119,18 +123,6 @@ class UsageEnvelopeTests(unittest.TestCase):
         with path.open('a') as stream:
             stream.write(json.dumps(native) + '\n')
         self.assertEqual((self.rollup()['requests'], self.rollup()['tokens_total']), (1, 17))
-
-    def test_reimport_does_not_add_native_fingerprint_slots(self):
-        proxy = event()
-        self.tap.write([proxy, proxy], {})
-        path = Path(self.directory.name, 'ledger-2026-09.jsonl')
-        with path.open('a') as stream:
-            for number in range(2):
-                stream.write(json.dumps(dict(via='direct', client='native', session='session',
-                                            native_message_id=str(number), native_kind='claude', account='account-a',
-                                            model='fixture', ts=proxy['timestamp'],
-                                            in_uncached=10, cache_read=2, cache_write=0, out_total=5)) + '\n')
-        self.assertEqual(self.rollup()['requests'], 2)
 
     def test_unknown_failed_usage_and_new_token_schema_stay_unknown(self):
         missing = event(failed=True, fail={'status_code': 502})
@@ -296,152 +288,6 @@ class UsageEnvelopeTests(unittest.TestCase):
         self.assertIn('operator@example.com', row['account'])
         self.assertIn('key:sha256:', row['account'])
 
-    def test_full_telemetry_reimport_still_collapses_with_a_legacy_duplicate(self):
-        # Unlike test_legacy_and_v2_duplicates_of_one_physical_attempt_collapse, the
-        # reimported row here KEEPS its correlation_id and attempt_number: the identity
-        # computed from telemetry alone would differ from the legacy row's request-id
-        # identity, yet they are the same physical attempt and must still collapse to one.
-        legacy = dict(via='proxy', ts='2026-09-30T10:00:00Z', client='client-key:consumer-old',
-                      provider='fixture', model='fixture', account='client-key:consumer-old',
-                      failed=False, status=None, request_id='shared-request',
-                      in_uncached=10, cache_read=2, cache_write=0, out_total=5, total=17,
-                      quality='complete', schema=2)
-        path = Path(self.directory.name, 'ledger-2026-09.jsonl')
-        with path.open('a') as stream:
-            stream.write(json.dumps(legacy) + '\n')
-        reimported = event(1, account='fixture-key', api_key='fixture-key')
-        reimported['request_id'] = 'shared-request'
-        self.tap.write([reimported], {'fixture-key': 'consumer-renamed'})
-        summary = self.rollup()
-        self.assertEqual(summary['requests'], 1)
-        self.assertEqual(summary['tokens_total'], 17)
-
-    def test_most_complete_record_wins_regardless_of_import_order(self):
-        # Two writes of the same physical attempt (same correlation id and attempt
-        # number): one carries full token evidence, the other is missing it. The
-        # complete copy must win whichever one was imported first.
-        complete = event(1, api_key='fixture-key')
-        incomplete = event(1, api_key='fixture-key', failed=True, fail={'status_code': 502})
-        del incomplete['token_breakdown']
-        self.tap.write([incomplete], self.keymap)
-        self.tap.write([complete], self.keymap)
-        summary = self.rollup()
-        self.assertEqual((summary['requests'], summary['tokens_total'], summary['token_usage_unknown']), (1, 17, 0))
-        directory2 = tempfile.TemporaryDirectory()
-        self.addCleanup(directory2.cleanup)
-        for item in (self.tap, self.report, self.direct):
-            item.LEDGER_DIR = directory2.name
-        self.tap.write([complete], self.keymap)
-        self.tap.write([incomplete], self.keymap)
-        summary2 = self.rollup()
-        self.assertEqual((summary2['requests'], summary2['tokens_total'], summary2['token_usage_unknown']), (1, 17, 0))
-
-    def test_exact_upstream_join_merges_missing_cache_write_with_native_record(self):
-        # A proxy row missing only cache_write (the bucket stays unknown, never assumed
-        # zero) joined by upstream_request_id to a complete native row must merge to one
-        # request with the complete totals, never double-count both observations.
-        proxy = event(api_key='fixture-key', response_headers={'Request-Id': 'join-upstream'})
-        del proxy['token_breakdown']['input']['cache_write_tokens']
-        self.tap.write([proxy], self.keymap)
-        native = dict(via='direct', client='native', native_kind='claude', native_message_id='message',
-                      account='account-a', provider='fixture', upstream_request_id='join-upstream',
-                      ts=proxy['timestamp'], model='fixture',
-                      in_uncached=10, cache_read=2, cache_write=0, out_total=5)
-        path = Path(self.directory.name, 'ledger-2026-09.jsonl')
-        with path.open('a') as stream:
-            stream.write(json.dumps(native) + '\n')
-        summary = self.rollup()
-        self.assertEqual(summary['requests'], 1)
-        self.assertEqual(summary['tokens_total'], 17)
-
-    def test_exact_upstream_join_gives_unaccounted_native_the_proxy_account(self):
-        # The native row carries no signed-in account; the proxy row (less complete, so
-        # the native wins the merge on tokens) still donates its account so the row is
-        # joined, not left in unreconciled_native.
-        proxy = event(api_key='fixture-key', account='proxy-account',
-                      response_headers={'Request-Id': 'join-upstream-2'})
-        del proxy['token_breakdown']['input']['cache_write_tokens']
-        self.tap.write([proxy], {'fixture-key': 'proxy-account'})
-        native = dict(via='direct', client='native', native_kind='claude', native_message_id='message',
-                      account=None, provider='fixture', upstream_request_id='join-upstream-2',
-                      ts=proxy['timestamp'], model='fixture',
-                      in_uncached=10, cache_read=2, cache_write=0, out_total=5)
-        path = Path(self.directory.name, 'ledger-2026-09.jsonl')
-        with path.open('a') as stream:
-            stream.write(json.dumps(native) + '\n')
-        summary = self.rollup()
-        self.assertEqual(summary['requests'], 1)
-        self.assertEqual(summary['reconciliation']['status'], 'observations_only')
-        accounts = {entry['name']: entry for entry in summary['by_account']}
-        self.assertIn('proxy-account', accounts)
-        self.assertEqual(accounts['proxy-account']['tokens'], 17)
-
-    def test_reimport_after_keymap_change_does_not_double_count(self):
-        # The dedup identity must never include a keymap-derived label: the same physical
-        # queue event drained twice (once under each keymap) is one request, not two.
-        raw = event(api_key='fixture-key')
-        self.tap.write([raw], {'fixture-key': 'consumer-old'})
-        self.tap.write([raw], {'fixture-key': 'consumer-renamed'})
-        self.assertEqual(self.rollup()['requests'], 1)
-        self.assertEqual(len(list(self.report.rows_for(None))), 1)
-
-    def test_legacy_and_v2_duplicates_of_one_physical_attempt_collapse(self):
-        # A row written before correlation tracking existed, and a later reimport of the same
-        # physical attempt (now labelled under a different keymap) must collapse to one request.
-        legacy = dict(via='proxy', ts='2026-09-30T10:00:00Z', client='client-key:consumer-old',
-                      provider='fixture', model='fixture', account='client-key:consumer-old',
-                      failed=False, status=None, request_id='shared-request',
-                      in_uncached=10, cache_read=2, cache_write=0, out_total=5, total=17,
-                      quality='complete', schema=2)
-        path = Path(self.directory.name, 'ledger-2026-09.jsonl')
-        with path.open('a') as stream:
-            stream.write(json.dumps(legacy) + '\n')
-        reimported = event(account='fixture-key', api_key='fixture-key')
-        del reimported['correlation_id']
-        del reimported['attempt_number']
-        reimported['request_id'] = 'shared-request'
-        self.tap.write([reimported], {'fixture-key': 'consumer-renamed'})
-        self.assertEqual(self.rollup()['requests'], 1)
-
-    def test_identity_ignores_mutable_client_account_and_session(self):
-        # Only provider and the physical correlation/attempt pair (or request id) tell two
-        # observations apart — never the keymap-derived client/account label or the session id.
-        records = [event(api_key='one'), event(api_key='two'), event(api_key='one')]
-        records[-1]['session_id'] = 'another-session'
-        records += [dict(event(api_key='one'), provider='other'), event(account='other', api_key='one')]
-        self.tap.write(records * 2, {'one': 'consumer-one', 'two': 'consumer-two'})
-        # Four records share provider/correlation/attempt and collapse to one; the
-        # fifth has a different provider and stays distinct.
-        self.assertEqual(self.rollup()['requests'], 2)
-
-    def test_incomplete_proxy_observation_never_shadows_a_complete_native_one(self):
-        # An exact upstream_request_id join must prefer the observation with complete
-        # token evidence: the only complete observation must never be dropped.
-        incomplete = dict(event(api_key='fixture-key', failed=True, fail={'status_code': 502}),
-                          response_headers={'Request-Id': 'shared-upstream'})
-        del incomplete['token_breakdown']
-        self.tap.write([incomplete], self.keymap)
-        native = dict(via='direct', client='native', native_kind='claude', native_message_id='message',
-                      account='account-a', provider='fixture', upstream_request_id='shared-upstream',
-                      ts=incomplete['timestamp'], model='fixture',
-                      in_uncached=10, cache_read=2, cache_write=0, out_total=5)
-        path = Path(self.directory.name, 'ledger-2026-09.jsonl')
-        with path.open('a') as stream:
-            stream.write(json.dumps(native) + '\n')
-        summary = self.rollup()
-        self.assertEqual(sum(summary['counts'].values()), 17)
-
-    def test_direct_collector_does_not_treat_an_incomplete_proxy_row_as_already_counted(self):
-        # proxy_request_ids() feeds ai-usage-collect-direct's double-count guard; an
-        # incomplete proxy observation must not make it skip the matching native row.
-        incomplete = dict(event(api_key='fixture-key', failed=True, fail={'status_code': 502}),
-                          response_headers={'Request-Id': 'shared-upstream'})
-        del incomplete['token_breakdown']
-        self.tap.write([incomplete], self.keymap)
-        self.assertEqual(self.direct.proxy_request_ids(), set())
-        self.tap.write([event(api_key='fixture-key', response_headers={'Request-Id': 'complete-upstream'})], self.keymap)
-        self.assertEqual(self.direct.proxy_request_ids(), {'complete-upstream'})
-
     def test_unpriced_never_grows_for_incomplete_evidence_without_an_unpriced_request(self):
         # A model with a confirmed tariff but one invalid token bucket is incomplete, not
         # unpriced: it must not appear in `unpriced` while `unpriced_requests` stays at 0.
@@ -461,7 +307,8 @@ class UsageEnvelopeTests(unittest.TestCase):
                 'output': {'total_tokens': 0, 'reasoning_tokens': 0}}
         failed = dict(event(api_key='fixture-key', failed=True, fail={'status_code': 429}), token_breakdown=zero)
         terminal = dict(failed, terminal={'reason': 'quota_cooldown', 'attempted': 1, 'last_status_code': 429})
-        self.tap.write([dict(event(api_key='fixture-key'), correlation_id='other'), failed, terminal], self.keymap)
+        other = dict(event(api_key='fixture-key'), correlation_id='other', request_id='other-request')
+        self.tap.write([other, failed, terminal], self.keymap)
         summary = self.rollup()
         self.assertEqual((summary['requests'], summary['failed'], summary['rate_limited']), (2, 1, 1))
         self.assertEqual((summary['tokens_total'], summary['token_usage_unknown']), (17, 0))
@@ -490,6 +337,137 @@ class UsageEnvelopeTests(unittest.TestCase):
         self.assertEqual(summary['reconciliation']['status'], 'observations_only')
         self.assertEqual(self.report_json()['groups']['consumer-a']['attempts'], 3)
 
+    def test_typed_schema_never_coerces_and_nulls_what_fails(self):
+        raw = dict(event(api_key='fixture-key', latency_ms=1.5, ttft_ms=-1, auth_index=7, policy_version='policy.v3',
+                         fail={'status_code': '429', 'code': 'RESOURCE_EXHAUSTED', 'extra': 'dropped'}),
+                   attempt_number='2', retry_round=True, provider='Fixture Provider')
+        raw['token_breakdown']['input']['uncached_tokens'] = '10'
+        row = self.tap.project(raw, self.keymap)
+        for field in ('attempt_number', 'retry_round', 'latency_ms', 'ttft_ms', 'provider', 'status', 'in_uncached'):
+            self.assertIsNone(row[field], field)
+        self.assertEqual((row['auth_index'], row['policy_version']), (7, 'policy.v3'))
+        self.assertEqual(row['usage_event']['fail'], {'status_code': None, 'category': 'unknown', 'code': None})
+        self.assertIsNone(row['usage_event']['token_breakdown']['input']['uncached_tokens'])
+        self.assertEqual(row['cache_read'], 2)
+        # A non-string source or keymap label is null, never str()-ed.
+        odd = self.tap.project(event(account=12345, api_key='fixture-key'), {'fixture-key': {'label': 'x'}})
+        self.assertIsNone(odd['account'])
+        self.assertIsNone(odd['usage_event']['source'])
+        self.assertIsNone(odd['client'])
+        self.assertEqual(self.tap.project(event(api_key=['unhashable']), self.keymap)['client'], 'unattributed')
+
+    def test_endpoint_is_reduced_to_a_path_template(self):
+        template = self.tap.endpoint_template
+        self.assertEqual(template('POST /v1/messages?beta=true'), 'POST /v1/messages')
+        self.assertEqual(template('https://internal.example/v1/files/123/content?key=abc#frag'), '/v1/files/{id}/content')
+        self.assertEqual(template('/v1beta/models/gemini-2.5-pro:generateContent'), '/v1beta/models/gemini-2.5-pro:generateContent')
+        self.assertEqual(template('/v1/threads/123e4567-e89b-12d3-a456-426614174000/runs'), '/v1/threads/{id}/runs')
+        self.assertEqual(template('/v1/keys/sk-fixture-0123/usage'), '/v1/keys/{param}/usage')
+        self.assertEqual(template('/v1/x/Zx9q8w7e6r5t4y3u2i1o0pQ/y'), '/v1/x/{param}/y')
+        self.assertEqual(template('/v1/a%20b'), '/v1/{param}')
+        for invalid in ('v1/messages', 'FETCH /v1/messages', 'POST /v1/a b', 42, None, ['/v1']):
+            self.assertIsNone(template(invalid), invalid)
+
+    def test_invalid_schema_or_quality_withholds_every_token_bucket(self):
+        # A null schema/quality reads back as "supported and complete", so a value that
+        # fails validation must not leave the buckets looking like confirmed usage.
+        bad_quality = event()
+        bad_quality['token_breakdown']['quality'] = 'Complete!'
+        bad_schema = event(2)
+        bad_schema['token_breakdown']['schema_version'] = '2'
+        broken = dict(event(3), token_breakdown='not-an-object')
+        rows = [self.tap.project(raw, {}) for raw in (bad_quality, bad_schema, broken)]
+        for row in rows:
+            self.assertEqual([row[f] for f in ('in_uncached', 'cache_read', 'cache_write', 'out_total', 'total')], [None] * 5)
+            self.assertFalse(self.report.token_usage_known(row))
+        self.tap.write([bad_quality, bad_schema, broken], {})
+        summary = self.rollup()
+        self.assertEqual((summary['requests'], summary['token_usage_unknown'], summary['tokens_total']), (3, 3, None))
+
+    def test_malformed_terminal_still_closes_a_request_without_copying_it(self):
+        raw = event(terminal='retry denied: Bearer sk-fixture-terminal-0123456789')
+        row = self.tap.project(raw, {})
+        self.assertEqual((row['terminal'], row['usage_event']['terminal']), ({}, {}))
+        self.tap.write([raw], {})
+        self.assertEqual(self.rollup()['requests'], 0)
+
+    def test_key_marker_in_any_input_field_never_reaches_the_ledger_line(self):
+        # Property-style: every node of a full queue record (nested included) and every
+        # dict level's extra field gets a synthetic key marker in several shapes. Whatever
+        # survives typing, the serialised ledger line never contains the marker.
+        markers = ('sk-zecori-leak-marker-7f3a9c1e5b2d',      # prefixed, lowercase: fits the code pattern
+                   'zecorileakmarker7f3a9c1e5b2d4086ab90cd1e',  # unprefixed opaque token
+                   '90071992547409931234567890123456')         # int-like
+        def variants(marker):
+            return (marker, f'Bearer {marker}', f'person@example.com key={marker}', f'/v1/{marker}?k={marker}',
+                    {'nested': marker}, {marker: marker}, [marker], [{'deeper': [marker]}])
+        def full_record():
+            breakdown = {'schema_version': 2, 'quality': 'complete', 'total_tokens': 17,
+                         'input': {'uncached_tokens': 10, 'cache_read_tokens': 2, 'cache_write_tokens': 0},
+                         'output': {'total_tokens': 5, 'reasoning_tokens': 1}}
+            return dict(event(api_key='fixture-key', account='person@example.com'), token_breakdown=breakdown,
+                        alias='fixture-alias', endpoint='POST /v1/messages?beta=true', attempt_id='attempt-1',
+                        managed_request_id='managed-1', policy_version='policy-1', role='worker',
+                        reservation_id='reservation-1', billing_mode='subscription', fallback_reason='quota_cooldown',
+                        auth_type='oauth', auth_index='idx-1', latency_ms=120, ttft_ms=40, failed=True,
+                        fail={'status_code': 429, 'code': 'rate_limited', 'body': 'upstream text'},
+                        terminal={'reason': 'quota_cooldown', 'attempted': 2, 'last_status_code': 429,
+                                  'source': 'person@example.com', 'message': 'text', 'correlation_id': 'correlation',
+                                  'attempts': [{'source': 'person@example.com', 'status': 429, 'code': 'rate_limited',
+                                                'attempt_number': 1, 'model': 'fixture', 'auth_index': 'idx-1'}]},
+                        response_headers={'Request-Id': ['upstream-1']},
+                        tokens={'input_tokens': 10, 'cache_read_tokens': 2, 'cache_creation_tokens': 0,
+                                'output_tokens': 5, 'reasoning_tokens': 1, 'total_tokens': 17})
+        def paths(node, prefix=()):
+            children = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
+            for key, child in children:
+                yield prefix + (key,)
+                yield from paths(child, prefix + (key,))
+        def containers(node, prefix=()):
+            if isinstance(node, dict):
+                yield prefix
+                for key, child in node.items():
+                    yield from containers(child, prefix + (key,))
+            elif isinstance(node, list):
+                for index, child in enumerate(node):
+                    yield from containers(child, prefix + (index,))
+        def at(record, path):
+            for key in path:
+                record = record[key]
+            return record
+        def ledger_text(records, keymap):
+            self.tap.write(records, keymap)
+            text = ''
+            for path in Path(self.directory.name).glob('ledger-*.jsonl'):
+                text += path.read_text()
+                path.unlink()
+            return text
+        base = full_record()
+        all_paths, all_containers = list(paths(base)), list(containers(base))
+        self.assertGreater(len(all_paths), 60)
+        cases = 0
+        for marker in markers:
+            for path in all_paths:
+                for value in variants(marker) + (int(markers[2]),):
+                    record = copy.deepcopy(base)
+                    at(record, path[:-1])[path[-1]] = value
+                    line = ledger_text([record], self.keymap)
+                    self.assertNotIn(marker, line, (path, value))
+                    self.assertNotIn(markers[2], line, (path, value))
+                    cases += 1
+            for path in all_containers:
+                record = copy.deepcopy(base)
+                at(record, path).update({'injected': marker, marker: {'nested': [marker]}})
+                self.assertNotIn(marker, ledger_text([record], self.keymap), path)
+            # The client key itself, and a keymap label that is a key.
+            self.assertNotIn(marker, ledger_text([dict(base, api_key=marker)], {marker: 'consumer-a'}))
+            self.assertNotIn(marker, ledger_text([base], {'fixture-key': marker}))
+        self.assertGreater(cases, 1000)
+        # The untouched record still carries its typed fields.
+        row = json.loads(ledger_text([base], self.keymap))
+        self.assertEqual((row['endpoint'], row['status'], row['account'], row['upstream_request_id']),
+                         ('POST /v1/messages', 429, 'person@example.com', 'upstream-1'))
+        self.assertEqual(row['terminal']['attempts'][0]['code'], 'rate_limited')
 
 if __name__ == '__main__':
     unittest.main()

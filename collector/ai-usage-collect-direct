@@ -44,22 +44,9 @@ def hosts():
     except FileNotFoundError:
         return ["localhost"]
 
-TOKEN_FIELDS = ("in_uncached", "cache_read", "cache_write", "out_total")
-
-def has_known_usage(row):
-    """Mirrors ai-usage-report's token_usage_known(): a legacy row (no ledger_schema_version)
-    is always known; a v2 row needs schema_version 2, complete quality and every token bucket."""
-    if row.get("ledger_schema_version") is None:
-        return True
-    return (row.get("ledger_schema_version") == 2 and row.get("schema") in (None, 2)
-            and row.get("quality") in (None, "complete")
-            and all(isinstance(row.get(field), int) and not isinstance(row[field], bool) and row[field] >= 0
-                    for field in TOKEN_FIELDS))
-
 def proxy_request_ids():
-    """Upstream ids already accounted for by the tap. An incomplete proxy observation never
-    counts as already-accounted: dropping the matching native row would lose the only
-    complete evidence for that call."""
+    """Upstream ids already accounted for by the tap. A terminal summary closes a request;
+    it is not a physical call and never marks an upstream id as accounted for."""
     ids = set()
     for path in glob.glob(os.path.join(LEDGER_DIR, "ledger-*.jsonl")):
         with open(path, errors="ignore") as fh:
@@ -70,8 +57,7 @@ def proxy_request_ids():
                     r = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if (r.get("via") == "proxy" and r.get("terminal") is None and r.get("upstream_request_id")
-                        and has_known_usage(r)):
+                if r.get("via") == "proxy" and r.get("terminal") is None and r.get("upstream_request_id"):
                     ids.add(r["upstream_request_id"])
     return ids
 

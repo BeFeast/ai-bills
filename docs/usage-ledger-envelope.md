@@ -6,69 +6,72 @@ a collector or activate gateway telemetry.
 
 New proxy rows carry `ledger_schema_version: 2`. The existing flattened token
 columns and `schema` (the upstream token-breakdown schema version) keep their
-meaning. `usage_event` is built from an explicit allow-list of structured
-accounting fields — identifiers, model, timestamps, token buckets, status and
-attempt telemetry (`USAGE_EVENT_FIELDS` in `ai-usage-tap`) — copied verbatim; it
-is not a filtered copy of the whole raw queue record. A field CLIProxyAPI adds
-tomorrow is therefore absent from the envelope until the allow-list is updated
-to include it, rather than passing through silently. Ids and the model id are
-never hashed: they are identifiers, not credentials. The API key is used only
-to resolve the existing `client` label and never otherwise copied anywhere.
+meaning. `usage_event` is built from `USAGE_EVENT_SCHEMA` in `ai-usage-tap`, an
+explicit map of structured accounting fields to their types; it is not a filtered
+copy of the raw queue record. A field CLIProxyAPI adds tomorrow is absent from the
+envelope until the schema lists it. The API key is used only to resolve the
+`client` label and is never copied anywhere.
 
-Free-text upstream payloads never enter the envelope at all: `fail.body`, a
-terminal summary's `message`, and any nested `body` are dropped entirely, kept
-only as a fixed short category plus the HTTP status and error code
-(`error_summary()`/`terminal_summary()` in `ai-usage-tap`). `source` — at the
-event level, inside `terminal`, or inside one of `terminal.attempts` — is
-published exactly like the `account` column (#112): a known client key becomes
-`client-key:<label>`, any other whole-value key-shaped string becomes
-`key:sha256:<10 hex>`, and a compound value (an e-mail with an embedded key,
-`Bearer sk-...`, a JSON- or percent-encoded `x-api-key`, a key wrapped across a
-newline) goes through a last-resort scrubber instead of either a blanket
-pass-through or a blanket hash — an `@` in the value is never a reason to skip
-scrubbing the rest of it. That scrubber runs only on the handful of allow-listed
-fields that can carry user- or operator-provided text (`source` today); it is
-not a general-purpose filter over the whole record. This is not a guarantee
-that a future allow-listed free-text field cannot carry a sensitive value; new
-upstream payload contracts require review before activation. This envelope is a
-usage metadata contract, not an archive for arbitrary transport payloads.
+## Strict writer: typed schema
+
+Every value the tap writes, in `usage_event` and in the duplicated top-level
+ledger columns, passes a type check. A value that fails is written as `null`. It
+is never coerced, truncated or stringified, so a credential placed in any input
+field cannot reach the ledger line.
+
+| Kind | Fields | Accepted |
+|---|---|---|
+| integer | token buckets, `latency_ms`, `ttft_ms`, `attempt_number`, `retry_round`, `fail.status_code`, terminal counters | a real JSON integer (not a bool, float or numeric string) within a fixed range: tokens 0–10^12, durations up to one day, counters up to 10 000, HTTP status 100–599 |
+| boolean | `failed` (envelope and terminal) | a real JSON boolean; the `failed` column is true only for `true` |
+| code | `provider`, `role`, `billing_mode`, `fallback_reason`, `auth_type`, token `quality`, `fail.code`, terminal `reason` | `^[a-z][a-z0-9_.-]{0,63}$`, no key prefix (`sk-`/`pk-`/`rk-`/`ak-`) anywhere, no random alphanumeric run of 16+ characters; `fail.code` may also be an integer 0–99 999 |
+| id | `request_id`, `correlation_id`, `attempt_id`, `managed_request_id`, `session_id`, `reservation_id`, `upstream_request_id` | `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`, no key prefix, all-digit only up to 20 digits, no separator-free random run of 40+ characters. Ids are never hashed |
+| id or integer | `auth_index`, `policy_version` | an id, or an integer 0–2^31−1 |
+| model | `model`, `alias` | model-name characters (`A-Za-z0-9._:/@+[]-`, up to 128), at least one letter, no key prefix, no random run of 24+ characters |
+| timestamp | `timestamp` / `ts` | ISO 8601 with seconds and a zone |
+| endpoint | `endpoint` | reduced to a path template: optional HTTP method, no scheme, host, query or fragment; numeric, UUID and hex segments become `{id}`, any segment that is not plain path text (key prefix, random run, percent-encoding) becomes `{param}` |
+| label | `source`/`account`, `client`, terminal `source` | #112 masking: a known client key becomes `client-key:<label>`, a whole-value key `key:sha256:<10 hex>`, and a compound value goes through the last-resort scrubber. A non-string value is `null` |
+| token objects | `token_breakdown`, legacy `tokens` | rebuilt from their known keys only; each bucket is an integer or `null`, an unknown bucket is dropped |
+
+Two consequences need care:
+
+- A `null` token `quality` or `schema` reads back as "supported and complete".
+  When either is present but fails validation, every token bucket is withheld
+  too, so the row is reported as `token_usage_unknown` rather than confirmed.
+- A non-null `terminal` marks a request-closing summary. `terminal_summary()`
+  copies only the allow-listed typed fields (`TERMINAL_FIELDS`, and
+  `TERMINAL_ATTEMPT_FIELDS` for each entry in `attempts`); `message`, `body` and
+  any unknown field are dropped. A `terminal` that is present but not an object
+  is written as `{}`, so the row still closes the request without copying data.
+
+`fail` is reduced to `status_code`, a fixed `category` derived from it, and
+`code`. Free-text upstream payloads (`fail.body`, a terminal `message`, any
+nested `body`) never enter the ledger.
+
+Limits: an unprefixed random value placed in an id field and shorter than the
+random-run limit is indistinguishable from a provider id and is kept. Label
+fields can carry operator text and rely on the #112 masking and scrubber. New
+upstream payload fields require a schema entry and review before they are
+written; this envelope is a usage metadata contract, not an archive for
+transport payloads. `tests/test_usage_envelope.py` injects a synthetic key
+marker into every input field, nested included, in several shapes (string,
+int-like string, integer, object, list, compound text) and asserts it never
+appears in the serialised ledger line.
 
 The tap also exposes `correlation_id`, `attempt_number`, `retry_round`, and
 `terminal` alongside existing role/reservation/routing fields. Missing fields
 remain null. A role or reservation is never inferred from the model or account.
 Older queue payloads and existing ledger rows remain readable: rows written before
 the envelope (no `ledger_schema_version`, envelope or attempt fields) keep their
-previous identity and token interpretation, and both kinds are read side by side.
+previous token interpretation, and both kinds are read side by side.
 
 ## Attempts, terminal events and reimport
 
-For attempt telemetry, one physical call is identified by its correlation and
-positive attempt number, scoped by client, session, provider, account and
-transport — never by request ID, which a retried call can share across several
-distinct attempts. The attempt number is monotonic across retry rounds within
-one correlation; the round is retained as evidence, not substituted for
-identity. Legacy events (predating correlation tracking) fall back to their
-request/upstream/message identity. A legacy row and a later v2 reimport of the
-*same* physical attempt still collapse to one: the report links a request ID to
-the telemetry identity of its lowest-numbered v2 attempt, so the two forms of
-the same event resolve to one identity even though neither carries the other's
-fields.
-
-Within one identity, the most complete copy always wins — complete token
-evidence over incomplete, regardless of which copy was imported first. An
-upstream ID is likewise never treated as "already accounted for" by an
-incomplete proxy record, in either the direct collector's write-time guard or
-the report's read-time join: an exact `upstream_request_id` match between a
-proxy and a native observation merges them, keeping the complete side's tokens
-and, when the surviving side lacks an `account`, filling it from the other —
-so the row is joined rather than left in `unreconciled_native` for want of a
-label alone.
-
-The report deduplicates proxy observations before matching native fingerprints.
-Reimporting the same observations therefore adds neither billable attempts nor
-extra slots that could hide distinct native usage. The tap itself remains
-append-only; the read projection performs reconciliation without rewriting
-stored evidence.
+The report's identity and reconciliation rules are unchanged by this contract:
+observations are deduplicated by attempt, request, upstream or native message id
+as before, and native observations are joined to proxy observations by upstream
+id or by model and token fingerprint as before. Identity by correlation and
+attempt number, legacy/v2 reimport collapsing and completeness-ranked merging of
+proxy and native observations are tracked in #169.
 
 A non-null `terminal` identifies a request-closing event. It remains in the
 ledger with its metadata, but it contributes no tokens, cost, requests, failures
@@ -90,9 +93,9 @@ prior interpretation because discarded evidence cannot be recovered by a reader.
 
 ## Verification and activation boundary
 
-Offline fixtures cover success, same-account retry, account fallback,
-terminal-only exhaustion, reimport, native reconciliation, unknown metadata,
-credential/header exclusion and legacy compatibility. Run them without querying
+Offline fixtures cover success, retry and account fallback, terminal-only
+exhaustion, reimport, unknown metadata, the typed schema, credential/header
+exclusion and legacy compatibility. Run them without querying
 the production queue:
 
 ```sh
