@@ -119,6 +119,18 @@ re-imports.
   counted on another, so one call would appear on two days. The sum over the
   days of a month equals the month.
 
+### Read range assumption
+
+Resolution only sees copies inside the partitions a projection reads. The rollup
+reads from the start of its trend window to today; `--day D` reads `D`'s month
+plus the two-day halo. The live tap writes every copy of an attempt within
+seconds to minutes. Copies of one attempt that are more than a month apart are
+outside this design: they can resolve differently in `--day` and in the rollup,
+because the two read different ranges. This is accepted (manager decision
+2026-12-05) instead of reading the whole ledger for every projection. If imports
+ever produce such copies, the fix is a shared read range or a persistent
+identity index, not another window.
+
 ## 5. Native ↔ proxy join on winners
 
 The join runs only after both sides have been reduced to winners.
