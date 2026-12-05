@@ -56,6 +56,12 @@ Panel {
 
   // ---------------------------------------------------------------- data
 
+  // Opens the configured instance in the default browser, like the macOS widget's "Open Zecori".
+  function openSite() {
+    Qt.openUrlExternally(root.baseUrl)
+    root.close()
+  }
+
   function refreshNow() {
     if (busy) return
     busy = true
@@ -382,6 +388,7 @@ Panel {
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
     function refresh(): string { root.refreshNow(); return "ok" }
+    function site(): string { root.openSite(); return "ok" }
   }
 
   // ---------------------------------------------------------------- bar
@@ -696,15 +703,40 @@ Panel {
             }
           }
 
-          Text {
-            textFormat: Text.PlainText
+          Item {
             width: parent.width
-            topPadding: Style.space(2)
-            text: "r refresh · j/k scroll · esc close"
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            horizontalAlignment: Text.AlignHCenter
+            implicitHeight: Math.max(footerHint.implicitHeight, footerLink.implicitHeight)
+
+            Text {
+              id: footerHint
+              textFormat: Text.PlainText
+              topPadding: Style.space(2)
+              text: "r refresh · j/k scroll · esc close"
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            // Mirrors the macOS widget's "Open Zecori" link; opens the configured baseUrl and closes the panel.
+            Text {
+              id: footerLink
+              textFormat: Text.PlainText
+              topPadding: Style.space(2)
+              text: "Open Zecori"
+              color: Color.accent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.openSite()
+              }
+            }
           }
         }
       }

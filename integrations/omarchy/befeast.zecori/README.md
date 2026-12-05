@@ -89,13 +89,17 @@ Set with `omarchy bar set befeast.zecori <key> <value> [--json]`:
 - **Today by client** — one row per client label of today's ledger with the
   api-equivalent cost, tokens and requests; the bar behind each row is scaled to
   the heaviest client.
+- **Footer** — the key hints on the left and an "Open Zecori" link on the
+  right that opens the configured `baseUrl` in the default browser and closes
+  the panel, matching the macOS widget.
 
 ## Interactions
 
 - Bar: left = panel, middle = refresh now.
 - Panel: `r` or Enter refresh, `j`/`k` scroll, Tab moves to the neighbouring
-  bar panel, Esc closes.
-- IPC: `omarchy-shell befeast.zecori <open|close|toggle|refresh>`.
+  bar panel, Esc closes, "Open Zecori" opens the web app.
+- IPC: `omarchy-shell befeast.zecori <open|close|toggle|refresh|site>`; `site`
+  opens the web app the same way as the footer link.
 
 ## Files
 
