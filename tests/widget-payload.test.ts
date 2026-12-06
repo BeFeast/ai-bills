@@ -20,7 +20,7 @@ const ledger = (date: string) => ({ generated: new Date(now - 60_000).toISOStrin
   { name: 't3-claude', priced_api_equivalent_usd: 0, tokens: 289097590, requests: 1442 }] } } });
 
 describe('widget payload', () => {
-  it('shows Antigravity pool windows separately and leads with the tightest reported bucket', () => {
+  it('keeps Antigravity family quotas separate and uses Gemini as the compact headline', () => {
     const antigravity: ProviderUsage = {
       account: account('anti', 'antigravity', 'Antigravity'), ok: true, fetchedAt: new Date(now).toISOString(),
       sourceUrl: 'snapshot',
@@ -36,11 +36,15 @@ describe('widget payload', () => {
       ] },
     };
     const [row] = buildWidgetPayload({ usage: usage([antigravity]), snapshot: { body: {}, version: null }, now, timezone: 'UTC' }).accounts;
-    expect(row.headline).toMatchObject({ label: 'Claude/GPT weekly', remainingPercent: 0, exhausted: true });
+    expect(row.headline).toMatchObject({ label: 'Gemini 5h', remainingPercent: 78, exhausted: false });
     expect(row.windows.map(w => [w.label, w.remainingPercent, w.scoped])).toEqual([
       ['Claude/GPT weekly', 0, true], ['Gemini 5h', 78, true], ['Gemini weekly', 94, true], ['Claude/GPT 5h', 100, true],
     ]);
-    expect(row.sublines).toEqual(['Gemini 5h 78% left · resets in 2h 1m', 'Gemini weekly 94% left', 'Claude/GPT 5h 100% left']);
+    expect(row.quotaFamilies).toMatchObject([
+      { key: 'gemini', label: 'Gemini', fiveHour: { remainingPercent: 78 }, weekly: { remainingPercent: 94 } },
+      { key: 'claude_gpt', label: 'Claude/GPT', fiveHour: { remainingPercent: 100 }, weekly: { remainingPercent: 0, resetsAt: '2026-09-26T15:00:00Z' } },
+    ]);
+    expect(row.sublines).toEqual(['Gemini weekly 94% left', 'Claude/GPT 5h 100% left', 'Claude/GPT weekly 0% left · resets in 2d 22h']);
   });
 
   it('reports the same windows as the Overview hero and sorts the tightest account first', () => {

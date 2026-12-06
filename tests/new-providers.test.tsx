@@ -166,20 +166,25 @@ describe('Antigravity, Meta Muse, xAI and Cursor on-demand domain logic', () => 
 });
 
 describe('Widget payload for Antigravity, Meta Muse, xAI and Cursor on-demand', () => {
-  it('leads with the tightest Antigravity window and renders the other pools separately', () => {
+  it('separates Antigravity families while keeping the compact headline on Gemini', () => {
     const agCooldown: ProviderUsage = { account: { key: 'ag', provider: 'antigravity', label: 'Antigravity · dev@example.invalid', email: 'dev@example.invalid' }, ok: true, status: 200, fetchedAt: FETCHED_AT, sourceUrl: 'snapshot', data: antigravityPayload(true) };
     const payload = buildWidgetPayload({ usage: wrapUsage([agCooldown]), snapshot: { body: {}, version: FETCHED_AT }, now: NOW, timezone: 'UTC' });
     const row = payload.accounts[0];
-    expect(row.headline).toMatchObject({ label: 'Argon weekly', remainingPercent: 0, scoped: true });
+    expect(row.headline).toMatchObject({ label: 'Gemini 5h', remainingPercent: 78.44 });
+    expect(row.quotaFamilies).toMatchObject([
+      { label: 'Gemini', fiveHour: { remainingPercent: 78.44 }, weekly: { remainingPercent: 93.84 } },
+      { label: 'Claude/GPT', fiveHour: { remainingPercent: 100 }, weekly: { remainingPercent: 100 } },
+      { label: 'Argon', fiveHour: null, weekly: { remainingPercent: 0 } },
+    ]);
     expect(row.sublines).toEqual([
-      'Gemini weekly 94% left · resets in 6d 19h', 'Gemini 5h 78% left · resets in 1h 33m',
-      'Claude/GPT weekly 100% left', 'Claude/GPT 5h 100% left',
+      'Gemini weekly 94% left · resets in 6d 19h',
+      'Claude/GPT weekly 100% left', 'Claude/GPT 5h 100% left', 'Argon weekly 0% left · resets in 2d 5h',
     ]);
 
     const agHealthy: ProviderUsage = { ...agCooldown, data: antigravityPayload(false) };
     const healthyRow = buildWidgetPayload({ usage: wrapUsage([agHealthy]), snapshot: { body: {}, version: FETCHED_AT }, now: NOW, timezone: 'UTC' }).accounts[0];
-    expect(healthyRow.headline).toMatchObject({ label: 'Argon weekly', remainingPercent: 60 });
-    expect(healthyRow.sublines).toEqual(row.sublines);
+    expect(healthyRow.headline).toMatchObject({ label: 'Gemini 5h', remainingPercent: 78.44 });
+    expect(healthyRow.sublines).toContain('Argon weekly 60% left · resets in 4d 10h');
 
     const agOkArgon: ProviderUsage = { ...agCooldown, data: { groups: [...antigravityPayload(false).groups!.slice(0, 2), { key: 'argon', display_name: 'Gemini 4 Argon', buckets: [], cooldown_until: null, cooldown_models: [] }], cooldowns: [] } };
     const okRow = buildWidgetPayload({ usage: wrapUsage([agOkArgon]), snapshot: { body: {}, version: FETCHED_AT }, now: NOW, timezone: 'UTC' }).accounts[0];
