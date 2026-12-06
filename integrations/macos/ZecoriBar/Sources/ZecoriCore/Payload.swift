@@ -106,9 +106,10 @@ public struct Account: Decodable, Equatable, Identifiable {
     public var windows: [LimitWindow]
     public var statusLabel: String?
     public var sublines: [String]
+    public var quotaFamilies: [QuotaFamily]
     public var id: String { key }
 
-    enum CodingKeys: String, CodingKey { case key, provider, label, email, plan, state, message, observedAt, limiting, headline, windows, statusLabel, sublines }
+    enum CodingKeys: String, CodingKey { case key, provider, label, email, plan, state, message, observedAt, limiting, headline, windows, statusLabel, sublines, quotaFamilies }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         key = try c.decode(String.self, forKey: .key)
@@ -124,6 +125,27 @@ public struct Account: Decodable, Equatable, Identifiable {
         windows = try c.decodeIfPresent([LimitWindow].self, forKey: .windows) ?? []
         statusLabel = try c.decodeIfPresent(String.self, forKey: .statusLabel)
         sublines = try c.decodeIfPresent([String].self, forKey: .sublines) ?? []
+        quotaFamilies = try c.decodeIfPresent([QuotaFamily].self, forKey: .quotaFamilies) ?? []
+    }
+}
+
+public struct QuotaFamily: Decodable, Equatable, Identifiable {
+    public var key: String
+    public var label: String
+    public var fiveHour: QuotaWindow?
+    public var weekly: QuotaWindow?
+    public var other: QuotaWindow?
+    public var id: String { key }
+}
+
+public struct QuotaWindow: Decodable, Equatable {
+    public var remainingPercent: Double?
+    public var resetsAt: String?
+    public var exhausted: Bool { remainingPercent == 0 }
+
+    public var valueText: String {
+        guard let remainingPercent else { return "—" }
+        return "\(Int(remainingPercent.rounded()))%"
     }
 }
 

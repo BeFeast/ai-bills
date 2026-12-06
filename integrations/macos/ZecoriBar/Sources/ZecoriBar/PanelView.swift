@@ -95,8 +95,16 @@ struct AccountRow: View {
     let presenter: Presenter
 
     var body: some View {
+        if account.quotaFamilies.isEmpty {
+            standardRow
+        } else {
+            familyRow
+        }
+    }
+
+    private var standardRow: some View {
         let alarming = Presenter.accountAlarming(account)
-        VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
                 Text(account.label).font(.body.weight(.bold)).lineLimit(1)
                 Spacer()
@@ -119,6 +127,53 @@ struct AccountRow: View {
                 }
             }
         }
+    }
+
+    private var familyRow: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(account.label).font(.body.weight(.bold)).lineLimit(1)
+            let state = Presenter.stateText(account)
+            if !state.isEmpty {
+                Text(state).font(.caption).foregroundStyle(.secondary)
+            }
+            Grid(alignment: .leading, horizontalSpacing: 13, verticalSpacing: 7) {
+                GridRow {
+                    Text("Model family")
+                    Text("5h left")
+                    Text("Weekly left").gridCellColumns(2)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                ForEach(account.quotaFamilies) { family in
+                    GridRow {
+                        Text(family.label).font(.callout.weight(.semibold))
+                        quotaValue(family.fiveHour)
+                        quotaValue(family.weekly ?? family.other)
+                        Text(quotaReset(family))
+                            .font(.caption)
+                            .foregroundStyle(Color.red)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func quotaValue(_ window: QuotaWindow?) -> some View {
+        let exhausted = window?.exhausted == true
+        return Text(window?.valueText ?? "—")
+            .font(.callout.monospacedDigit().weight(exhausted ? .semibold : .regular))
+            .foregroundStyle(exhausted ? Color.red : Color.primary)
+    }
+
+    private func quotaReset(_ family: QuotaFamily) -> String {
+        [family.weekly, family.fiveHour, family.other]
+            .compactMap { window -> String? in
+                guard let window, window.exhausted else { return nil }
+                return presenter.resetIn(at: window.resetsAt)
+            }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
     }
 }
 

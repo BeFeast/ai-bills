@@ -2,7 +2,7 @@ import { summarizeT3State, type T3Summary } from './t3-state';
 import { readWidgetPreferences } from './widget-preferences';
 import { loadConfig } from './config';
 import { accountWindows, LOW_REMAINING_PERCENT, type HeroWindow } from './limits-hero';
-import { antigravityGroupKey, antigravityWindows, claudeWindows, cursorOnDemandSummary, xaiOnDemandSummary, type AntigravityUsagePayload, type ClaudeUsagePayload, type CursorUsagePayload, type MetaUsagePayload, type QuotaTone, type XaiUsagePayload } from './usage';
+import { antigravityGroupKey, antigravityGroupShortName, antigravityWindows, claudeWindows, cursorOnDemandSummary, xaiOnDemandSummary, type AntigravityUsagePayload, type ClaudeUsagePayload, type CursorUsagePayload, type MetaUsagePayload, type QuotaTone, type XaiUsagePayload } from './usage';
 import { groups, type OverviewUsageGroup } from './overview';
 import { readSnapshot, type Scope } from './storage';
 import { isPendingObservation, type ProviderUsage } from './usage';
@@ -20,6 +20,14 @@ import { reportedPlan } from './plans';
 export type WidgetAccountState = UsageEvidence['state'] | 'pending';
 /** A hero window plus whether it is scoped to one model (Claude's per-model weekly allowance) rather than the whole account. */
 export type WidgetWindow = HeroWindow & { scoped: boolean };
+type WidgetQuotaWindow = { remainingPercent: number | null; resetsAt: string | null };
+type WidgetQuotaFamily = {
+  key: string;
+  label: string;
+  fiveHour: WidgetQuotaWindow | null;
+  weekly: WidgetQuotaWindow | null;
+  other?: WidgetQuotaWindow;
+};
 export type WidgetAccount = {
   key: string; provider: string; label: string; email: string;
   /** The plan the provider's usage endpoint reports (Codex `plan_type`, e.g. `plus`); null when it reports none. */
@@ -29,11 +37,13 @@ export type WidgetAccount = {
   limiting: WidgetWindow | null;
   /**
    * The window the bar leads with: the tightest account-wide window. A model-scoped allowance at 0 % reads
-   * as "limits gone" in a bar when every other model still answers, so it leads only when nothing else is known. Antigravity leads with the tightest of its independent pools.
+   * as "limits gone" in a bar when every other model still answers, so it leads only when nothing else is known. Antigravity uses Gemini for compact and older clients.
    */
   headline: WidgetWindow | null;
   /** Account-wide windows first (tightest first), then the model-scoped ones. */
   windows: WidgetWindow[];
+  /** Independent model-family quotas, rendered without an account-wide meter. */
+  quotaFamilies?: WidgetQuotaFamily[];
   /**
    * Codex: the window is used up but the account still answers, charging its credits. The used-up window's label
    * also says "(paying from credits)", so a client that predates this field shows it under the meter anyway; the
@@ -153,6 +163,24 @@ function formatResetCountdown(resetsAt: string | null | undefined, now: number):
   return `resets in ${Math.max(1, minutes)}m`;
 }
 
+function antigravityQuotaFamilies(data: AntigravityUsagePayload | undefined): WidgetQuotaFamily[] {
+  const families = new Map<string, WidgetQuotaFamily>();
+  for (const window of antigravityWindows(data)) {
+    const family = families.get(window.groupKey) ?? {
+      key: window.groupKey,
+      label: antigravityGroupShortName(window.groupKey, window.groupName),
+      fiveHour: null,
+      weekly: null,
+    };
+    const quota = { remainingPercent: window.remainingPercent, resetsAt: window.resetsAt };
+    if (window.window === '5h') family.fiveHour = quota;
+    else if (window.window === 'weekly') family.weekly = quota;
+    else family.other = quota;
+    families.set(window.groupKey, family);
+  }
+  return [...families.values()];
+}
+
 function accountSublines(result: ProviderUsage, evidence: UsageEvidence, now: number, headline: WidgetWindow | null): string[] {
   if (evidence.state !== 'fresh' && !evidence.lastKnown) return [];
   if (result.account.provider === 'antigravity') {
@@ -208,9 +236,10 @@ function widgetAccount(result: ProviderUsage, now: number): WidgetAccount {
   // The hero's limiting entry by position: the copies above keep heroWindows' order, and labels are not unique by contract.
   const limitingIndex = heroLimiting ? heroWindows.indexOf(heroLimiting) : -1;
   const limiting = limitingIndex >= 0 ? windows[limitingIndex] : null;
-  // Antigravity has separate provider pools. Lead with one observed window and let
-  // the clients render every other pool separately through the existing sublines.
-  const headline = antigravity ? limiting : general[0] ?? model[0] ?? null;
+  const primary = model.find(window => window.label === 'Gemini 5h' || window.label === 'Gemini weekly') ?? null;
+  const headline = antigravity ? primary : general[0] ?? model[0] ?? null;
+  const quotaFamilies = antigravity && (evidence.state === 'fresh' || evidence.lastKnown)
+    ? antigravityQuotaFamilies(result.data as AntigravityUsagePayload | undefined) : [];
   const sublines = accountSublines(result, evidence, now, headline);
   const statusLabel = accountStatusLabel(result, evidence, windows);
   return {
@@ -218,9 +247,10 @@ function widgetAccount(result: ProviderUsage, now: number): WidgetAccount {
     state: evidence.state,
     message: evidence.state === 'fresh' ? null : evidence.message,
     observedAt: result.fetchedAt || null,
-    limiting,
+    limiting: antigravity ? primary : limiting,
     headline,
     windows: [...general, ...model],
+    ...(quotaFamilies.length ? { quotaFamilies } : {}),
     creditDrain: drain,
     ...(statusLabel ? { statusLabel } : {}),
     ...(sublines.length ? { sublines } : {}),

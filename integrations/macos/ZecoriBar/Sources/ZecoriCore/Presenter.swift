@@ -23,6 +23,11 @@ public struct Presenter {
     /// The server's headline (tightest account-wide window), or the hero's limiting window from an older server.
     public static func headlineOf(_ account: Account?) -> LimitWindow? {
         guard let account else { return nil }
+        if account.provider == "antigravity" {
+            return account.headline.flatMap { $0.label.hasPrefix("Gemini ") ? $0 : nil }
+                ?? account.windows.filter { $0.label == "Gemini 5h" || $0.label == "Gemini weekly" }
+                    .min { ($0.remainingPercent ?? 101) < ($1.remainingPercent ?? 101) }
+        }
         return account.headline ?? account.limiting
     }
 
@@ -271,7 +276,7 @@ public struct ProviderSummary {
 
     public var label: String {
         switch provider {
-        case "antigravity": return "Antigravity"
+        case "antigravity": return "Antigravity Gemini"
         case "claude": return "Claude"
         case "codex": return "Codex"
         case "cursor": return "Cursor"

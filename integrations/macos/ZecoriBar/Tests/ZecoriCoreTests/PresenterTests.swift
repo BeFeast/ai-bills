@@ -53,6 +53,28 @@ final class PresenterTests: XCTestCase {
         XCTAssertFalse(Presenter.stateIsUrgent(cursor))
     }
 
+    func testAntigravityKeepsIndependentQuotaFamilies() throws {
+        let json = """
+        {"accounts":[{"key":"ag","provider":"antigravity","state":"fresh",
+          "headline":{"label":"Claude/GPT weekly","remainingPercent":0,"exhausted":true},
+          "windows":[{"label":"Gemini 5h","remainingPercent":72},{"label":"Gemini weekly","remainingPercent":93}],
+          "quotaFamilies":[{"key":"gemini","label":"Gemini","fiveHour":{"remainingPercent":72},"weekly":{"remainingPercent":93}},
+          {"key":"claude_gpt","label":"Claude/GPT","fiveHour":{"remainingPercent":100},
+           "weekly":{"remainingPercent":0,"resetsAt":"2026-09-27T10:00:00Z"}}]}]}
+        """
+        let payload = try PayloadDecoder.decode(Data(json.utf8))
+        let account = try XCTUnwrap(payload.accounts.first)
+        let presenter = Presenter(payload: payload, now: now, timeZone: utc)
+
+        XCTAssertEqual(presenter.barLabel, "Antigravity Gemini 72%")
+        XCTAssertFalse(Presenter.accountAlarming(account))
+        XCTAssertEqual(account.quotaFamilies.map(\.label), ["Gemini", "Claude/GPT"])
+        XCTAssertEqual(account.quotaFamilies.map { $0.fiveHour?.valueText }, ["72%", "100%"])
+        XCTAssertEqual(account.quotaFamilies.map { $0.weekly?.valueText }, ["93%", "0%"])
+        XCTAssertEqual(account.quotaFamilies.map { $0.weekly?.exhausted }, [false, true])
+        XCTAssertEqual(presenter.resetIn(at: account.quotaFamilies.last?.weekly?.resetsAt), "resets in 2d 20h")
+    }
+
     func testModelRowsMatchTheOmarchyPanel() throws {
         let p = Presenter(payload: try fixture(), now: now, timeZone: utc)
         let fable = try XCTUnwrap(p.models.first)
