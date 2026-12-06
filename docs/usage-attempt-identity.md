@@ -138,8 +138,10 @@ uses the private, rebuildable SQLite file at that path with the suffix
 `.v1.state.sqlite`. A plain `--rollup` uses the full projection.
 `--rollup --rollup-state FILE` can seed an isolated state file.
 
-Each transaction advances the byte offsets of complete JSON lines and refreshes
-the aggregates affected by that append. The index follows every exact key on
+Each transaction advances the byte offsets of complete observations and refreshes
+the aggregates affected by that append. A valid final line without a newline is
+counted, as in a full report, but subsequent appends to that line force a replay.
+The index follows every exact key on
 each copy and potential fingerprint joins within the matching time window.
 When a row lacks a time, the index also considers the fingerprint links it
 could acquire through a dated copy. This lets a late observation displace a

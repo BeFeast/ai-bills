@@ -241,6 +241,18 @@ class AttemptIdentityProperties(unittest.TestCase):
             append(self.ledger, proxy(correlation='bulk-1'), proxy(correlation='bulk-2'))
             self.assertEqual(both(first_clock)['today']['requests'], 3)
 
+        encoded = json.dumps(proxy(correlation='tail'))
+        with self.ledger.open('a') as output:
+            output.write(encoded[:-1])
+        self.assertEqual(both(first_clock)['today']['requests'], 3)
+        with self.ledger.open('a') as output:
+            output.write(encoded[-1:])
+        self.assertEqual(both(first_clock)['today']['requests'], 4)
+        with self.ledger.open('a') as output:
+            output.write('\n')
+        append(self.ledger, proxy(correlation='after-tail'))
+        self.assertEqual(both(first_clock)['today']['requests'], 5)
+
     # Review round on #170. Join keys are the union over all copies of one identity (design section 4).
     def test_native_snapshot_without_upstream_keeps_the_upstream_of_an_earlier_snapshot(self):
         served = proxy(upstream='up1')

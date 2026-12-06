@@ -994,7 +994,7 @@ def merge_bucket(target, encoded):
 ROLLUP_STATE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cursors (
-    path TEXT PRIMARY KEY, device INTEGER, inode INTEGER, offset INTEGER, guard BLOB
+    path TEXT PRIMARY KEY, device INTEGER, inode INTEGER, offset INTEGER, guard BLOB, sealed INTEGER
 );
 CREATE TABLE IF NOT EXISTS observations (
     seq INTEGER PRIMARY KEY, body BLOB NOT NULL, fp TEXT, side TEXT, epoch REAL
@@ -1057,10 +1057,11 @@ class IncrementalRollup:
         if previous.keys() - paths.keys():
             return None
         # Validate all saved offsets before inserting anything into the transaction.
-        for path, (dev, inode, offset, guard) in previous.items():
+        for path, (dev, inode, offset, guard, sealed) in previous.items():
             with open(path, "rb") as stream:
                 info = os.fstat(stream.fileno())
-                if (info.st_dev, info.st_ino) != (dev, inode) or paths[path] < offset:
+                if ((info.st_dev, info.st_ino) != (dev, inode) or paths[path] < offset
+                        or (not sealed and paths[path] > offset)):
                     return None
                 stream.seek(offset - len(guard))
                 if stream.read(len(guard)) != guard:
@@ -1076,15 +1077,18 @@ class IncrementalRollup:
                 if saved and size == offset:
                     continue
                 stream.seek(offset)
+                sealed = True
                 while stream.tell() < size:
                     line_offset = stream.tell()
                     line = stream.readline(size - line_offset)
-                    if not line.endswith(b"\n"):
-                        stream.seek(line_offset)
-                        break
+                    sealed = line.endswith(b"\n")
                     try:
                         row = json.loads(line)
                     except json.JSONDecodeError:
+                        if not sealed:
+                            stream.seek(line_offset)
+                            sealed = True  # Keep the last committed offset until the partial line is complete.
+                            break
                         continue
                     if row.get("terminal") is not None:
                         continue
@@ -1092,8 +1096,8 @@ class IncrementalRollup:
                 offset = stream.tell()
                 stream.seek(max(0, offset - 256))
                 guard = stream.read(min(offset, 256))
-                self.db.execute("REPLACE INTO cursors VALUES (?, ?, ?, ?, ?)",
-                                (path, info.st_dev, info.st_ino, offset, guard))
+                self.db.execute("REPLACE INTO cursors VALUES (?, ?, ?, ?, ?, ?)",
+                                (path, info.st_dev, info.st_ino, offset, guard, sealed))
         return first
 
     def store_observation(self, row, body):
