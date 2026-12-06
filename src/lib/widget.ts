@@ -2,7 +2,7 @@ import { summarizeT3State, type T3Summary } from './t3-state';
 import { readWidgetPreferences } from './widget-preferences';
 import { loadConfig } from './config';
 import { accountWindows, LOW_REMAINING_PERCENT, type HeroWindow } from './limits-hero';
-import { antigravityWindows, claudeWindows, cursorOnDemandSummary, xaiOnDemandSummary, type AntigravityUsagePayload, type ClaudeUsagePayload, type CursorUsagePayload, type MetaUsagePayload, type QuotaTone, type XaiUsagePayload } from './usage';
+import { antigravityGroupKey, antigravityWindows, claudeWindows, cursorOnDemandSummary, xaiOnDemandSummary, type AntigravityUsagePayload, type ClaudeUsagePayload, type CursorUsagePayload, type MetaUsagePayload, type QuotaTone, type XaiUsagePayload } from './usage';
 import { groups, type OverviewUsageGroup } from './overview';
 import { readSnapshot, type Scope } from './storage';
 import { isPendingObservation, type ProviderUsage } from './usage';
@@ -156,16 +156,21 @@ function formatResetCountdown(resetsAt: string | null | undefined, now: number):
 function accountSublines(result: ProviderUsage, evidence: UsageEvidence, now: number, headline: WidgetWindow | null): string[] {
   if (evidence.state !== 'fresh' && !evidence.lastKnown) return [];
   if (result.account.provider === 'antigravity') {
-    const windows = antigravityWindows(result.data as AntigravityUsagePayload | undefined);
+    const data = result.data as AntigravityUsagePayload | undefined;
+    const windows = antigravityWindows(data);
     const headlineIndex = windows.findIndex(window => window.label === headline?.label
       && window.usedPercent !== null && 100 - window.usedPercent === headline.remainingPercent);
-    return windows
+    const lines = windows
       .filter((_, index) => index !== headlineIndex)
       .map(window => {
         const value = window.remainingPercent === null ? '—' : `${Math.round(window.remainingPercent)}% left`;
-        const reset = formatResetCountdown(window.cooldownUntil ?? window.resetsAt, now);
+        const reset = window.remainingPercent === 100 ? '' : formatResetCountdown(window.resetsAt, now);
         return `${window.label} ${value}${reset ? ` · ${reset}` : ''}`;
       });
+    const groups = Array.isArray(data?.groups) ? data.groups : [];
+    if (groups.some(group => group && antigravityGroupKey(group) === 'argon')
+      && !windows.some(window => window.groupKey === 'argon')) lines.push('Argon ok');
+    return lines;
   }
   if (result.account.provider === 'cursor') {
     const summary = cursorOnDemandSummary(result.data as CursorUsagePayload | undefined);
