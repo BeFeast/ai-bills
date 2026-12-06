@@ -20,6 +20,29 @@ const ledger = (date: string) => ({ generated: new Date(now - 60_000).toISOStrin
   { name: 't3-claude', priced_api_equivalent_usd: 0, tokens: 289097590, requests: 1442 }] } } });
 
 describe('widget payload', () => {
+  it('shows Antigravity pool windows separately and leads with the tightest reported bucket', () => {
+    const antigravity: ProviderUsage = {
+      account: account('anti', 'antigravity', 'Antigravity'), ok: true, fetchedAt: new Date(now).toISOString(),
+      sourceUrl: 'snapshot',
+      data: { groups: [
+        { key: 'gemini', buckets: [
+          { window: '5h', remaining_percent: 78, resets_at: '2026-09-23T19:01:00Z' },
+          { window: 'weekly', remaining_percent: 94 },
+        ] },
+        { key: 'claude_gpt', buckets: [
+          { window: '5h', remaining_percent: 100 },
+          { window: 'weekly', remaining_percent: 0, resets_at: '2026-09-26T15:00:00Z', exhausted: true },
+        ] },
+      ] },
+    };
+    const [row] = buildWidgetPayload({ usage: usage([antigravity]), snapshot: { body: {}, version: null }, now, timezone: 'UTC' }).accounts;
+    expect(row.headline).toMatchObject({ label: 'Claude/GPT weekly', remainingPercent: 0, exhausted: true });
+    expect(row.windows.map(w => [w.label, w.remainingPercent, w.scoped])).toEqual([
+      ['Claude/GPT weekly', 0, true], ['Gemini 5h', 78, true], ['Gemini weekly', 94, true], ['Claude/GPT 5h', 100, true],
+    ]);
+    expect(row.sublines).toEqual(['Gemini 5h 78% left · resets in 2h 1m', 'Gemini weekly 94% left', 'Claude/GPT 5h 100% left']);
+  });
+
   it('reports the same windows as the Overview hero and sorts the tightest account first', () => {
     const work = claude('work', one, 40, 10); const personal = claude('personal', two, 5, 3, 2, 30);
     const payload = buildWidgetPayload({ usage: usage([personal, work]), snapshot: { body: ledger('2026-09-23'), version: new Date(now - 4 * 60_000).toISOString() }, now, timezone: 'UTC' });
