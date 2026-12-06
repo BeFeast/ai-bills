@@ -654,11 +654,15 @@ class AttemptIndex:
                               SELECT {winner} FROM pairs WHERE {wins} AND {loser}_epoch IS NOT NULL)""")
         # Section 5, fingerprint join: natives in (ts, digest) order take the nearest unconsumed proxy winner
         # that took part in no exact join. Two rows that both carry upstream ids never fingerprint-join.
+        eligible_native = """via = 'direct' AND keep = 1 AND joined = 0 AND codex = 0
+                             AND fp IS NOT NULL AND epoch IS NOT NULL"""
+        # Seek to the next page in timestamp order without scanning and sorting the remaining ledger.
+        db.execute(f"CREATE INDEX obs_fingerprint_native ON obs(epoch, digest, seq) WHERE {eligible_native}")
         last = (float("-inf"), "", -1)
         while True:
-            natives = db.execute("""SELECT epoch, digest, seq, fp, EXISTS (SELECT 1 FROM ident_up WHERE wseq = obs.seq)
-                FROM obs WHERE via = 'direct' AND keep = 1 AND joined = 0 AND codex = 0 AND fp IS NOT NULL
-                AND epoch IS NOT NULL AND (epoch, digest, seq) > (?, ?, ?)
+            natives = db.execute(f"""SELECT epoch, digest, seq, fp, EXISTS (SELECT 1 FROM ident_up WHERE wseq = obs.seq)
+                FROM obs INDEXED BY obs_fingerprint_native
+                WHERE {eligible_native} AND (epoch, digest, seq) > (?, ?, ?)
                 ORDER BY epoch, digest, seq LIMIT ?""", (*last, IDENTITY_BATCH)).fetchall()
             if not natives:
                 break

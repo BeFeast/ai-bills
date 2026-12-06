@@ -183,6 +183,16 @@ class AttemptIdentityProperties(unittest.TestCase):
         self.check([served, first, second], requests=None, status='partial', confirmed_requests=1,
                    confirmed_tokens=17, unreconciled_native=1, accounts=[('proxy-account', 17, 1)])
 
+    def test_fingerprint_join_crosses_pages_with_equal_timestamps(self):
+        proxies = [proxy(correlation=f'p{i}', tokens={'out': i}) for i in range(1, 5)]
+        natives = [native(f'n{i}', account='native@example.test', out=i) for i in range(1, 6)]
+        rows = list(reversed(natives)) + proxies
+        expected = self.summary(rows)
+        self.assertEqual(expected['requests'], 5)
+        self.assertEqual(expected['tokens_total'], 75)
+        with patch.object(REPORT, 'IDENTITY_BATCH', 2):
+            self.assertEqual(self.summary(rows), expected)
+
     # Review round on #170. Join keys are the union over all copies of one identity (design section 4).
     def test_native_snapshot_without_upstream_keeps_the_upstream_of_an_earlier_snapshot(self):
         served = proxy(upstream='up1')
