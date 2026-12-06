@@ -2,7 +2,7 @@ import { summarizeT3State, type T3Summary } from './t3-state';
 import { readWidgetPreferences } from './widget-preferences';
 import { loadConfig } from './config';
 import { accountWindows, LOW_REMAINING_PERCENT, type HeroWindow } from './limits-hero';
-import { antigravityGroupKey, antigravityWindows, claudeWindows, cursorOnDemandSummary, xaiOnDemandSummary, type AntigravityUsagePayload, type ClaudeUsagePayload, type CursorUsagePayload, type MetaUsagePayload, type QuotaTone, type XaiUsagePayload } from './usage';
+import { antigravityWindows, claudeWindows, cursorOnDemandSummary, xaiOnDemandSummary, type AntigravityUsagePayload, type ClaudeUsagePayload, type CursorUsagePayload, type MetaUsagePayload, type QuotaTone, type XaiUsagePayload } from './usage';
 import { groups, type OverviewUsageGroup } from './overview';
 import { readSnapshot, type Scope } from './storage';
 import { isPendingObservation, type ProviderUsage } from './usage';
@@ -29,7 +29,7 @@ export type WidgetAccount = {
   limiting: WidgetWindow | null;
   /**
    * The window the bar leads with: the tightest account-wide window. A model-scoped allowance at 0 % reads
-   * as "limits gone" in a bar when every other model still answers, so it only leads when nothing else is known.
+   * as "limits gone" in a bar when every other model still answers, so it leads only when nothing else is known. Antigravity leads with the tightest of its independent pools.
    */
   headline: WidgetWindow | null;
   /** Account-wide windows first (tightest first), then the model-scoped ones. */
@@ -153,48 +153,20 @@ function formatResetCountdown(resetsAt: string | null | undefined, now: number):
   return `resets in ${Math.max(1, minutes)}m`;
 }
 
-function antigravitySublines(data: AntigravityUsagePayload | undefined, now: number): string[] {
-  if (!data) return [];
-  const rawGroups = Array.isArray(data.groups) ? data.groups : [];
-  const allWindows = antigravityWindows(data);
-  const lines: string[] = [];
-
-  const formatGroupLine = (groupKey: 'claude_gpt' | 'argon', title: string) => {
-    const group = rawGroups.find(item => item && antigravityGroupKey(item) === groupKey);
-    const groupWindows = allWindows.filter(item => item.groupKey === groupKey);
-    if (!group && !groupWindows.length) return;
-    const cooldownUntil = group?.cooldown_until ?? groupWindows.find(w => w.cooldownUntil)?.cooldownUntil ?? null;
-    if (cooldownUntil) {
-      const reset = formatResetCountdown(cooldownUntil, now);
-      lines.push(`${title} cooldown${reset ? ` · ${reset}` : ''}`);
-      return;
-    }
-    const numeric = groupWindows.filter(w => w.remainingPercent !== null);
-    if (numeric.length) {
-      const tightest = numeric.reduce((best, item) => (item.remainingPercent! < best.remainingPercent! ? item : best));
-      const exhausted = numeric.some(w => w.exhausted);
-      const reset = (exhausted || (tightest.remainingPercent ?? 100) < LOW_REMAINING_PERCENT)
-        ? formatResetCountdown(tightest.resetsAt, now)
-        : '';
-      if (numeric.length > 1) {
-        const parts = numeric.map(w => `${w.window} ${Math.round(w.remainingPercent!)}%`);
-        lines.push(`${title} ${parts.join(' · ')}${reset ? ` (${reset})` : ''}`);
-      } else {
-        lines.push(`${title} ${Math.round(tightest.remainingPercent!)}% left${reset ? ` · ${reset}` : ''}`);
-      }
-      return;
-    }
-    lines.push(`${title} ok`);
-  };
-
-  formatGroupLine('claude_gpt', 'Claude/GPT');
-  formatGroupLine('argon', 'Argon');
-  return lines;
-}
-
-function accountSublines(result: ProviderUsage, evidence: UsageEvidence, now: number): string[] {
+function accountSublines(result: ProviderUsage, evidence: UsageEvidence, now: number, headline: WidgetWindow | null): string[] {
   if (evidence.state !== 'fresh' && !evidence.lastKnown) return [];
-  if (result.account.provider === 'antigravity') return antigravitySublines(result.data as AntigravityUsagePayload | undefined, now);
+  if (result.account.provider === 'antigravity') {
+    const windows = antigravityWindows(result.data as AntigravityUsagePayload | undefined);
+    const headlineIndex = windows.findIndex(window => window.label === headline?.label
+      && window.usedPercent !== null && 100 - window.usedPercent === headline.remainingPercent);
+    return windows
+      .filter((_, index) => index !== headlineIndex)
+      .map(window => {
+        const value = window.remainingPercent === null ? '—' : `${Math.round(window.remainingPercent)}% left`;
+        const reset = formatResetCountdown(window.cooldownUntil ?? window.resetsAt, now);
+        return `${window.label} ${value}${reset ? ` · ${reset}` : ''}`;
+      });
+  }
   if (result.account.provider === 'cursor') {
     const summary = cursorOnDemandSummary(result.data as CursorUsagePayload | undefined);
     return summary ? [summary] : [];
@@ -220,20 +192,21 @@ function widgetAccount(result: ProviderUsage, now: number): WidgetAccount {
   const evidence = usageEvidence(result, now);
   const { windows: heroWindows, limiting: heroLimiting } = accountWindows(result, now);
   const scoped = scopedModels(result);
-  const antigravitySecondary = result.account.provider === 'antigravity'
-    ? new Set(antigravityWindows(result.data as AntigravityUsagePayload | undefined).filter(item => item.groupKey !== 'gemini').map(item => item.label))
-    : new Set<string>();
+  const antigravity = result.account.provider === 'antigravity';
   const drain = result.creditDrain ?? creditDrain(result, []);
   // The spent window carries the note (the limiting one when the provider reports the limit without a 100 % window).
   const spent = drain ? heroWindows.filter(window => window.remainingPercent === 0) : [];
   const marked = new Set(spent.length ? spent : drain && heroLimiting ? [heroLimiting] : []);
-  const windows = heroWindows.map(window => ({ ...window, scoped: scoped.has(window.label) || antigravitySecondary.has(window.label), ...(marked.has(window) ? { label: `${window.label} (${PAYING_FROM_CREDITS})` } : {}) }));
+  const windows = heroWindows.map(window => ({ ...window, scoped: antigravity || scoped.has(window.label), ...(marked.has(window) ? { label: `${window.label} (${PAYING_FROM_CREDITS})` } : {}) }));
   const general = windows.filter(window => !window.scoped).sort(byRemaining);
   const model = windows.filter(window => window.scoped).sort(byRemaining);
   // The hero's limiting entry by position: the copies above keep heroWindows' order, and labels are not unique by contract.
   const limitingIndex = heroLimiting ? heroWindows.indexOf(heroLimiting) : -1;
   const limiting = limitingIndex >= 0 ? windows[limitingIndex] : null;
-  const sublines = accountSublines(result, evidence, now);
+  // Antigravity has separate provider pools. Lead with one observed window and let
+  // the clients render every other pool separately through the existing sublines.
+  const headline = antigravity ? limiting : general[0] ?? model[0] ?? null;
+  const sublines = accountSublines(result, evidence, now, headline);
   const statusLabel = accountStatusLabel(result, evidence, windows);
   return {
     ...base,
@@ -241,7 +214,7 @@ function widgetAccount(result: ProviderUsage, now: number): WidgetAccount {
     message: evidence.state === 'fresh' ? null : evidence.message,
     observedAt: result.fetchedAt || null,
     limiting,
-    headline: general[0] ?? model[0] ?? null,
+    headline,
     windows: [...general, ...model],
     creditDrain: drain,
     ...(statusLabel ? { statusLabel } : {}),
