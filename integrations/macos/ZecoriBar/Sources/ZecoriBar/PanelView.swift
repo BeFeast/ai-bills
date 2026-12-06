@@ -104,7 +104,7 @@ struct AccountRow: View {
 
     private var standardRow: some View {
         let alarming = Presenter.accountAlarming(account)
-        VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
                 Text(account.label).font(.body.weight(.bold)).lineLimit(1)
                 Spacer()
