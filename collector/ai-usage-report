@@ -696,8 +696,8 @@ class AttemptIndex:
     def close(self):
         self.db.close()
 
-def _selected(rows, kept):
-    """Rows whose position is kept, with the exact join's account/provider and the identity's time carried over."""
+def _selected_entries(rows, kept):
+    """Kept input positions and rows with any values carried over from their identity or join."""
     wanted = next(kept, None)
     for seq, row in enumerate(rows):
         if wanted is None:
@@ -721,7 +721,10 @@ def _selected(rows, kept):
                 "client": client, "provider": proxy_provider, "account": proxy_account,
                 "auth_type": auth_type, "billing_mode": billing_mode,
             }
-        yield dict(row, **carry) if carry else row
+        yield seq, dict(row, **carry) if carry else row
+
+def _selected(rows, kept):
+    return (row for _, row in _selected_entries(rows, kept))
 
 def rows_for(day, keymap=None, *, start=None, end=None, include_proxy_attribution=False,
              observation_bounds=None):
@@ -797,109 +800,98 @@ def is_rate_limited(row):
     except (TypeError, ValueError):
         return False
 
-def rollup(defaults, models, days=30, projects=None):
-    """Day, full current-calendar-month and rolling-24h projections over the preserved ledger.
+ROLLUP_DIMENSIONS = ("client", "model", "via", "account", "upstream", "project")
 
-    `today` and `month` follow the report timezone; `last_24h` is a rolling window of
-    wall-clock instants, so it never empties at midnight and is timezone independent.
-    """
-    today = local_day()
+def usage_bucket():
+    return {
+        "total": collections.Counter(),
+        "unreconciled": collections.Counter(),
+        "dims": {dim: collections.defaultdict(collections.Counter) for dim in ROLLUP_DIMENSIONS},
+        "latest": {dim: {} for dim in ("account", "upstream")},
+        "unpriced": collections.Counter(),
+        "estimated": collections.defaultdict(collections.Counter),
+        "estimated_from": {},
+        "group_estimates": {dim: collections.defaultdict(dict) for dim in ROLLUP_DIMENSIONS},
+    }
+
+def rollup_contribution(row, defaults, models, resolved, rules):
+    api, marginal, priced, estimated, source = price_row(row, defaults, models, resolved)
+    counts = known_token_counts(row)
+    tokens = sum(counts.values())
+    known = token_usage_known(row)
+    unpriced = not priced and tokens > 0 and known
+    instant = parse_ts(row.get("ts"))
+    model = row.get("model") or "?"
+    account = row.get("account") or "?"
+    stats = dict(
+        counts, api_micro=round(api * 1e6), marg_micro=round((marginal or 0) * 1e6),
+        marg_unknown=int(marginal is None), api_unknown=int(unpriced or not known),
+        est_micro=round((estimated or 0) * 1e6), est_requests=int(unpriced and estimated is not None),
+        unpriced_requests=int(unpriced and estimated is None), tokens=tokens,
+        token_usage_unknown=int(not known), requests=1, failed=int(bool(row.get("failed"))),
+        rate_limited=int(is_rate_limited(row)),
+    )
+    keys = (row.get("client") or "?", model, row.get("via") or "?", account,
+            (row.get("provider") or "?", account), project_of(row, rules))
+    return stats, row.get("accounting_status"), keys, tokens if unpriced else 0, source, instant.timestamp() if instant else None
+
+def add_contribution(bucket, contribution):
+    stats, status, keys, unpriced_tokens, source, epoch = contribution
+    if status in UNRECONCILED_STATUSES:
+        unresolved = bucket["unreconciled"]
+        unresolved.update(stats)
+        if status == UNRECONCILED_LEGACY:
+            unresolved["legacy"] += 1
+            unresolved["legacy_tokens"] += stats["tokens"]
+        return
+    bucket["total"].update(stats)
+    model = keys[1]
+    if unpriced_tokens:
+        bucket["unpriced"][model] += unpriced_tokens
+        if source is not None:
+            bucket["estimated"][model].update(tokens=unpriced_tokens, micro=stats["est_micro"])
+            bucket["estimated_from"][model] = source
+    for dim, key in zip(ROLLUP_DIMENSIONS, keys):
+        if dim == "upstream":
+            key = tuple(key)
+        bucket["dims"][dim][key].update(stats)
+        if source is not None and unpriced_tokens:
+            bucket["group_estimates"][dim][key][model] = source
+        latest = bucket["latest"].get(dim)
+        if latest is not None and epoch is not None and (key not in latest or epoch > latest[key]):
+            latest[key] = epoch
+
+def rollup_dates(today, now, days):
     month = today[:7]
-    now = utc_now()
     window_start = now - timedelta(hours=ROLLING_WINDOW_HOURS)
     cutoff = (date.fromisoformat(today) - timedelta(days=days)).isoformat()
     first_day = min(cutoff, month + "-01", local_day(window_start.isoformat()))
+    return month, window_start, cutoff, first_day
+
+def rollup(defaults, models, days=30, projects=None):
+    """Resolve and aggregate a full ledger snapshot without a persistent cache."""
+    today, now = local_day(), utc_now()
+    month, window_start, cutoff, first_day = rollup_dates(today, now, days)
+    periods = {name: usage_bucket() for name in ("today", "month", "last_24h")}
     per_day = collections.defaultdict(collections.Counter)
-    # `upstream` groups by provider and account: one email can serve several providers,
-    # and upstream-key providers are identified by provider alone.
-    dims = ("client", "model", "via", "account", "upstream", "project")
     rules = load_projects() if projects is None else projects
-    periods = {key: {"total": collections.Counter(), "unreconciled": collections.Counter(),
-                     "dims": {dim: collections.defaultdict(collections.Counter) for dim in dims},
-                     "latest": {dim: {} for dim in ("account", "upstream")}, "unpriced": collections.Counter(),
-                     "estimated": collections.defaultdict(collections.Counter), "estimated_from": {},
-                     "group_estimates": {dim: collections.defaultdict(dict) for dim in dims}}
-               for key in ("today", "month", "last_24h")}
     resolved = {}
-
-    def add(counter, row, api, marginal, priced, tokens, estimated=None):
-        counter["api_micro"] += round(api * 1e6)
-        counter["marg_micro"] += round((marginal or 0) * 1e6)
-        counter["marg_unknown"] += marginal is None
-        # A row without billable tokens costs nothing at any price (failed probes, 404s):
-        # only billable tokens without a verified price leave the API-equivalent unknown.
-        # Incomplete token evidence is not zero usage and leaves it unknown as well.
-        known = token_usage_known(row)
-        unverified = not priced and tokens > 0 and known
-        counter["api_unknown"] += unverified or not known
-        if unverified and estimated is not None:
-            counter["est_micro"] += round(estimated * 1e6)
-            counter["est_requests"] += 1
-        elif unverified:
-            counter["unpriced_requests"] += 1
-        counter["tokens"] += tokens
-        counter["token_usage_unknown"] += not known
-        counter["requests"] += 1
-        counter["failed"] += bool(row.get("failed"))
-        counter["rate_limited"] += is_rate_limited(row)
-        for field, amount in known_token_counts(row).items():
-            counter[field] += amount
-
-    def group_key(row, dim):
-        if dim == "upstream":
-            return (row.get("provider") or "?", row.get("account") or "?")
-        if dim == "project":
-            return project_of(row, rules)
-        return row.get(dim) or "?"
-
     for row in rows_for(None, start=date.fromisoformat(first_day), end=date.fromisoformat(today)):
         day = local_day(row.get("ts"))
         if not day or day > today:
             continue
-        instant = parse_ts(row.get("ts"))
+        contribution = rollup_contribution(row, defaults, models, resolved, rules)
+        stats, status, _, _, _, epoch = contribution
+        if day >= cutoff and status not in UNRECONCILED_STATUSES:
+            per_day[day].update(stats)
         selected = (("today", day == today), ("month", day.startswith(month + "-")),
-                    ("last_24h", instant is not None and instant >= window_start))
-        api, marginal, priced, estimated, source = price_row(row, defaults, models, resolved)
-        tokens = sum(known_token_counts(row).values())
-        known = token_usage_known(row)
-        if row.get("accounting_status") in UNRECONCILED_STATUSES:
-            for name, chosen in selected:
-                if chosen:
-                    add(periods[name]["unreconciled"], row, api, marginal, priced, tokens, estimated)
-                    # A legacy copy that may duplicate one of several attempts (docs/usage-attempt-identity.md).
-                    if row["accounting_status"] == UNRECONCILED_LEGACY:
-                        periods[name]["unreconciled"]["legacy"] += 1
-                        periods[name]["unreconciled"]["legacy_tokens"] += tokens
-            # The retained observations remain readable via rows_for; neither
-            # trends nor ranked unique-usage totals combine them with proxy data.
-            continue
-        if day >= cutoff:
-            add(per_day[day], row, api, marginal, priced, tokens, estimated)
-        model = row.get("model") or "?"
+                    ("last_24h", epoch is not None and epoch >= window_start.timestamp()))
         for name, chosen in selected:
-            if not chosen:
-                continue
-            period = periods[name]
-            add(period["total"], row, api, marginal, priced, tokens, estimated)
-            # `unpriced` keeps its meaning (no verified price); `estimated` is the subset
-            # an earlier version could cost, with the model that supplied the price. A row
-            # with incomplete token evidence is not "unpriced" (it may have a confirmed
-            # tariff) — it stays out, so this never grows while unpriced_requests stays 0.
-            if not priced and tokens and known:
-                period["unpriced"][model] += tokens
-                if estimated is not None:
-                    period["estimated"][model]["tokens"] += tokens
-                    period["estimated"][model]["micro"] += round(estimated * 1e6)
-                    period["estimated_from"][model] = source
-            for dim, groups in period["dims"].items():
-                key = group_key(row, dim)
-                add(groups[key], row, api, marginal, priced, tokens, estimated)
-                if estimated is not None and not priced and tokens:
-                    period["group_estimates"][dim][key][model] = source
-                latest = period["latest"].get(dim)
-                if latest is not None and instant is not None and (key not in latest or instant > latest[key]):
-                    latest[key] = instant
+            if chosen:
+                add_contribution(periods[name], contribution)
+    return render_rollup(periods, per_day, today, now, month, window_start, cutoff, rules)
 
+def render_rollup(periods, per_day, today, now, month, window_start, cutoff, rules):
     def amounts(counter):
         # api_equivalent_usd / priced_api_equivalent_usd stay verified-only; an estimate is
         # its own figure, and unpriced_requests counts billable rows with no price at all.
@@ -953,7 +945,7 @@ def rollup(defaults, models, days=30, projects=None):
                 if dim == "upstream":
                     entry["provider"] = key[0]
                 if dim in ("account", "upstream"):
-                    entry["last_request_at"] = stamp(latest[key]) if key in latest else None
+                    entry["last_request_at"] = stamp(datetime.fromtimestamp(latest[key], timezone.utc)) if key in latest else None
                 sources = period["group_estimates"][dim].get(key)
                 if sources:
                     entry["estimated_from"] = dict(sorted(sources.items()))
@@ -967,17 +959,380 @@ def rollup(defaults, models, days=30, projects=None):
             "trend": [{"date": day, **amounts(value), "tokens": value["tokens"], "token_usage_unknown": value["token_usage_unknown"]}
                       for day, value in sorted(per_day.items()) if day >= cutoff]}
 
+# The rollup state is disposable. Observations and byte checkpoints commit together,
+# while the append-only JSON ledger remains the source of truth.
+UNTIMED_HOUR = -(2 ** 63)
+BUCKET_GROUPS = ("dims", "latest", "group_estimates")
+ROLLUP_STATE_SUFFIX = ".v1.state.sqlite"
+ROLLUP_COMPONENT_LIMIT = 50_000
+
+def encode_bucket(bucket):
+    wire = dict(bucket)
+    for field in BUCKET_GROUPS:
+        wire[field] = {dim: list(values.items()) for dim, values in bucket[field].items()}
+    return json.dumps(wire, separators=(",", ":"), ensure_ascii=False)
+
+def merge_bucket(target, encoded):
+    source = json.loads(encoded)
+    for field in ("total", "unreconciled", "unpriced"):
+        target[field].update(source[field])
+    for model, counts in source["estimated"].items():
+        target["estimated"][model].update(counts)
+    target["estimated_from"].update(source["estimated_from"])
+    for field in BUCKET_GROUPS:
+        for dim, values in source[field].items():
+            groups = target[field][dim]
+            for key, value in values:
+                if dim == "upstream":
+                    key = tuple(key)
+                if field == "latest":
+                    if key not in groups or value > groups[key]:
+                        groups[key] = value
+                else:
+                    groups[key].update(value)
+
+ROLLUP_STATE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cursors (
+    path TEXT PRIMARY KEY, device INTEGER, inode INTEGER, offset INTEGER, guard BLOB
+);
+CREATE TABLE IF NOT EXISTS observations (
+    seq INTEGER PRIMARY KEY, body BLOB NOT NULL, fp TEXT, side TEXT, epoch REAL
+);
+CREATE INDEX IF NOT EXISTS observation_fingerprint ON observations(fp, side, epoch) WHERE fp IS NOT NULL;
+CREATE TABLE IF NOT EXISTS links (key TEXT, seq INTEGER, PRIMARY KEY(key, seq)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS links_seq ON links(seq, key);
+CREATE TABLE IF NOT EXISTS retained (
+    seq INTEGER PRIMARY KEY, day TEXT, hour INTEGER, epoch REAL, contribution TEXT NOT NULL, managed BLOB
+);
+CREATE INDEX IF NOT EXISTS retained_hour ON retained(day, hour, seq);
+CREATE INDEX IF NOT EXISTS retained_epoch ON retained(hour, epoch, day);
+CREATE INDEX IF NOT EXISTS retained_managed ON retained(seq) WHERE managed IS NOT NULL;
+CREATE TABLE IF NOT EXISTS hours (day TEXT, hour INTEGER, payload TEXT, PRIMARY KEY(day, hour)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS rolling_hours ON hours(hour, day);
+CREATE TABLE IF NOT EXISTS days (day TEXT PRIMARY KEY, payload TEXT) WITHOUT ROWID;
+CREATE TEMP TABLE changed (seq INTEGER PRIMARY KEY);
+"""
+
+def routing_stamp():
+    if not ROUTING_DB:
+        return ""
+    state = []
+    for path in (Path(ROUTING_DB).expanduser(), Path(ROUTING_DB + "-wal").expanduser()):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            state.append(None)
+        else:
+            state.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+    return json.dumps(state)
+
+def rollup_state_signature(defaults, models, rules, keymap):
+    # Invalidate derived state on semantic input changes, without storing any keymap values here.
+    digest = hashlib.sha256(Path(__file__).read_bytes())
+    digest.update(json.dumps([str(REPORT_TZ), defaults, models, rules, keymap], sort_keys=True, default=str).encode())
+    return digest.hexdigest()
+
+class IncrementalRollup:
+    def __init__(self, db, scratch, defaults, models, rules, keymap):
+        self.db = db
+        self.scratch = scratch
+        self.defaults, self.models, self.rules, self.keymap = defaults, models, rules, keymap
+        self.resolved_prices = {}
+        self.hours_changed = set()
+
+    def metadata(self, key):
+        row = self.db.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_metadata(self, key, value):
+        self.db.execute("REPLACE INTO metadata VALUES (?, ?)", (key, value))
+
+    def reset(self):
+        for table in ("cursors", "observations", "links", "retained", "hours", "days"):
+            self.db.execute(f"DELETE FROM {table}")
+
+    def append(self, paths):
+        previous = {row[0]: row[1:] for row in self.db.execute("SELECT * FROM cursors")}
+        if previous.keys() - paths.keys():
+            return None
+        # Validate all saved offsets before inserting anything into the transaction.
+        for path, (dev, inode, offset, guard) in previous.items():
+            with open(path, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (info.st_dev, info.st_ino) != (dev, inode) or paths[path] < offset:
+                    return None
+                stream.seek(offset - len(guard))
+                if stream.read(len(guard)) != guard:
+                    return None
+        first = self.db.execute("SELECT COALESCE(MAX(seq), 0) FROM observations").fetchone()[0] + 1
+        for path, size in paths.items():
+            with open(path, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                saved = previous.get(path)
+                if (saved and (info.st_dev, info.st_ino) != saved[:2]) or info.st_size < size:
+                    raise OSError("Ledger partition changed while opening the snapshot")
+                offset = saved[2] if saved else 0
+                if saved and size == offset:
+                    continue
+                stream.seek(offset)
+                while stream.tell() < size:
+                    line_offset = stream.tell()
+                    line = stream.readline(size - line_offset)
+                    if not line.endswith(b"\n"):
+                        stream.seek(line_offset)
+                        break
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if row.get("terminal") is not None:
+                        continue
+                    self.store_observation(row, line)
+                offset = stream.tell()
+                stream.seek(max(0, offset - 256))
+                guard = stream.read(min(offset, 256))
+                self.db.execute("REPLACE INTO cursors VALUES (?, ?, ?, ?, ?)",
+                                (path, info.st_dev, info.st_ino, offset, guard))
+        return first
+
+    def store_observation(self, row, body):
+        instant = parse_ts(row.get("ts"))
+        epoch = instant.timestamp() if instant else None
+        via = row.get("via")
+        side = ("proxy" if via == "proxy" else
+                "native" if via == "direct" and row.get("native_kind") != "codex" else None)
+        marker = fingerprint(row) if side else None
+        seq = self.db.execute("INSERT INTO observations(body, fp, side, epoch) VALUES (?, ?, ?, ?)",
+                              (body, _key(*marker) if marker else None, side, epoch)).lastrowid
+        keys = attempt_keys(row, instant)
+        # Keyless rows are reconciled by content. Identified rows already share at least one key.
+        links = keys.values() if keys else (_key("digest", row_digest(row)),)
+        self.db.executemany("INSERT INTO links VALUES (?, ?)", ((key, seq) for key in links))
+
+    def impacted(self, first):
+        # Every reconciliation operation is local to a connected component of exact
+        # keys or possible fingerprint joins. Follow the union over all copies, even
+        # copies that currently lose. A winner with no time may inherit a copy's time.
+        pending = list(self.db.execute(
+            "SELECT seq, fp, side, epoch FROM observations WHERE seq >= ? LIMIT ?",
+            (first, ROLLUP_COMPONENT_LIMIT + 1)))
+        if len(pending) > ROLLUP_COMPONENT_LIMIT:
+            return None
+        seen = {row[0] for row in pending}
+        visited_keys = set()
+        visited_fingerprints = set()
+        for seq, fp, side, epoch in pending:
+            for (key,) in self.db.execute("SELECT key FROM links WHERE seq = ?", (seq,)):
+                if key in visited_keys:
+                    continue
+                visited_keys.add(key)
+                if not self.extend_impact(pending, seen, self.db.execute(
+                        "SELECT o.seq, o.fp, o.side, o.epoch FROM links l JOIN observations o ON o.seq = l.seq WHERE l.key = ?", (key,))):
+                    return None
+            if fp is not None and (fp, side, epoch) not in visited_fingerprints:
+                visited_fingerprints.add((fp, side, epoch))
+                opposite = "native" if side == "proxy" else "proxy"
+                sql = "SELECT seq, fp, side, epoch FROM observations WHERE fp = ? AND side = ?"
+                params = (fp, opposite)
+                if epoch is not None:
+                    sql += " AND (epoch IS NULL OR epoch BETWEEN ? AND ?)"
+                    params += (epoch - FINGERPRINT_WINDOW_SECONDS, epoch + FINGERPRINT_WINDOW_SECONDS)
+                if not self.extend_impact(pending, seen, self.db.execute(sql, params)):
+                    return None
+        return seen
+
+    @staticmethod
+    def extend_impact(pending, seen, neighbors):
+        for row in neighbors:
+            if row[0] not in seen:
+                seen.add(row[0])
+                pending.append(row)
+                if len(pending) > ROLLUP_COMPONENT_LIMIT:
+                    return False
+        return True
+
+    def reproject(self, impacted=None):
+        if impacted is None:
+            self.db.execute("DELETE FROM retained")
+            source = "FROM observations ORDER BY seq"
+        else:
+            if not impacted:
+                return
+            self.db.execute("DELETE FROM changed")
+            self.db.executemany("INSERT INTO changed VALUES (?)", ((seq,) for seq in impacted))
+            self.hours_changed.update(self.db.execute(
+                "SELECT r.day, r.hour FROM changed c CROSS JOIN retained r ON r.seq = c.seq"))
+            self.db.execute("DELETE FROM retained WHERE seq IN (SELECT seq FROM changed)")
+            source = "FROM changed c CROSS JOIN observations USING(seq) ORDER BY c.seq"
+
+        def records():
+            return (json.loads(body) for (body,) in self.db.execute("SELECT body " + source))
+
+        with tempfile.TemporaryDirectory(dir=self.scratch, prefix="attempt-index-") as temp:
+            index = AttemptIndex(temp)
+            try:
+                index.load(records())
+                index.resolve()
+                numbered = enumerate(self.db.execute("SELECT seq " + source))
+                batch = []
+                for ordinal, row in _selected_entries(records(), index.kept()):
+                    for position, (seq,) in numbered:
+                        if position == ordinal:
+                            break
+                    batch.append((seq, row))
+                    if len(batch) == 400:
+                        self.save_projected(batch)
+                        batch = []
+                self.save_projected(batch)
+            finally:
+                index.close()
+
+    def save_projected(self, batch):
+        rows = [row for _, row in batch]
+        for (seq, original), row in zip(batch, attribute_routing(rows)):
+            if row.get("via") == "direct" and row.get("native_kind") != "codex" and not row.get("account"):
+                row = dict(row, accounting_status=UNRECONCILED_NATIVE)
+            account = credential_label(row.get("account"), self.keymap)
+            if account != row.get("account"):
+                row = dict(row, account=account)
+            # Untimed observations belong to the current local day in the full report.
+            # Use a separate bucket so they move when the day changes without rescanning.
+            day = local_day(row["ts"]) if row.get("ts") is not None else ""
+            if not day and row.get("ts") is not None:
+                continue
+            contribution = rollup_contribution(row, self.defaults, self.models, self.resolved_prices, self.rules)
+            epoch = contribution[-1]
+            hour = int(epoch // 3600) if epoch is not None else UNTIMED_HOUR
+            packed = json.dumps(contribution, separators=(",", ":"), ensure_ascii=False)
+            managed = (json.dumps(original, ensure_ascii=False)
+                       if original.get("attempt_id") or original.get("managed_request_id") else None)
+            self.db.execute("REPLACE INTO retained VALUES (?, ?, ?, ?, ?, ?)", (seq, day, hour, epoch, packed, managed))
+            self.hours_changed.add((day, hour))
+
+    def refresh_routing(self):
+        # Routing data is maintained independently of the ledger and can become available
+        # after a record lands. Retain the pre-routing row only for managed observations.
+        rows = self.db.execute("SELECT seq, managed FROM retained WHERE managed IS NOT NULL ORDER BY seq")
+        while batch := rows.fetchmany(400):
+            self.save_projected([(seq, json.loads(row)) for seq, row in batch])
+
+    def accumulate(self, rows):
+        bucket = usage_bucket()
+        for (packed,) in rows:
+            add_contribution(bucket, json.loads(packed))
+        return bucket
+
+    def update_aggregates(self, full=False):
+        if full:
+            self.db.execute("DELETE FROM hours")
+            self.db.execute("DELETE FROM days")
+        for day, hour in sorted(self.hours_changed):
+            rows = self.db.execute("SELECT contribution FROM retained WHERE day = ? AND hour = ? ORDER BY seq",
+                                   (day, hour))
+            bucket = self.accumulate(rows)
+            if bucket["total"] or bucket["unreconciled"]:
+                self.db.execute("REPLACE INTO hours VALUES (?, ?, ?)", (day, hour, encode_bucket(bucket)))
+            else:
+                self.db.execute("DELETE FROM hours WHERE day = ? AND hour = ?", (day, hour))
+        for day in sorted({day for day, _ in self.hours_changed}):
+            bucket = usage_bucket()
+            for (payload,) in self.db.execute("SELECT payload FROM hours WHERE day = ? ORDER BY hour", (day,)):
+                merge_bucket(bucket, payload)
+            if bucket["total"] or bucket["unreconciled"]:
+                self.db.execute("REPLACE INTO days VALUES (?, ?)", (day, encode_bucket(bucket)))
+            else:
+                self.db.execute("DELETE FROM days WHERE day = ?", (day,))
+
+    def result(self, today, now, month, window_start, cutoff, first_day):
+        periods = {name: usage_bucket() for name in ("today", "month", "last_24h")}
+        per_day = collections.defaultdict(collections.Counter)
+        for day, payload in self.db.execute("SELECT day, payload FROM days WHERE day = '' OR day BETWEEN ? AND ?",
+                                            (first_day, today)):
+            day = day or today
+            if day == today:
+                merge_bucket(periods["today"], payload)
+            if day.startswith(month + "-"):
+                merge_bucket(periods["month"], payload)
+            if day >= cutoff:
+                counts = json.loads(payload)["total"]
+                if counts:
+                    per_day[day].update(counts)
+
+        # Merge complete hours. Only the boundary hour must be read at event granularity
+        # because the rolling window ends at the current second, not a calendar boundary.
+        start = window_start.timestamp()
+        boundary = int(start // 3600)
+        for (payload,) in self.db.execute("SELECT payload FROM hours WHERE hour > ? AND day <= ?", (boundary, today)):
+            merge_bucket(periods["last_24h"], payload)
+        for (packed,) in self.db.execute(
+            "SELECT contribution FROM retained INDEXED BY retained_epoch "
+            "WHERE hour = ? AND epoch >= ? AND day <= ? ORDER BY seq",
+            (boundary, start, today)):
+            add_contribution(periods["last_24h"], json.loads(packed))
+        return render_rollup(periods, per_day, today, now, month, window_start, cutoff, self.rules)
+
+def incremental_rollup(state_path, defaults, models, days=30, projects=None):
+    """Transactionally update a private, rebuildable projection of the ledger."""
+    today, now = local_day(), utc_now()
+    month, window_start, cutoff, first_day = rollup_dates(today, now, days)
+    if not os.path.isdir(LEDGER_DIR):
+        raise FileNotFoundError("Token ledger source is unavailable")
+    paths = dict(ledger_files(date.fromisoformat(first_day), date.fromisoformat(today)))
+    rules = load_projects() if projects is None else projects
+    keymap = load_keymap()
+    signature = rollup_state_signature(defaults, models, rules, keymap)
+    route_stamp = routing_stamp()
+    state = Path(state_path).expanduser().absolute()
+    fd = os.open(state, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    db = sqlite3.connect(state, timeout=30)
+    try:
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA synchronous = NORMAL")
+        db.execute("PRAGMA temp_store = FILE")
+        db.executescript(ROLLUP_STATE_SCHEMA)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            cache = IncrementalRollup(db, state.parent, defaults, models, rules, keymap)
+            first = cache.append(paths) if cache.metadata("signature") == signature else None
+            full = first is None
+            if full:
+                cache.reset()
+                cache.append(paths)
+                cache.reproject()
+            else:
+                impacted = cache.impacted(first)
+                full = impacted is None  # An unusually large component is cheaper to stream in full.
+                cache.reproject(impacted)
+                if not full and cache.metadata("routing") != route_stamp:
+                    cache.refresh_routing()
+            cache.update_aggregates(full=full)
+            cache.set_metadata("signature", signature)
+            cache.set_metadata("routing", route_stamp)
+            return cache.result(today, now, month, window_start, cutoff, first_day)
+    finally:
+        db.close()
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--day", default=local_day(), help="YYYY-MM-DD, or 'all'")
     ap.add_argument("--by", default="client", choices=["client", "model", "provider", "account", "via", "project"])
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--rollup", action="store_true", help="full dashboard payload on stdout")
+    ap.add_argument("--rollup-state", help="private SQLite state path for an incremental rollup")
     args = ap.parse_args()
 
     if args.rollup:
         d, m = load_pricing()
-        print(json.dumps(rollup(d, m), ensure_ascii=False))
+        state = args.rollup_state
+        if state is None and (cache_path := os.environ.get("AI_USAGE_ROLLUP_CACHE")):
+            state = cache_path + ROLLUP_STATE_SUFFIX
+        output = incremental_rollup(state, d, m) if state else rollup(d, m)
+        print(json.dumps(output, ensure_ascii=False))
         return
     day = None if args.day == "all" else args.day
 

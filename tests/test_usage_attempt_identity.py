@@ -193,6 +193,54 @@ class AttemptIdentityProperties(unittest.TestCase):
         with patch.object(REPORT, 'IDENTITY_BATCH', 2):
             self.assertEqual(self.summary(rows), expected)
 
+    def test_incremental_rollup_reconciles_late_copies_and_exact_window_boundaries(self):
+        state = Path(self.directory.name, 'rollup.sqlite')
+        first_clock = datetime(2026, 9, 30, 12, 0, 20, tzinfo=timezone.utc)
+        previous = Path(self.directory.name, 'ledger-2026-09-29.jsonl')
+        self.ledger.write_text('')
+        original_day = REPORT.local_day
+
+        def append(path, *rows):
+            with path.open('a') as output:
+                for row in rows:
+                    output.write(json.dumps(row) + '\n')
+
+        def both(clock):
+            with patch.object(REPORT, 'utc_now', return_value=clock), patch.object(
+                REPORT, 'local_day', side_effect=lambda ts=None: original_day(ts or clock.isoformat())
+            ):
+                cached = REPORT.incremental_rollup(state, {}, PRICES, projects=[])
+                self.assertEqual(cached, REPORT.rollup({}, PRICES, projects=[]))
+                return cached
+
+        complete = proxy(correlation='joined', ts='2026-09-29T12:00:30Z', upstream='call')
+        append(previous, proxy(correlation='joined', ts=complete['ts'], upstream='call', complete=False),
+               proxy(correlation='fuzzy', ts='2026-09-29T12:00:45Z'))
+        append(self.ledger, native('exact', upstream='call', account='native@example.test'),
+               dict(native('no-time', account='native@example.test'), ts=None))
+        cold = both(first_clock)
+        self.assertEqual(cold['last_24h']['requests'], 2)
+
+        # A late copy changes the winner and its date. An untimed copy can also acquire
+        # a matching time from a different observation of the same message.
+        append(self.ledger, complete, native('no-time', ts='2026-09-29T12:00:46Z',
+                                              account='native@example.test', out=1))
+        warm = both(first_clock)
+        self.assertEqual(warm['last_24h']['requests'], 3)
+        later = first_clock.replace(second=46)
+        self.assertEqual(both(later)['last_24h']['requests'], 1)
+        next_day = first_clock.replace(month=10, day=1)
+        self.assertEqual(both(next_day)['today']['requests'], 0)
+
+        # Replacing a partition invalidates the projection, including deltas on other files.
+        self.ledger.unlink()
+        append(self.ledger, proxy(correlation='other'))
+        self.assertEqual(both(first_clock)['today']['requests'], 1)
+
+        with patch.object(REPORT, 'ROLLUP_COMPONENT_LIMIT', 1):
+            append(self.ledger, proxy(correlation='bulk-1'), proxy(correlation='bulk-2'))
+            self.assertEqual(both(first_clock)['today']['requests'], 3)
+
     # Review round on #170. Join keys are the union over all copies of one identity (design section 4).
     def test_native_snapshot_without_upstream_keeps_the_upstream_of_an_earlier_snapshot(self):
         served = proxy(upstream='up1')

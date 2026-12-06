@@ -131,6 +131,29 @@ because the two read different ranges. This is accepted (manager decision
 ever produce such copies, the fix is a shared read range or a persistent
 identity index, not another window.
 
+### Incremental dashboard rollup
+
+When the cache runner sets `AI_USAGE_ROLLUP_CACHE`, `ai-usage-report --rollup`
+uses the private, rebuildable SQLite file at that path with the suffix
+`.v1.state.sqlite`. A plain `--rollup` uses the full projection.
+`--rollup --rollup-state FILE` can seed an isolated state file.
+
+Each transaction advances the byte offsets of complete JSON lines and refreshes
+the aggregates affected by that append. The index follows every exact key on
+each copy and potential fingerprint joins within the matching time window.
+When a row lacks a time, the index also considers the fingerprint links it
+could acquire through a dated copy. This lets a late observation displace a
+previous winner or change its bucket without a global replay. Final counts
+use calendar-day and hour aggregates. The partial hour at the rolling boundary
+is evaluated at observation timestamps.
+
+State is rebuilt when a selected partition is replaced, truncated, or ages out,
+or when the report code, pricing, project rules, timezone, or keymap changes.
+Unusually large reconciliation components fall back to streaming all indexed
+observations. The original ledger stays append-only and is sufficient to
+reconstruct the state. The SQLite file contains private ledger data and needs
+the same access protection as the source.
+
 ## 5. Native ↔ proxy join on winners
 
 The join runs only after both sides have been reduced to winners.
