@@ -1,7 +1,10 @@
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -92,18 +95,49 @@ class AllocationTests(unittest.TestCase):
                 rows_for.__globals__["LEDGER_DIR"] = directory
                 rows = list(rows_for(None, keymap={}, include_proxy_attribution=True))
                 plain = list(rows_for(None, keymap={}))
-                after_first = datetime(2026, 6, 15, 12, 0, 1, tzinfo=timezone.utc)
-                narrowed = list(rows_for(None, keymap={}, observation_bounds=(after_first, JUN)))
             finally:
                 rows_for.__globals__["LEDGER_DIR"] = previous
         self.assertEqual(len(rows), 2)
-        self.assertEqual(len(narrowed), 1)
         self.assertNotIn("proxy_attribution", next(r for r in plain if r["via"] == "direct"))
         self.assertEqual(next(r for r in rows if r["via"] == "direct")["proxy_attribution"]["client"], "external")
         result = allocate(rows)
         self.assertEqual(result["pools"][0]["lines"][0]["client"], "external")
         self.assertEqual(result["pools"][0]["counts"]["requests"], 2)
         self.assertEqual(result["pools"][0]["counts"]["api_micro"], 3000)
+
+    def test_cli_reconciles_adjacent_month_before_allocating_fees(self):
+        winner = attempt(ts="2025-08-20T12:00:00Z", upstream_request_id="same-call",
+                         ledger_schema_version=2, schema=2, quality="complete")
+        copy = attempt(tokens=4000, ts="2025-09-05T12:00:00Z", upstream_request_id="same-call")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "ledger-2025-08.jsonl").write_text(json.dumps(winner) + "\n")
+            (root / "ledger-2025-09.jsonl").write_text(json.dumps(copy) + "\n")
+            (root / "pricing.yml").write_text(json.dumps({"models": PRICES}))
+            (root / "policy.json").write_text(json.dumps({
+                "pools": [{**TEST_POOLS["seat-a"], "effective_month": "2025-08",
+                           "accounts": ["a@example.invalid"]}],
+                "consumers": CONSUMERS,
+            }))
+            env = {
+                **os.environ, "AI_USAGE_LEDGER_DIR": directory, "AI_USAGE_TIMEZONE": "UTC",
+                "AI_USAGE_PRICING": str(root / "pricing.yml"), "AI_USAGE_KEYMAP": str(root / "no-keymap"),
+                "AI_USAGE_ROUTING_DB": "",
+            }
+
+            def pool_for(day):
+                output = subprocess.check_output([
+                    sys.executable, str(ROOT / "collector" / "ai-usage-allocation"),
+                    "--policy", str(root / "policy.json"), "--day", day,
+                ], env=env, text=True)
+                return json.loads(output)["pools"][0]
+
+            august = pool_for("2025-08-20")
+            self.assertEqual(august["counts"]["requests"], 1)
+            self.assertEqual(august["lines"][0]["due_minor"], 20000)
+            september = pool_for("2025-09-05")
+            self.assertEqual(september["counts"].get("requests", 0), 0)
+            self.assertEqual(september["lines"], [])
 
     def test_verified_openai_standard_rates_and_unknown_cache_write(self):
         import yaml

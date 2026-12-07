@@ -719,8 +719,7 @@ def _selected(rows, kept):
             }
         yield dict(row, **carry) if carry else row
 
-def rows_for(day, keymap=None, *, start=None, end=None, include_proxy_attribution=False,
-             observation_bounds=None):
+def rows_for(day, keymap=None, *, start=None, end=None, include_proxy_attribution=False):
     # Preserve raw ledger; reconcile observations in the read projection only.
     # Account values are reduced to publishable labels on the way out (credential_label).
     keymap = load_keymap() if keymap is None else keymap
@@ -738,22 +737,13 @@ def rows_for(day, keymap=None, *, start=None, end=None, include_proxy_attributio
             pass  # not a date: nothing matches, but read as before
     files = list(ledger_files(start, end))
 
-    def observations():
-        for row in ledger_rows(files):
-            if observation_bounds is not None:
-                instant = parse_ts(row.get("ts"))
-                if instant is not None and not observation_bounds[0] <= instant < observation_bounds[1]:
-                    continue
-            yield row
-
     with tempfile.TemporaryDirectory(prefix="ai-usage-identity-") as directory:
         index = AttemptIndex(directory)
         try:
-            # Resolve identities over the same snapshot in both passes. Allocation only
-            # indexes its month and surrounding halo; normal rollups keep the whole snapshot.
-            index.load(observations())
+            # Resolve identities over the same snapshot in both passes.
+            index.load(ledger_rows(files))
             index.resolve()
-            for row in routed_rows(_selected(observations(), index.kept(include_proxy_attribution))):
+            for row in routed_rows(_selected(ledger_rows(files), index.kept(include_proxy_attribution))):
                 if day and local_day(row.get("ts")) != day:
                     continue
                 if row.get("via") == "direct" and row.get("native_kind") != "codex" and not row.get("account"):

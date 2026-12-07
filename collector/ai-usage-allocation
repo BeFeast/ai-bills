@@ -268,12 +268,8 @@ def main():
     # Backfill missing models from the versioned vendor list-price defaults.
     builtin = yaml.safe_load(Path(__file__).with_name("pricing.default.yml").read_text())
     prices = {**builtin["models"], **prices}
-    # Include nearby observations for joins across monthly partitions, while avoiding
-    # an index of unrelated weeks from the adjacent ledger files.
-    lower = datetime.combine(start - timedelta(days=2), datetime.min.time(), TZ)
-    upper = min(now + timedelta(minutes=10), datetime.combine(end + timedelta(days=3), datetime.min.time(), TZ))
-    rows = REPORT["rows_for"](None, start=start, end=end, include_proxy_attribution=True,
-                             observation_bounds=(lower, upper))
+    # Reconcile whole selected partitions before aggregate assigns attempts to this month.
+    rows = REPORT["rows_for"](None, start=start, end=end, include_proxy_attribution=True)
     result = aggregate(rows, load_policy(args.policy), month, str(day), now, defaults, prices)
     print(report_html(result) if args.format == "html" else json.dumps(result, ensure_ascii=False))
 
