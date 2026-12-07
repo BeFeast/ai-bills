@@ -57,6 +57,13 @@ class AllocationTests(unittest.TestCase):
         self.assertEqual(first["lines"][0]["modeled_minor"], 20000)
         self.assertTrue(all(r["due_minor"] is None for r in allocate([attempt()], datetime(2026, 6, 16, tzinfo=timezone.utc))["pools"][0]["lines"]))
 
+    def test_failed_attempt_with_incomplete_usage_blocks_payable_amount(self):
+        incomplete = {**attempt("local", ledger_schema_version=2, schema=2, quality="partial"), "failed": True}
+        pool = allocate([attempt(), incomplete])["pools"][0]
+        self.assertEqual(pool["counts"]["price_unknown"], 1)
+        self.assertEqual(pool["lines"][0]["modeled_minor"], 20000)
+        self.assertIsNone(pool["lines"][0]["due_minor"])
+
     def test_metered_and_unknown_auth_are_not_allocated(self):
         rows = [attempt(), attempt(billing_mode="metered"), attempt(auth_type="api_key"),
                 attempt(auth_type=None, billing_mode=None), attempt(account="no-alias@example.invalid")]
@@ -122,9 +129,12 @@ class AllocationTests(unittest.TestCase):
         self.assertIn("Аккаунт не установлен", rendered)
 
     def test_html_does_not_include_untrusted_raw_fields(self):
-        result = allocate([attempt(client="<script>unknown</script>", model="sk-unrecognized-example")])
+        result = allocate([attempt(client="<script>unknown</script>", model="sk-unrecognized-example"),
+                           attempt(model="fixture-model:sk-untrusted-suffix")])
         html = MODULE["report_html"](result)
         self.assertNotIn("sk-unrecognized-example", html)
+        self.assertNotIn("sk-untrusted-suffix", json.dumps(result))
+        self.assertIn("fixture-model", html)
         self.assertNotIn("<script>", html)
         self.assertIn("Без привязки", html)
 

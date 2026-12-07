@@ -106,10 +106,16 @@ def aggregate(rows, policy, month, day, cutoff, defaults, prices):
         # Display only known catalog identifiers, never arbitrary ledger text.
         if raw_model not in price_cache:
             price_cache[raw_model] = REPORT["resolve_price"](raw_model, prices, REPORT["route_prefixes"](defaults))
-        model = raw_model if raw_model and (raw_model in prices or price_cache[raw_model][1] == "alias") else "Модель без подтверждённого прайса"
+        _, basis, source = price_cache[raw_model]
+        if raw_model in prices:
+            model = raw_model
+        elif basis == "alias":
+            model = source
+        else:
+            model = "Модель без подтверждённого прайса"
         price_usd, _, priced, _, _ = REPORT["price_row"](row, defaults, prices, price_cache)
-        # Legacy rows with incomplete buckets cannot establish the denominator.
-        complete = all(type(row.get(field)) is int and row[field] >= 0 for field in REPORT["TOKEN_FIELDS"])
+        # All four buckets and supported usage evidence are required, even for a failed attempt.
+        complete = REPORT["token_completeness"](row) == 2
         no_usage = row.get("failed") is True and complete and not token_total
         priced = priced and complete
         micro = round(price_usd * MICRO_USD) if priced else 0
