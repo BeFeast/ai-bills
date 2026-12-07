@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { bigint, boolean, check, doublePrecision, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
+import { bigint, boolean, check, doublePrecision, index, integer, jsonb, pgTable, primaryKey, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 
 /**
  * Tenancy schema (spec: Dev/Areas/ai-bills/specs/2026-09-21-multi-tenancy.md). Every table that
@@ -16,6 +16,85 @@ export const tenants = pgTable('tenants', {
   clerkOrgId: text('clerk_org_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, table => [uniqueIndex('tenants_slug_idx').on(table.slug)]);
+
+function usageColumns() {
+  return {
+    observedAt: timestamp('observed_at', { withTimezone: true, mode: 'string' }),
+    // An opaque identifier assigned by the producer; never the client credential.
+    clientKeyId: text('client_key_id'),
+    provider: text('provider'),
+    accountId: text('account_id'),
+    model: text('model'),
+    transport: text('transport'),
+    failed: boolean('failed'),
+    tokenUsageKnown: boolean('token_usage_known').notNull().default(false),
+    inputUncached: bigint('input_uncached', { mode: 'bigint' }),
+    cacheRead: bigint('cache_read', { mode: 'bigint' }),
+    cacheWrite: bigint('cache_write', { mode: 'bigint' }),
+    outputTotal: bigint('output_total', { mode: 'bigint' }),
+  };
+}
+
+/**
+ * A producer assigns a stable event ID within its source. Retries and backfill reuse
+ * (tenantId, sourceId, sourceEventId) with ON CONFLICT DO NOTHING. Different observations
+ * can share attempt identity hashes. Missing token buckets stay null.
+ */
+export const usageObservations = pgTable('usage_observations', {
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'restrict' }),
+  ...usageColumns(),
+  sourceId: text('source_id').notNull(),
+  sourceEventId: text('source_event_id').notNull(),
+  receivedAt: timestamp('received_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+  partitionId: text('partition_id'),
+  sourceOffset: bigint('source_offset', { mode: 'bigint' }),
+  ledgerSchemaVersion: integer('ledger_schema_version'),
+  nativeKind: text('native_kind'),
+  // Terminal summaries stay in the ledger and are excluded from canonical attempts.
+  isTerminal: boolean('is_terminal').notNull().default(false),
+  // Hash the complete reconciliation key, including attempt number for correlation
+  // identity and normalized event time for legacy request identity.
+  upstreamIdentityHash: text('upstream_identity_hash'),
+  correlationIdentityHash: text('correlation_identity_hash'),
+  attemptIdentityHash: text('attempt_identity_hash'),
+  requestIdentityHash: text('request_identity_hash'),
+  nativeIdentityHash: text('native_identity_hash'),
+  fingerprintHash: text('fingerprint_hash'),
+}, table => [
+  primaryKey({ columns: [table.tenantId, table.sourceId, table.sourceEventId] }),
+  index('usage_observations_tenant_time_idx').on(table.tenantId, table.observedAt),
+  index('usage_observations_tenant_key_time_idx').on(table.tenantId, table.clientKeyId, table.observedAt),
+  index('usage_observations_tenant_model_time_idx').on(table.tenantId, table.model, table.observedAt),
+  check('usage_observations_source_key_check', sql`length(btrim(${table.sourceId})) > 0 AND length(btrim(${table.sourceEventId})) > 0`),
+  check('usage_observations_offset_check', sql`${table.sourceOffset} >= 0`),
+  check('usage_observations_tokens_check', sql`${table.inputUncached} >= 0 AND ${table.cacheRead} >= 0 AND ${table.cacheWrite} >= 0 AND ${table.outputTotal} >= 0`),
+]);
+
+/** Reconciled attempts are a rebuildable projection of observations, including late arrivals. */
+export const usageAttempts = pgTable('usage_attempts', {
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  ...usageColumns(),
+  attemptId: text('attempt_id').notNull(),
+  reconciliationStatus: text('reconciliation_status'),
+}, table => [
+  primaryKey({ columns: [table.tenantId, table.attemptId] }),
+  index('usage_attempts_tenant_time_idx').on(table.tenantId, table.observedAt),
+  index('usage_attempts_tenant_key_time_idx').on(table.tenantId, table.clientKeyId, table.observedAt),
+  index('usage_attempts_tenant_model_time_idx').on(table.tenantId, table.model, table.observedAt),
+  check('usage_attempts_tokens_check', sql`${table.inputUncached} >= 0 AND ${table.cacheRead} >= 0 AND ${table.cacheWrite} >= 0 AND ${table.outputTotal} >= 0`),
+]);
+
+/** Committed progress for one immutable source partition. Source rollover gets a new partition ID. */
+export const usageSourceCheckpoints = pgTable('usage_source_checkpoints', {
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  sourceId: text('source_id').notNull(),
+  partitionId: text('partition_id').notNull(),
+  committedOffset: bigint('committed_offset', { mode: 'bigint' }).notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+}, table => [
+  primaryKey({ columns: [table.tenantId, table.sourceId, table.partitionId] }),
+  check('usage_source_checkpoints_offset_check', sql`${table.committedOffset} >= 0`),
+]);
 
 export const memberships = pgTable('memberships', {
   tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
@@ -170,4 +249,7 @@ export const widgetPreferences = pgTable('widget_preferences', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
-export const schema = { renewalEvents, widgetPreferences, tenants, memberships, ingestTokens, deviceTokens, snapshots, quotaObservations, journalRecords, subscriptionOverrides, historyPoints };
+export const schema = {
+  renewalEvents, widgetPreferences, tenants, memberships, ingestTokens, deviceTokens, snapshots, quotaObservations,
+  journalRecords, subscriptionOverrides, historyPoints, usageObservations, usageAttempts, usageSourceCheckpoints,
+};
