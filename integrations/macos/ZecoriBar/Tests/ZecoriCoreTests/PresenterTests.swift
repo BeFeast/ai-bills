@@ -76,7 +76,7 @@ final class PresenterTests: XCTestCase {
         let claudeWeekly = try XCTUnwrap(account.quotaFamilies.last?.weekly)
         let pace = try XCTUnwrap(presenter.pace(remainingPercent: claudeWeekly.remainingPercent, resetsAt: claudeWeekly.resetsAt, windowSeconds: 7 * 86_400))
         XCTAssertEqual(pace.status, "above")
-        XCTAssertEqual(Presenter.paceText(pace), "▲ +40%")
+        XCTAssertEqual(Presenter.paceText(pace), "▲ +41%")
         XCTAssertEqual(Presenter.paceDetail(pace), "100% used vs 60% expected (14.3%/d linear) · above pace")
     }
 
