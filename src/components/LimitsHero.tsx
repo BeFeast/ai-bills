@@ -2,6 +2,7 @@
 
 import type { ReactNode } from 'react';
 import type { HeroActivity, HeroFallback, HeroWindow, LimitsHero as LimitsHeroData, LimitsHeroCard } from '@/lib/limits-hero';
+import { computeQuotaPace, formatPaceCompact, formatPaceDetail } from '@/lib/quota-pace';
 import { webQuotaHost, type ProxyAuthEvidence } from '@/lib/usage';
 import type { ProductSubscription } from '@/lib/overview';
 import { countdown, fmtDate, fmtMoney, refillLabel } from './format';
@@ -25,6 +26,11 @@ function asOf(window: HeroWindow): string {
 function ResetChip({ reset, now }: { reset: string | null; now: number }) {
   const text = refillLabel(reset, now);
   return text ? <span className="hero-chip" title={`Resets ${fmtDate(reset, TZ)}`}>↻ {text}</span> : <span className="hero-chip">refill time unknown</span>;
+}
+function PaceChip({ window, now }: { window: HeroWindow; now: number }) {
+  const pace = computeQuotaPace({ remainingPercent: window.remainingPercent, resetsAt: window.resetsAt, windowSeconds: window.windowSeconds, now });
+  if (!pace) return null;
+  return <span className={`hero-chip hero-chip--pace-${pace.status}`} title={formatPaceDetail(pace)}>{formatPaceCompact(pace)} pace</span>;
 }
 function activityText(activity: HeroActivity | null, recencyKnown: boolean, now: number): string {
   if (!recencyKnown) return 'Traffic for the last 24h is not available yet';
@@ -86,14 +92,20 @@ function HeroCard({ card, now, recencyKnown, subscriptions, notes = [] }: { card
       <div className="hero-card__main">
         <span className="hero-card__window" title="The window currently constraining this account">{card.limiting.label}{asOf(card.limiting)}</span>
         <div className="hero-card__value" title={tooltip}><span className="hero-card__num tabular">{remainingText(card.limiting)}</span>{card.limiting.exhausted ? null : <span className="t-small">left</span>}</div>
-        <ResetChip reset={card.limiting.resetsAt} now={now} />
+        <div className="hero-chips">
+          <ResetChip reset={card.limiting.resetsAt} now={now} />
+          <PaceChip window={card.limiting} now={now} />
+        </div>
       </div>
-      {others.length ? <ul className="hero-windows" aria-label="Other limit windows">{others.map((window) => <li className={`hero-window${window.tone ? ` hero-window--${window.tone}` : ''}`} key={window.label}>
-        <span className="hero-window__label">{window.label}</span>
-        <span className="hero-window__value">{remainingText(window)}{window.exhausted || window.unit === 'requests' ? '' : ' left'}</span>
-        <Progress value={window.remainingPercent ?? 0} tone={window.tone} label={`${window.label} remaining`} />
-        <span className="hero-window__reset">{refillLabel(window.resetsAt, now) ? `↻ ${refillLabel(window.resetsAt, now)}` : 'refill time unknown'}{asOf(window)}</span>
-      </li>)}</ul> : null}
+      {others.length ? <ul className="hero-windows" aria-label="Other limit windows">{others.map((window) => {
+        const pace = computeQuotaPace({ remainingPercent: window.remainingPercent, resetsAt: window.resetsAt, windowSeconds: window.windowSeconds, now });
+        return <li className={`hero-window${window.tone ? ` hero-window--${window.tone}` : ''}`} key={window.label}>
+          <span className="hero-window__label">{window.label}</span>
+          <span className="hero-window__value">{remainingText(window)}{window.exhausted || window.unit === 'requests' ? '' : ' left'}</span>
+          <Progress value={window.remainingPercent ?? 0} tone={window.tone} label={`${window.label} remaining`} />
+          <span className="hero-window__reset" title={pace ? formatPaceDetail(pace) : undefined}>{refillLabel(window.resetsAt, now) ? `↻ ${refillLabel(window.resetsAt, now)}` : 'refill time unknown'}{pace ? ` · ${formatPaceCompact(pace)}` : ''}{asOf(window)}</span>
+        </li>;
+      })}</ul> : null}
       {drain ? <span className="t-small hero-card__note">{creditDrainSummary(drain)}</span> : null}
     </div>
     <div className="hero-card__foot"><span className="t-small">{activityText(card.activity, recencyKnown, now)}{card.fallback ? ` · ${fallbackSource(card.fallback.kind, card.account.provider)}` : ''}{card.fallback || card.lastKnown ? ` · observed ${fmtDate(card.observedAt, TZ)}` : ''}{card.proxyAuth ? ' · Proxy OAuth expired — re-login proxy' : ''}</span>{access}</div>

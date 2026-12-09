@@ -41,8 +41,18 @@ describe('widget payload', () => {
       ['Claude/GPT weekly', 0, true], ['Gemini 5h', 78, true], ['Gemini weekly', 94, true], ['Claude/GPT 5h', 100, true],
     ]);
     expect(row.quotaFamilies).toMatchObject([
-      { key: 'gemini', label: 'Gemini', fiveHour: { remainingPercent: 78 }, weekly: { remainingPercent: 94 } },
-      { key: 'claude_gpt', label: 'Claude/GPT', fiveHour: { remainingPercent: 100 }, weekly: { remainingPercent: 0, resetsAt: '2026-09-26T15:00:00Z' } },
+      {
+        key: 'gemini',
+        label: 'Gemini',
+        fiveHour: { remainingPercent: 78, resetsAt: '2026-09-23T19:01:00Z', windowSeconds: 18000, pace: { status: 'below' } },
+        weekly: { remainingPercent: 94, windowSeconds: 604800 },
+      },
+      {
+        key: 'claude_gpt',
+        label: 'Claude/GPT',
+        fiveHour: { remainingPercent: 100, windowSeconds: 18000 },
+        weekly: { remainingPercent: 0, resetsAt: '2026-09-26T15:00:00Z', windowSeconds: 604800, pace: { status: 'above' } },
+      },
     ]);
     expect(row.sublines).toEqual(['Gemini weekly 94% left', 'Claude/GPT 5h 100% left', 'Claude/GPT weekly 0% left · resets in 2d 22h']);
   });
@@ -57,7 +67,7 @@ describe('widget payload', () => {
       headline: { label: 'Session', remainingPercent: 60, scoped: false } });
     // Account-wide windows first, tightest first; the model-scoped allowance last, however tight it is.
     expect(payload.accounts[0].windows.map(w => [w.label, w.scoped])).toEqual([['Session', false], ['Weekly all models', false], ['Fable weekly', true]]);
-    expect(payload.accounts[0].windows.map(({ scoped: _scoped, ...rest }) => rest).sort((a, b) => a.label.localeCompare(b.label))).toEqual([...accountWindows(work).windows].sort((a, b) => a.label.localeCompare(b.label)));
+    expect(payload.accounts[0].windows.map(({ scoped: _scoped, pace: _pace, ...rest }) => rest).sort((a, b) => a.label.localeCompare(b.label))).toEqual([...accountWindows(work).windows].sort((a, b) => a.label.localeCompare(b.label)));
     expect(payload.accounts[1].headline).toMatchObject({ label: 'Session', remainingPercent: 95 });
     // The pool view: the model's best account first, the same numbers as the account rows.
     expect(payload.models).toEqual([{ provider: 'claude', label: 'Fable weekly', model: 'Fable', usable: true, tone: undefined, nextResetAt: '2026-09-26T12:00:00Z',

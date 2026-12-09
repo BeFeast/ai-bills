@@ -200,7 +200,10 @@ button.stat-tile:focus-visible { box-shadow: var(--focus-ring); }
 .hero-card__num { font: 600 30px/1.1 var(--font-sans); letter-spacing: -0.02em; color: var(--text); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .hero-card--warn .hero-card__num { color: var(--warn); }
 .hero-card--bad .hero-card__num { color: var(--bad); }
+.hero-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .hero-chip { display: inline-flex; align-self: flex-start; font: 500 11px var(--font-mono); padding: 3px 8px; border-radius: 999px; background: var(--surface-1); border: 1px solid var(--border-1); color: var(--text-mute); white-space: nowrap; }
+.hero-chip--pace-above { color: var(--warn); border-color: var(--warn-border, var(--warn)); }
+.hero-chip--pace-below { color: var(--ok); border-color: var(--ok-border, var(--ok)); }
 .hero-card__note { flex: 1 1 100%; }
 .hero-windows { flex: 1 1 200px; min-width: 0; list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .hero-window { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 10px; align-items: center; font-size: 12px; }

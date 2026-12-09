@@ -138,9 +138,22 @@ public struct QuotaFamily: Decodable, Equatable, Identifiable {
     public var id: String { key }
 }
 
+public struct QuotaPace: Decodable, Equatable {
+    public var status: String
+    public var deltaPercent: Double
+    public var actualUsedPercent: Double
+    public var expectedUsedPercent: Double
+    public var linearRatePercent: Double
+    public var linearRateUnit: String
+    public var windowSeconds: Double
+    public var elapsedFraction: Double
+}
+
 public struct QuotaWindow: Decodable, Equatable {
     public var remainingPercent: Double?
     public var resetsAt: String?
+    public var windowSeconds: Double?
+    public var pace: QuotaPace?
     public var exhausted: Bool { remainingPercent == 0 }
 
     public var valueText: String {
@@ -155,6 +168,8 @@ public struct LimitWindow: Decodable, Equatable {
     public var remainingPercent: Double?
     public var unit: String?
     public var resetsAt: String?
+    public var windowSeconds: Double?
+    public var pace: QuotaPace?
     public var limiting: Bool?
     public var exhausted: Bool?
     public var tone: String?

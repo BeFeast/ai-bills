@@ -440,6 +440,7 @@ export type ClaudeWindow = {
   label: string;
   usedPercent: number;
   resetsAt: string | null;
+  windowSeconds: number | null;
   isActive: boolean;
   severity: string | null;
   exhausted: boolean;
@@ -449,6 +450,12 @@ export type ClaudeWindow = {
   model?: string;
 };
 
+const CLAUDE_WINDOW_SECONDS: Record<ClaudeWindow['kind'], number> = {
+  session: 5 * 3600,
+  weekly_all: 7 * 86400,
+  weekly_scoped: 7 * 86400,
+};
+
 /** Every limit window Claude reports for an account, in display order: session, weekly all models, then each scoped model. */
 export function claudeWindows(data?: ClaudeUsagePayload | null): ClaudeWindow[] {
   const windows: ClaudeWindow[] = [];
@@ -456,6 +463,7 @@ export function claudeWindows(data?: ClaudeUsagePayload | null): ClaudeWindow[] 
     const used = pickFinite(windowUtilization(window), limitPercent(limit));
     if (used === null) return;
     windows.push({ kind, label, usedPercent: used, resetsAt: window?.resets_at || limit?.resets_at || null,
+      windowSeconds: CLAUDE_WINDOW_SECONDS[kind],
       isActive: limit?.is_active === true, severity: limit?.severity ?? null, exhausted: used >= 100 || isLimitExhausted(limit),
       ...(limit?.observed_at ? { observedAt: limit.observed_at } : {}), ...(model ? { model } : {}) });
   };
@@ -1115,6 +1123,7 @@ export type AntigravityWindow = {
   usedPercent: number | null;
   remainingPercent: number | null;
   resetsAt: string | null;
+  windowSeconds: number | null;
   exhausted: boolean;
   cooldownUntil: string | null;
 };
@@ -1169,6 +1178,7 @@ export function antigravityWindows(data?: AntigravityUsagePayload | null): Antig
         usedPercent: effectiveUsed,
         remainingPercent: effectiveRem,
         resetsAt: bucket.resets_at || cooldownUntil || null,
+        windowSeconds: win === '5h' ? 5 * 3600 : win === 'weekly' ? 7 * 86400 : null,
         exhausted,
         cooldownUntil,
       });
@@ -1182,6 +1192,7 @@ export function antigravityWindows(data?: AntigravityUsagePayload | null): Antig
         usedPercent: 100,
         remainingPercent: 0,
         resetsAt: group.cooldown_until,
+        windowSeconds: null,
         exhausted: true,
         cooldownUntil: group.cooldown_until,
       });
@@ -1273,6 +1284,7 @@ export type MetaWindow = {
   usedPercent: number;
   remainingPercent: number;
   resetsAt: string | null;
+  windowSeconds: number | null;
   exhausted: boolean;
 };
 
@@ -1285,16 +1297,16 @@ export function metaWindows(data?: MetaUsagePayload | null, now = Date.now()): M
       ? usage.window.window_duration_mins
       : null;
     const label = mins && mins % 60 === 0 ? `${mins / 60}h window` : mins ? `${mins}m window` : 'Rolling window';
-    out.push({ kind: 'window', label, usedPercent: used, remainingPercent: Math.max(0, 100 - used), resetsAt: usage.window.resets_at ?? null, exhausted: used >= 100 });
+    out.push({ kind: 'window', label, usedPercent: used, remainingPercent: Math.max(0, 100 - used), resetsAt: usage.window.resets_at ?? null, windowSeconds: mins ? mins * 60 : null, exhausted: used >= 100 });
   }
   if (usage?.weekly && percent(usage.weekly.used_percent) !== null) {
     const used = Math.max(0, Math.min(100, usage.weekly.used_percent!));
-    out.push({ kind: 'weekly', label: 'Weekly', usedPercent: used, remainingPercent: Math.max(0, 100 - used), resetsAt: usage.weekly.resets_at ?? null, exhausted: used >= 100 });
+    out.push({ kind: 'weekly', label: 'Weekly', usedPercent: used, remainingPercent: Math.max(0, 100 - used), resetsAt: usage.weekly.resets_at ?? null, windowSeconds: 7 * 86400, exhausted: used >= 100 });
   }
   if (!out.length) {
     const cd = metaActiveCooldown(data, now);
     if (cd?.retry_at) {
-      out.push({ kind: 'cooldown', label: 'Quota cooldown', usedPercent: 100, remainingPercent: 0, resetsAt: cd.retry_at, exhausted: true });
+      out.push({ kind: 'cooldown', label: 'Quota cooldown', usedPercent: 100, remainingPercent: 0, resetsAt: cd.retry_at, windowSeconds: null, exhausted: true });
     }
   }
   return out;

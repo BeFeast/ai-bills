@@ -3,6 +3,7 @@
 import { useDashboardReadOnly } from './DashboardAccess';
 
 import { accountResetAdvice } from '@/lib/account-reset-advice';
+import { computeQuotaPace, formatPaceCompact, formatPaceDetail } from '@/lib/quota-pace';
 import { ResetAdvice } from './ResetAdvice';
 import { Fragment, type ReactNode } from 'react';
 import {
@@ -112,11 +113,12 @@ function KvStrip({ rows, flat }: { rows: KvRows; flat?: boolean }) {
 }
 
 /** T3-style limit row: remaining percent, hatched bar filled to what is left, reset chip, then the block's KV rows. */
-function LimitCard({ label, provider, pct, reset, badge, rows, tone, now, tz }: {
+function LimitCard({ label, provider, pct, reset, windowSeconds, badge, rows, tone, now, tz }: {
   label: string;
   provider: string;
   pct: number | null;
   reset: string | null | undefined;
+  windowSeconds?: number | null;
   badge?: { tone: PillTone; label: string; note: string };
   rows: KvRows;
   tone?: 'warn' | 'bad';
@@ -126,15 +128,18 @@ function LimitCard({ label, provider, pct, reset, badge, rows, tone, now, tz }: 
   const remaining = pct === null ? null : Math.max(0, Math.min(100, 100 - pct));
   const leftText = remaining === null ? 'n/a' : `${Number(remaining.toFixed(1))}%`;
   const short = refillLabel(reset, now) ?? 'n/a';
+  const pace = computeQuotaPace({ remainingPercent: remaining, resetsAt: reset, windowSeconds, now });
+  const paceTone: PillTone = pace?.status === 'above' ? 'warn' : pace?.status === 'below' ? 'ok' : 'idle';
   return (
     <div className={`bf-card limit${tone ? ` limit--${tone}` : ''}`}>
       <div className="limit__left">
         <div className="limit__title">
           <h3 className="t-h3">{label}</h3>
           {badge ? <Pill tone={badge.tone} title={badge.note}>{badge.label}</Pill> : null}
+          {pace ? <Pill tone={paceTone} title={formatPaceDetail(pace)}>{formatPaceCompact(pace)} pace</Pill> : null}
         </div>
         <div className="limit__value"><span className="limit__num tabular">{leftText}</span><span className="t-small">left</span></div>
-        <span className="limit__reset">{resetLabel(reset, now, tz)}</span>
+        <span className="limit__reset">{resetLabel(reset, now, tz)}{pace ? ` · ${formatPaceDetail(pace)}` : ''}</span>
       </div>
       <div className="limit__bar" role="img" aria-label={`${label}: ${leftText} left`}>
         <div className="limit__fill" style={{ width: `${remaining ?? 0}%` }} />
@@ -274,11 +279,11 @@ function ClaudeCard({ result, now, tz, evidence }: ProviderCardProps) {
     <AccountGroup result={result} title={`${result.account.label} · ${result.account.email || 'Email not recorded'}`} availability={evidence.state === 'fresh' ? deriveModelAvailability(d) : undefined} footer={<Meta result={result} tz={tz} />}>
       {!fresh ? <UnknownCard result={result} tz={tz} evidence={evidence} /> : <>
         {evidence.lastKnown ? <LastKnownNotice result={result} tz={tz} /> : null}
-        <LimitCard label="Current session" provider={name} pct={sessionPct} reset={d.five_hour?.resets_at || sessionLimit?.resets_at} badge={claudeBadge(sessionLimit)} tone={limitTone(sessionPct, sessionLimit?.severity)} rows={claudeRows(sessionLimit, d.five_hour, sessionPct, d.five_hour?.resets_at || sessionLimit?.resets_at, now, tz)} now={now} tz={tz} />
-        <LimitCard label="Weekly all models" provider={name} pct={weeklyPct} reset={d.seven_day?.resets_at || weeklyLimit?.resets_at} badge={claudeBadge(weeklyLimit)} tone={limitTone(weeklyPct, weeklyLimit?.severity)} rows={claudeRows(weeklyLimit, d.seven_day, weeklyPct, d.seven_day?.resets_at || weeklyLimit?.resets_at, now, tz)} now={now} tz={tz} />
+        <LimitCard label="Current session" provider={name} pct={sessionPct} reset={d.five_hour?.resets_at || sessionLimit?.resets_at} windowSeconds={5 * 3600} badge={claudeBadge(sessionLimit)} tone={limitTone(sessionPct, sessionLimit?.severity)} rows={claudeRows(sessionLimit, d.five_hour, sessionPct, d.five_hour?.resets_at || sessionLimit?.resets_at, now, tz)} now={now} tz={tz} />
+        <LimitCard label="Weekly all models" provider={name} pct={weeklyPct} reset={d.seven_day?.resets_at || weeklyLimit?.resets_at} windowSeconds={7 * 86400} badge={claudeBadge(weeklyLimit)} tone={limitTone(weeklyPct, weeklyLimit?.severity)} rows={claudeRows(weeklyLimit, d.seven_day, weeklyPct, d.seven_day?.resets_at || weeklyLimit?.resets_at, now, tz)} now={now} tz={tz} />
         {scoped.length ? scoped.map((limit, i) => {
           const pct = normalizePct(limit.percent);
-          return <LimitCard key={i} label={scopeLabel(limit)} provider={name} pct={pct} reset={limit.resets_at} badge={claudeBadge(limit)} tone={limitTone(pct, limit.severity)} rows={claudeRows(limit, null, pct, limit.resets_at, now, tz)} now={now} tz={tz} />;
+          return <LimitCard key={i} label={scopeLabel(limit)} provider={name} pct={pct} reset={limit.resets_at} windowSeconds={7 * 86400} badge={claudeBadge(limit)} tone={limitTone(pct, limit.severity)} rows={claudeRows(limit, null, pct, limit.resets_at, now, tz)} now={now} tz={tz} />;
         }) : <p className="acct__empty">{d.scoped_limits_observed === false ? 'Scoped model limits (Fable) are not in the proxy\'s headers; they return with the next direct read.' : 'No scoped model limit returned.'}</p>}
         <Accordion title="Spend / credits" rows={spend} empty="No spend object returned." />
       </>}
@@ -312,7 +317,7 @@ function KimiCard({ result, now, tz, evidence }: ProviderCardProps) {
     <AccountGroup result={result} title={`Kimi Code · ${result.account.email}`} availability={fresh ? deriveKimiAvailability(data) : undefined} footer={<Meta result={result} tz={tz} prefix={data?.plan?.title ? `Plan: ${data.plan.title}${isKimiFreePlan(data) ? ' (free)' : ''} · ` : undefined} />}>
       {!fresh ? <UnknownCard result={result} tz={tz} evidence={evidence} /> : <>
         <LimitCard label={isKimiFreePlan(data) ? 'Free plan total allowance' : 'Overall coding quota'} provider={name} pct={overallPct} reset={overall?.resetTime} badge={nearLimit(overallPct)} tone={limitTone(overallPct)} rows={kimiRows(overall, overallPct, overall?.resetTime, `Scope: ${coding?.scope || 'n/a'}`, now, tz)} now={now} tz={tz} />
-        <LimitCard label="300-minute window" provider={name} pct={windowPct} reset={window300?.detail.resetTime} badge={nearLimit(windowPct)} tone={limitTone(windowPct)} rows={kimiRows(window300?.detail ?? null, windowPct, window300?.detail.resetTime, 'Rolling TIME_UNIT_MINUTE window', now, tz)} now={now} tz={tz} />
+        <LimitCard label="300-minute window" provider={name} pct={windowPct} reset={window300?.detail.resetTime} windowSeconds={300 * 60} badge={nearLimit(windowPct)} tone={limitTone(windowPct)} rows={kimiRows(window300?.detail ?? null, windowPct, window300?.detail.resetTime, 'Rolling TIME_UNIT_MINUTE window', now, tz)} now={now} tz={tz} />
         <KvCard title="Quota summary" rows={[['Global remaining', `${fmtNumber(overall?.remaining)} / ${fmtNumber(overall?.limit)}`], ['Window remaining', `${fmtNumber(window300?.detail.remaining)} / ${fmtNumber(window300?.detail.limit)}`]]} />
       </>}
     </AccountGroup>
@@ -331,7 +336,7 @@ function CodexAdditionalLimit({ limit, provider, now, tz }: { limit: CodexAdditi
   const resetIso = primary?.reset_at ? new Date(primary.reset_at * 1000).toISOString() : null;
   const blocked = codexBlocked(limit.rate_limit);
   return (
-    <LimitCard label={limit.limit_name} provider={provider} pct={pct} reset={resetIso} tone={limitTone(pct, null, blocked)} badge={blocked ? { tone: 'bad', label: 'Limit reached', note: `${limit.metered_feature} rate limit reached.` } : undefined} rows={[['Feature', limit.metered_feature], ['Reset', resetLabel(resetIso, now, tz)], ['Used', fmtPct(pct)]]} now={now} tz={tz} />
+    <LimitCard label={limit.limit_name} provider={provider} pct={pct} reset={resetIso} windowSeconds={primary?.limit_window_seconds ?? null} tone={limitTone(pct, null, blocked)} badge={blocked ? { tone: 'bad', label: 'Limit reached', note: `${limit.metered_feature} rate limit reached.` } : undefined} rows={[['Feature', limit.metered_feature], ['Reset', resetLabel(resetIso, now, tz)], ['Used', fmtPct(pct)]]} now={now} tz={tz} />
   );
 }
 
@@ -398,7 +403,7 @@ function CodexCardBody({ result, now, tz, evidence, tools, belowHeader }: Provid
     <AccountGroup result={result} title={`${result.account.label} · ${data?.email || result.account.email || 'Email not recorded'}`} availability={fresh ? deriveCodexAvailability(data, result.status, drain) : undefined} tools={tools} belowHeader={belowHeader} footer={<Meta result={result} tz={tz} prefix={`Plan: ${data?.plan_type || 'n/a'} · `} />}>
       {!fresh ? <UnknownCard result={result} tz={tz} evidence={evidence} /> : <>
         {paying ? <Notice tone={payingTone === 'bad' ? 'bad' : 'warn'} role="status">{creditDrainSentence(drain)}</Notice> : null}
-        <LimitCard label={codexWindowDurationLabel(primary)} provider={name} pct={pct} reset={resetIso} tone={limitTone(pct, null, blocked)} badge={badge} rows={[['Reset', resetLabel(resetIso, now, tz)], ['Status', paying ? 'Paying from credits' : blocked ? 'Blocked' : data?.rate_limit?.allowed === true ? 'Allowed' : 'Unknown'], ['Used', fmtPct(pct)]]} now={now} tz={tz} />
+        <LimitCard label={codexWindowDurationLabel(primary)} provider={name} pct={pct} reset={resetIso} windowSeconds={primary?.limit_window_seconds ?? null} tone={limitTone(pct, null, blocked)} badge={badge} rows={[['Reset', resetLabel(resetIso, now, tz)], ['Status', paying ? 'Paying from credits' : blocked ? 'Blocked' : data?.rate_limit?.allowed === true ? 'Allowed' : 'Unknown'], ['Used', fmtPct(pct)]]} now={now} tz={tz} />
         {(data?.additional_rate_limits ?? []).map((limit, i) => <CodexAdditionalLimit key={i} limit={limit} provider={name} now={now} tz={tz} />)}
         <Accordion title="Credits & spend control" rows={codexCreditRows(data)} empty="No credit data returned." />
       </>}
@@ -507,6 +512,7 @@ function AntigravityCard({ result, now, tz, evidence }: ProviderCardProps) {
                   provider={name}
                   pct={win.usedPercent}
                   reset={win.resetsAt}
+                  windowSeconds={win.windowSeconds}
                   tone={limitTone(win.usedPercent, null, win.exhausted)}
                   badge={win.cooldownUntil ? { tone: 'bad', label: 'Cooldown', note: `Active CLIProxyAPI cooldown until ${fmtDate(win.cooldownUntil, tz)}` } : undefined}
                   rows={[
@@ -555,6 +561,7 @@ function MetaCard({ result, now, tz, evidence }: ProviderCardProps) {
             provider={name}
             pct={win.usedPercent}
             reset={win.resetsAt}
+            windowSeconds={win.windowSeconds}
             tone={limitTone(win.usedPercent, null, win.exhausted)}
             badge={win.kind === 'cooldown' ? { tone: 'bad', label: 'Quota cooldown', note: `Active CLIProxyAPI cooldown${cooldown?.model_key ? ` (${cooldown.model_key})` : ''}.` } : undefined}
             rows={[
@@ -607,6 +614,7 @@ function XaiCard({ result, now, tz, evidence }: ProviderCardProps) {
           provider={name}
           pct={usedPct}
           reset={resetIso}
+          windowSeconds={7 * 86400}
           tone={limitTone(usedPct)}
           rows={[
             ['Reset', resetLabel(resetIso, now, tz)],

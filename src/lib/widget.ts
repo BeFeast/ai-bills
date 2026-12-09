@@ -1,3 +1,4 @@
+import { computeQuotaPace, type QuotaPace } from './quota-pace';
 import { summarizeT3State, type T3Summary } from './t3-state';
 import { readWidgetPreferences } from './widget-preferences';
 import { loadConfig } from './config';
@@ -19,8 +20,8 @@ import { reportedPlan } from './plans';
  */
 export type WidgetAccountState = UsageEvidence['state'] | 'pending';
 /** A hero window plus whether it is scoped to one model (Claude's per-model weekly allowance) rather than the whole account. */
-export type WidgetWindow = HeroWindow & { scoped: boolean };
-type WidgetQuotaWindow = { remainingPercent: number | null; resetsAt: string | null };
+export type WidgetWindow = HeroWindow & { scoped: boolean; pace?: QuotaPace | null };
+type WidgetQuotaWindow = { remainingPercent: number | null; resetsAt: string | null; windowSeconds?: number | null; pace?: QuotaPace | null };
 type WidgetQuotaFamily = {
   key: string;
   label: string;
@@ -163,7 +164,7 @@ function formatResetCountdown(resetsAt: string | null | undefined, now: number):
   return `resets in ${Math.max(1, minutes)}m`;
 }
 
-function antigravityQuotaFamilies(data: AntigravityUsagePayload | undefined): WidgetQuotaFamily[] {
+function antigravityQuotaFamilies(data: AntigravityUsagePayload | undefined, now: number): WidgetQuotaFamily[] {
   const families = new Map<string, WidgetQuotaFamily>();
   for (const window of antigravityWindows(data)) {
     const family = families.get(window.groupKey) ?? {
@@ -172,7 +173,13 @@ function antigravityQuotaFamilies(data: AntigravityUsagePayload | undefined): Wi
       fiveHour: null,
       weekly: null,
     };
-    const quota = { remainingPercent: window.remainingPercent, resetsAt: window.resetsAt };
+    const pace = computeQuotaPace({ remainingPercent: window.remainingPercent, resetsAt: window.resetsAt, windowSeconds: window.windowSeconds, now });
+    const quota: WidgetQuotaWindow = {
+      remainingPercent: window.remainingPercent,
+      resetsAt: window.resetsAt,
+      ...(window.windowSeconds ? { windowSeconds: window.windowSeconds } : {}),
+      ...(pace ? { pace } : {}),
+    };
     if (window.window === '5h') family.fiveHour = quota;
     else if (window.window === 'weekly') family.weekly = quota;
     else family.other = quota;
@@ -230,7 +237,10 @@ function widgetAccount(result: ProviderUsage, now: number): WidgetAccount {
   // The spent window carries the note (the limiting one when the provider reports the limit without a 100 % window).
   const spent = drain ? heroWindows.filter(window => window.remainingPercent === 0) : [];
   const marked = new Set(spent.length ? spent : drain && heroLimiting ? [heroLimiting] : []);
-  const windows = heroWindows.map(window => ({ ...window, scoped: antigravity || scoped.has(window.label), ...(marked.has(window) ? { label: `${window.label} (${PAYING_FROM_CREDITS})` } : {}) }));
+  const windows = heroWindows.map(window => {
+    const pace = computeQuotaPace({ remainingPercent: window.remainingPercent, resetsAt: window.resetsAt, windowSeconds: window.windowSeconds, now });
+    return { ...window, scoped: antigravity || scoped.has(window.label), ...(marked.has(window) ? { label: `${window.label} (${PAYING_FROM_CREDITS})` } : {}), ...(pace ? { pace } : {}) };
+  });
   const general = windows.filter(window => !window.scoped).sort(byRemaining);
   const model = windows.filter(window => window.scoped).sort(byRemaining);
   // The hero's limiting entry by position: the copies above keep heroWindows' order, and labels are not unique by contract.
@@ -239,7 +249,7 @@ function widgetAccount(result: ProviderUsage, now: number): WidgetAccount {
   const primary = model.find(window => window.label === 'Gemini 5h' || window.label === 'Gemini weekly') ?? null;
   const headline = antigravity ? primary : general[0] ?? model[0] ?? null;
   const quotaFamilies = antigravity && (evidence.state === 'fresh' || evidence.lastKnown)
-    ? antigravityQuotaFamilies(result.data as AntigravityUsagePayload | undefined) : [];
+    ? antigravityQuotaFamilies(result.data as AntigravityUsagePayload | undefined, now) : [];
   const sublines = accountSublines(result, evidence, now, headline);
   const statusLabel = accountStatusLabel(result, evidence, windows);
   return {

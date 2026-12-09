@@ -6,7 +6,7 @@ import { usageEvidence, type UsageEvidence } from './usage-evidence';
 import { creditDrain, type CreditDrain } from './codex-credits';
 
 /** One limit window of an account as the hero shows it. `remaining` is in `unit`; `remainingPercent` drives tone and order. */
-export type HeroWindow = { label: string; remaining: number | null; remainingPercent: number | null; unit: 'percent' | 'requests'; resetsAt: string | null; limiting: boolean; exhausted: boolean; tone: QuotaTone;
+export type HeroWindow = { label: string; remaining: number | null; remainingPercent: number | null; unit: 'percent' | 'requests'; resetsAt: string | null; windowSeconds?: number | null; limiting: boolean; exhausted: boolean; tone: QuotaTone;
   /** Present only when this window was carried over from an earlier observation than the account's (Claude per-model allowance during a header fallback). */
   observedAt?: string };
 /** Proxy request outcomes for the account in the rolling window. `failed` excludes rate-limited requests. */
@@ -35,21 +35,27 @@ const upstreamProvider = (value: string) => normalize(value.replace(/^openai-com
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 const clampPercent = (value: number) => Math.max(0, Math.min(100, value));
 
-function window(label: string, usedPercent: number | null, resetsAt: string | null, exhausted = false, observedAt?: string): HeroWindow | null {
+function window(label: string, usedPercent: number | null, resetsAt: string | null, exhausted = false, observedAt?: string, windowSeconds: number | null = null): HeroWindow | null {
   if (usedPercent === null) return null;
   const remaining = clampPercent(100 - usedPercent);
-  return { label, remaining, remainingPercent: remaining, unit: 'percent', resetsAt, limiting: false, exhausted: exhausted || remaining === 0, tone: quotaTone(remaining, exhausted || remaining === 0), ...(observedAt ? { observedAt } : {}) };
+  return { label, remaining, remainingPercent: remaining, unit: 'percent', resetsAt, ...(windowSeconds ? { windowSeconds } : {}), limiting: false, exhausted: exhausted || remaining === 0, tone: quotaTone(remaining, exhausted || remaining === 0), ...(observedAt ? { observedAt } : {}) };
 }
-function requestWindow(label: string, detail: KimiQuotaDetail | null | undefined): HeroWindow | null {
+function requestWindow(label: string, detail: KimiQuotaDetail | null | undefined, windowSeconds: number | null = null): HeroWindow | null {
   if (!finite(detail?.remaining)) return null;
   const used = kimiUsagePercent(detail);
   const remainingPercent = used === null ? null : clampPercent(100 - used);
   const exhausted = detail.remaining <= 0;
-  return { label, remaining: detail.remaining, remainingPercent, unit: 'requests', resetsAt: detail.resetTime || null, limiting: false, exhausted, tone: quotaTone(remainingPercent, exhausted) };
+  return { label, remaining: detail.remaining, remainingPercent, unit: 'requests', resetsAt: detail.resetTime || null, ...(windowSeconds ? { windowSeconds } : {}), limiting: false, exhausted, tone: quotaTone(remainingPercent, exhausted) };
 }
 const kimiUnit: Record<string, string> = { TIME_UNIT_MINUTE: 'minute', TIME_UNIT_HOUR: 'hour', TIME_UNIT_DAY: 'day' };
+const kimiUnitSeconds: Record<string, number> = { TIME_UNIT_MINUTE: 60, TIME_UNIT_HOUR: 3600, TIME_UNIT_DAY: 86400 };
 function codexLabel(rateWindow: CodexRateWindow | null, fallback: string) {
   return rateWindow ? codexWindowDurationLabel(rateWindow).replace(/ usage$/, '') : fallback;
+}
+function cursorCycleSeconds(data?: CursorUsagePayload | null): number | null {
+  const start = Date.parse(data?.currentPeriod?.billingCycleStart ?? '');
+  const end = Date.parse(data?.currentPeriod?.billingCycleEnd ?? '');
+  return Number.isFinite(start) && Number.isFinite(end) && end > start ? Math.round((end - start) / 1000) : null;
 }
 
 /** All windows of an account plus which one limits it: Claude's `is_active` flag, otherwise the least remaining. */
@@ -58,7 +64,7 @@ export function accountWindows(result: ProviderUsage, now = Date.now()): { windo
   const provider = result.account.provider;
   if (provider === 'claude') {
     for (const item of claudeWindows(result.data as ClaudeUsagePayload | undefined)) {
-      const entry = window(item.label, item.usedPercent, item.resetsAt, item.exhausted, item.observedAt);
+      const entry = window(item.label, item.usedPercent, item.resetsAt, item.exhausted, item.observedAt, item.windowSeconds);
       if (!entry) continue;
       windows.push(entry); if (item.isActive) active.push(entry);
     }
@@ -68,34 +74,37 @@ export function accountWindows(result: ProviderUsage, now = Date.now()): { windo
     const primary = codexPrimaryWindow(data); const secondary = data?.rate_limit?.secondary_window ?? null;
     for (const [rateWindow, fallback] of [[primary, 'Usage window'], [secondary, 'Secondary window']] as const) {
       if (!rateWindow || !finite(rateWindow.used_percent)) continue;
-      const entry = window(codexLabel(rateWindow, fallback), rateWindow.used_percent, codexWindowResetIso(rateWindow), blocked);
+      const winSec = finite(rateWindow.limit_window_seconds) && rateWindow.limit_window_seconds > 0 ? rateWindow.limit_window_seconds : null;
+      const entry = window(codexLabel(rateWindow, fallback), rateWindow.used_percent, codexWindowResetIso(rateWindow), blocked, undefined, winSec);
       if (entry) windows.push(entry);
     }
   } else if (provider === 'cursor') {
     const data = result.data as CursorUsagePayload | undefined;
-    const entry = window(data?.billingModel === 'request_count' ? 'Monthly requests' : 'Monthly credits', cursorUsagePercent(data), cursorCycleEnd(data));
+    const entry = window(data?.billingModel === 'request_count' ? 'Monthly requests' : 'Monthly credits', cursorUsagePercent(data), cursorCycleEnd(data), false, undefined, cursorCycleSeconds(data));
     if (entry) windows.push(entry);
   } else if (provider === 'kimi') {
     const coding = kimiCodingUsage(result.data as KimiUsagePayload | undefined);
     const overall = requestWindow('Coding quota', coding?.detail);
     if (overall) windows.push(overall);
     for (const limit of coding?.limits ?? []) {
-      const entry = requestWindow(`${limit.duration ?? '?'}-${kimiUnit[limit.timeUnit ?? ''] ?? 'unit'} window`, limit.detail);
+      const unitSec = kimiUnitSeconds[limit.timeUnit ?? ''];
+      const winSec = unitSec && finite(limit.duration) && limit.duration > 0 ? limit.duration * unitSec : null;
+      const entry = requestWindow(`${limit.duration ?? '?'}-${kimiUnit[limit.timeUnit ?? ''] ?? 'unit'} window`, limit.detail, winSec);
       if (entry) windows.push(entry);
     }
   } else if (provider === 'antigravity') {
     for (const item of antigravityWindows(result.data as AntigravityUsagePayload | undefined)) {
-      const entry = window(item.label, item.usedPercent, item.resetsAt, item.exhausted);
+      const entry = window(item.label, item.usedPercent, item.resetsAt, item.exhausted, undefined, item.windowSeconds);
       if (entry) windows.push(entry);
     }
   } else if (provider === 'meta') {
     for (const item of metaWindows(result.data as MetaUsagePayload | undefined, now)) {
-      const entry = window(item.label, item.usedPercent, item.resetsAt, item.exhausted);
+      const entry = window(item.label, item.usedPercent, item.resetsAt, item.exhausted, undefined, item.windowSeconds);
       if (entry) windows.push(entry);
     }
   } else if (provider === 'xai') {
     const data = result.data as XaiUsagePayload | undefined;
-    const entry = window('Weekly', xaiWeeklyPercent(data), xaiResetAt(data));
+    const entry = window('Weekly', xaiWeeklyPercent(data), xaiResetAt(data), false, undefined, 7 * 86400);
     if (entry) windows.push(entry);
   }
   const least = (list: HeroWindow[]) => list.reduce<HeroWindow | null>((best, item) => {

@@ -108,6 +108,53 @@ public struct Presenter {
         return left > 0 ? "resets in \(Self.formatDuration(left))" : "reset due"
     }
 
+    public func pace(remainingPercent: Double?, resetsAt: String?, windowSeconds: Double?, serverPace: QuotaPace? = nil) -> QuotaPace? {
+        let winSec = windowSeconds ?? serverPace?.windowSeconds
+        if let remainingPercent, remainingPercent.isFinite, let winSec, winSec > 0, let at = Self.parseDate(resetsAt) {
+            let remainingSec = at.timeIntervalSince(now)
+            if remainingSec > 0, remainingSec < winSec {
+                let elapsedFraction = (winSec - remainingSec) / winSec
+                let actualUsed = max(0, min(100, 100 - remainingPercent))
+                let expectedUsed = elapsedFraction * 100
+                let delta = ((actualUsed - expectedUsed) * 10).rounded() / 10
+                let status = delta > 2 ? "above" : (delta < -2 ? "below" : "on_pace")
+                let unit = winSec >= 86_400 ? "day" : "hour"
+                let periods = unit == "day" ? winSec / 86_400 : winSec / 3_600
+                let rate = ((100 / periods) * 10).rounded() / 10
+                return QuotaPace(
+                    status: status,
+                    deltaPercent: delta,
+                    actualUsedPercent: (actualUsed * 10).rounded() / 10,
+                    expectedUsedPercent: (expectedUsed * 10).rounded() / 10,
+                    linearRatePercent: rate,
+                    linearRateUnit: unit,
+                    windowSeconds: winSec,
+                    elapsedFraction: (elapsedFraction * 1000).rounded() / 1000
+                )
+            }
+            return nil
+        }
+        return serverPace
+    }
+
+    public static func paceText(_ pace: QuotaPace?) -> String {
+        guard let pace else { return "" }
+        let rounded = Int(pace.deltaPercent.rounded())
+        let sign = rounded > 0 ? "+" : ""
+        switch pace.status {
+        case "above": return "▲ \(sign)\(rounded)%"
+        case "below": return "▼ \(rounded)%"
+        default: return "• \(sign)\(rounded)%"
+        }
+    }
+
+    public static func paceDetail(_ pace: QuotaPace?) -> String {
+        guard let pace else { return "" }
+        let unit = pace.linearRateUnit == "day" ? "d" : "h"
+        let state = pace.status == "above" ? "above pace" : (pace.status == "below" ? "under pace" : "on pace")
+        return "\(Int(pace.actualUsedPercent.rounded()))% used vs \(Int(pace.expectedUsedPercent.rounded()))% expected (\(String(format: "%.1f", pace.linearRatePercent))%/\(unit) linear) · \(state)"
+    }
+
     public func agoText(_ date: Date?) -> String {
         guard let date else { return "" }
         let diff = now.timeIntervalSince(date)
@@ -140,7 +187,13 @@ public struct Presenter {
             if let head, window.label == head.label { continue }
             if hasSublines, window.scoped == true { continue }
             var notes: [String] = []
-            if window.resetsAt != nil, window.tone == "bad" || window.tone == "warn" { notes.append(resetIn(window)) }
+            if window.resetsAt != nil {
+                let reset = resetIn(window)
+                if !reset.isEmpty { notes.append(reset) }
+            }
+            if let windowPace = pace(remainingPercent: window.remainingPercent, resetsAt: window.resetsAt, windowSeconds: window.windowSeconds, serverPace: window.pace) {
+                notes.append(Self.paceText(windowPace))
+            }
             if window.observedAt != nil { notes.append("as of \(clock(window.observedAt))") }
             parts.append("\(window.label) \(Self.remainingText(window))" + (notes.isEmpty ? "" : " (\(notes.joined(separator: ", ")))"))
         }
@@ -202,6 +255,9 @@ public struct Presenter {
         var parts = [head.label]
         let reset = resetIn(head)
         if !reset.isEmpty { parts.append(reset) }
+        if let headPace = pace(remainingPercent: head.remainingPercent, resetsAt: head.resetsAt, windowSeconds: head.windowSeconds, serverPace: head.pace) {
+            parts.append(Self.paceText(headPace))
+        }
         if head.observedAt != nil { parts.append("as of \(clock(head.observedAt))") }
         let state = Self.stateText(account)
         if !state.isEmpty { parts.append(state) }

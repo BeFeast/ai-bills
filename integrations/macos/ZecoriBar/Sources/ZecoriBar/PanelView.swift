@@ -114,8 +114,11 @@ struct AccountRow: View {
             if let ratio = Presenter.meterRatio(account) { Meter(value: ratio, alarming: alarming) }
             let line = presenter.headlineLine(account)
             if !line.isEmpty {
+                let head = Presenter.headlineOf(account)
+                let headPace = head.flatMap { presenter.pace(remainingPercent: $0.remainingPercent, resetsAt: $0.resetsAt, windowSeconds: $0.windowSeconds, serverPace: $0.pace) }
                 Text(line).font(.caption).foregroundStyle(Presenter.stateIsUrgent(account) ? Color.red : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .help(Presenter.paceDetail(headPace))
             }
             let others = presenter.otherWindowsText(account)
             if !others.isEmpty {
@@ -136,22 +139,19 @@ struct AccountRow: View {
             if !state.isEmpty {
                 Text(state).font(.caption).foregroundStyle(.secondary)
             }
-            Grid(alignment: .leading, horizontalSpacing: 13, verticalSpacing: 7) {
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
                 GridRow {
                     Text("Model family")
                     Text("5h left")
-                    Text("Weekly left").gridCellColumns(2)
+                    Text("Weekly left")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 ForEach(account.quotaFamilies) { family in
-                    GridRow {
+                    GridRow(alignment: .top) {
                         Text(family.label).font(.callout.weight(.semibold))
-                        quotaValue(family.fiveHour)
-                        quotaValue(family.weekly ?? family.other)
-                        Text(quotaReset(family))
-                            .font(.caption)
-                            .foregroundStyle(Color.red)
+                        quotaCell(family.fiveHour, defaultWindowSeconds: 5 * 3600)
+                        quotaCell(family.weekly ?? family.other, defaultWindowSeconds: family.weekly != nil ? 7 * 86400 : nil)
                     }
                 }
             }
@@ -159,21 +159,38 @@ struct AccountRow: View {
         }
     }
 
-    private func quotaValue(_ window: QuotaWindow?) -> some View {
+    private func quotaCell(_ window: QuotaWindow?, defaultWindowSeconds: Double?) -> some View {
         let exhausted = window?.exhausted == true
-        return Text(window?.valueText ?? "—")
-            .font(.callout.monospacedDigit().weight(exhausted ? .semibold : .regular))
-            .foregroundStyle(exhausted ? Color.red : Color.primary)
+        let reset = window.map { presenter.resetIn(at: $0.resetsAt) } ?? ""
+        let pace = window.flatMap {
+            presenter.pace(remainingPercent: $0.remainingPercent, resetsAt: $0.resetsAt, windowSeconds: $0.windowSeconds ?? defaultWindowSeconds, serverPace: $0.pace)
+        }
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Text(window?.valueText ?? "—")
+                    .font(.callout.monospacedDigit().weight(exhausted ? .semibold : .regular))
+                    .foregroundStyle(exhausted ? Color.red : Color.primary)
+                if let pace {
+                    Text(Presenter.paceText(pace))
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(paceColor(pace))
+                }
+            }
+            if !reset.isEmpty {
+                Text(reset)
+                    .font(.caption2)
+                    .foregroundStyle(exhausted ? Color.red : Color.secondary)
+            }
+        }
+        .help(Presenter.paceDetail(pace))
     }
 
-    private func quotaReset(_ family: QuotaFamily) -> String {
-        [family.weekly, family.fiveHour, family.other]
-            .compactMap { window -> String? in
-                guard let window, window.exhausted else { return nil }
-                return presenter.resetIn(at: window.resetsAt)
-            }
-            .filter { !$0.isEmpty }
-            .joined(separator: " · ")
+    private func paceColor(_ pace: QuotaPace) -> Color {
+        switch pace.status {
+        case "above": return .orange
+        case "below": return .green
+        default: return .secondary
+        }
     }
 }
 

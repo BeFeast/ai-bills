@@ -202,6 +202,33 @@ Panel {
     return ms - root.nowMs > 0 ? "resets in " + formatDuration(ms - root.nowMs) : "reset due"
   }
 
+  function paceText(window) {
+    if (!window) return ""
+    var winSec = Number(window.windowSeconds || (window.pace && window.pace.windowSeconds) || 0)
+    var rem = window.remainingPercent
+    var pace = null
+    if (winSec > 0 && rem !== null && rem !== undefined && isFinite(Number(rem)) && window.resetsAt) {
+      var resetMs = new Date(String(window.resetsAt)).getTime()
+      var remMs = resetMs - root.nowMs
+      var winMs = winSec * 1000
+      if (isFinite(resetMs) && remMs > 0 && remMs < winMs) {
+        var elapsed = (winMs - remMs) / winMs
+        var actualUsed = Math.max(0, Math.min(100, 100 - Number(rem)))
+        var delta = Math.round((actualUsed - elapsed * 100) * 10) / 10
+        var status = delta > 2 ? "above" : (delta < -2 ? "below" : "on_pace")
+        pace = { status: status, deltaPercent: delta }
+      }
+    } else if (window.pace && window.pace.deltaPercent !== undefined) {
+      pace = window.pace
+    }
+    if (!pace) return ""
+    var rounded = Math.round(Number(pace.deltaPercent))
+    var sign = rounded > 0 ? "+" : ""
+    if (pace.status === "above") return "▲ " + sign + rounded + "%"
+    if (pace.status === "below") return "▼ " + rounded + "%"
+    return "• " + sign + rounded + "%"
+  }
+
   function agoText(ms) {
     if (!(ms > 0)) return ""
     var diff = root.nowMs - ms
@@ -250,7 +277,12 @@ Panel {
       if (hasSublines && w.scoped === true) continue
       // A low window says when it refills; a window carried from an earlier observation says when it was seen.
       var notes = []
-      if (w.resetsAt && (w.tone === "bad" || w.tone === "warn")) notes.push(resetIn(w))
+      if (w.resetsAt) {
+        var reset = resetIn(w)
+        if (reset !== "") notes.push(reset)
+      }
+      var pace = paceText(w)
+      if (pace !== "") notes.push(pace)
       if (w.observedAt) notes.push("as of " + clock(w.observedAt))
       parts.push(w.label + " " + remainingText(w) + (notes.length ? " (" + notes.join(", ") + ")" : ""))
     }
@@ -814,6 +846,8 @@ Panel {
         var parts = [String(accountRow.limiting.label)]
         var reset = root.resetIn(accountRow.limiting)
         if (reset !== "") parts.push(reset)
+        var pace = root.paceText(accountRow.limiting)
+        if (pace !== "") parts.push(pace)
         if (accountRow.limiting.observedAt) parts.push("as of " + root.clock(accountRow.limiting.observedAt))
         var state = root.stateText(accountRow.account)
         if (state !== "") parts.push(state)

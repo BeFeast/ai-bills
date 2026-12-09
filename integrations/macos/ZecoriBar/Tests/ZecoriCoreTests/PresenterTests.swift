@@ -37,7 +37,7 @@ final class PresenterTests: XCTestCase {
         let personal = p.accounts[0]
         XCTAssertEqual(Presenter.valueText(personal), "19% left")
         XCTAssertEqual(p.headlineLine(personal), "Weekly all models · resets in 3h 0m")
-        XCTAssertEqual(p.otherWindowsText(personal), "Session 88% left · Fable weekly 0% left (resets in 3h 0m, as of 13:52)")
+        XCTAssertEqual(p.otherWindowsText(personal), "Session 88% left (resets in 2h 30m) · Fable weekly 0% left (resets in 3h 0m, as of 13:52)")
         XCTAssertEqual(Presenter.meterRatio(personal), 0.19)
         XCTAssertTrue(Presenter.accountWarning(personal))
         let codex = p.accounts[2]
@@ -73,6 +73,11 @@ final class PresenterTests: XCTestCase {
         XCTAssertEqual(account.quotaFamilies.map { $0.weekly?.valueText }, ["93%", "0%"])
         XCTAssertEqual(account.quotaFamilies.map { $0.weekly?.exhausted }, [false, true])
         XCTAssertEqual(presenter.resetIn(at: account.quotaFamilies.last?.weekly?.resetsAt), "resets in 2d 20h")
+        let claudeWeekly = try XCTUnwrap(account.quotaFamilies.last?.weekly)
+        let pace = try XCTUnwrap(presenter.pace(remainingPercent: claudeWeekly.remainingPercent, resetsAt: claudeWeekly.resetsAt, windowSeconds: 7 * 86_400))
+        XCTAssertEqual(pace.status, "above")
+        XCTAssertEqual(Presenter.paceText(pace), "▲ +40%")
+        XCTAssertEqual(Presenter.paceDetail(pace), "100% used vs 60% expected (14.3%/d linear) · above pace")
     }
 
     func testModelRowsMatchTheOmarchyPanel() throws {
