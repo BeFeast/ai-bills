@@ -93,7 +93,8 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 440)
+        // A grouped Form scrolls, so it needs a finite height when sizing its NSWindow.
+        .frame(width: 440, height: 460)
         .onChange(of: interval) { _, _ in store.restartTimer() }
     }
 }
