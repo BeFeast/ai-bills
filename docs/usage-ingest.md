@@ -61,6 +61,26 @@ An HTTP 200 response with `committed: true` and the matching `batchSha256`
 confirms the exact request
 payload, even if every observation was already committed on a prior attempt.
 The outbox removes a batch only after checking this receipt.
+Permanent HTTP 4xx responses and HTTP 409 evidence conflicts do not block the
+outbox head forever. Those batches move to a local `dead_letter` table with a
+structured report entry (payload digest, observation count, status and reason),
+exit code `2`, and the original payload kept for inspection without printing
+raw credentials. Exit code `2` describes new dead letters in that invocation.
+The outbox may still contain retryable work, including after exit code `2`.
+Check the pending count and keep running delivery while work remains. Retryable
+outages and HTTP 408/429 still use exponential backoff on the head batch.
+
+Deploy the Zecori server build with Stage 3 ingest and projection routes before
+widening collector delivery. Older collectors against a newer server can replay
+idempotently. A newer collector against an older server may send evidence fields
+the server rejects with HTTP 409; keep the prior server live until collectors
+are updated.
+
+The compatibility collectors bind each partition to `(device, inode)`. Log
+rotation that creates a new inode for the same filename requires a new
+partition name. Rotation with `copytruncate` leaves the inode unchanged: the
+collector cannot tell that bytes were rewritten and may treat replaced bytes as
+late appends. Prefer rename-based rotation during the compatibility window.
 
 ## Import a history snapshot
 
@@ -86,11 +106,20 @@ partial line is eligible at the next watermark once it has a newline. Use
 to freeze a new watermark for the same partitions. New partition filenames
 can go through live ingest or a separate history run.
 
-Exit code 75 means capture or delivery is still pending. Repeat the command
-without `--catch-up` to resume that snapshot. Exit code 0 confirms that every
-complete row in the snapshot was either acknowledged or recorded as rejected.
-Capture commits the offset, queued deliveries, rejections and warnings together.
-The importer removes each queued payload only after a matching receipt.
+Exit code `75` means capture or delivery is still pending. Exit code `0` means
+the frozen prefix has been captured and the outbox is empty. Exit code `2`
+means at least one batch was dead-lettered during this invocation and can
+also accompany pending work. The command prints the current progress and
+delivery counts. The report keeps the accumulated dead-letter count and
+details. Repeat without `--catch-up` while the snapshot is pending.
+
+`--max-batches` accepts a positive integer. Each queued batch delivered or
+dead-lettered at startup consumes one slot. The remaining slots limit new
+capture batches, including batches containing only rejected rows, and those
+newly queued batches can be delivered in the same invocation. A deferred
+outbox head stops delivery and blocks further capture until it can be retried.
+Capture commits its offset, queued deliveries, rejections and warnings
+together. A matching receipt clears an acknowledged payload.
 
 ```sh
 python3 collector/ai-usage-backfill --state ./usage-history.sqlite --report
@@ -159,6 +188,38 @@ independent of actual charges and subscription allocation.
 `readUsageLast24Hours` combines complete hour buckets with timestamped
 attempts in the two partial hours. Its interval includes the lower boundary and
 excludes the supplied end. It uses the last committed PostgreSQL projection.
+
+## Shadow parity verification (opt-in)
+
+During the 72-hour shadow gate, compare PostgreSQL rollups with the legacy JSON
+or SQLite rollup on the same watermark. Load the projection database URL in
+`ZECORI_USAGE_PROJECTION_DATABASE_URL`, point `AI_USAGE_LEDGER_DIR` at the
+same append-only JSONL directory the collector uses, and run:
+
+```sh
+bun ops/usage-shadow-verify.ts 11111111-1111-4111-8111-111111111111 \
+  ./pricing.yml Etc/UTC 2026-11-01T10:00:00Z ./shadow-rollup.sqlite
+```
+
+Use the same pricing YAML and timezone as the projection refresh. The verifier
+checks both against the stored projection state. The supplied instant is the
+exclusive end of all three windows and determines the local day and month.
+Untimed attempts are compared in the calendar windows. Both inputs need to
+have processed the same source prefix, including late arrivals. The optional
+SQLite path stores a separate, incremental shadow rollup. Omitting it reads
+the legacy JSONL directly.
+
+The JSON report compares window totals and client, model and account metrics.
+Client and account keys appear as digests. A zero-diff result exits `0`.
+A mismatch exits `1` with field-level differences. Invalid inputs or a failed
+read also exit `1` and print an error to stderr. The normal dashboard snapshot
+reader can operate while collectors continue Postgres ingest and outbox
+delivery.
+
+`tests/usage-projection-benchmark.test.ts` reports refresh `p50` and `p95` over
+21 incremental refreshes of a synthetic 3,600-observation ledger. Set
+`USAGE_REFRESH_P95_TARGET_MS=2000` on a dedicated benchmark run to enforce the
+latency target. The standard CI run checks projection totals and logs latency.
 
 ## Proxy queue recovery boundary
 

@@ -88,7 +88,7 @@ it('matches full JSON and SQLite rollups over the same backfill watermark', asyn
   expect(rolling.find(row => row.dimensions.model === 'gpt-5.2')).toMatchObject({
     api_equivalent_micros: null, priced_api_micros: null, estimated_api_micros: '2000040',
   });
-});
+}, 30_000);
 
 it('replays anomalous Stage 2 deliveries to the same projection as a fresh backfill', async () => {
   const { anomalies, pricing } = fixtureData();

@@ -13,7 +13,9 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 INGEST = runpy.run_path(str(Path(__file__).resolve().parents[1] / "collector" / "ai-usage-ingest"))
-capture, drain, deliver, open_outbox = (INGEST[name] for name in ("capture", "drain", "deliver", "open_outbox"))
+capture, drain, deliver, open_outbox, digest = (INGEST[name] for name in (
+    "capture", "drain", "deliver", "open_outbox", "digest",
+))
 ENDPOINT = "https://example.test/api/usage/ingest"
 TENANT = "11111111-1111-4111-8111-111111111111"
 PARTITION = "a" * 64
@@ -109,7 +111,7 @@ class OutboxTest(unittest.TestCase):
         with self.connect() as db:
             self.assertEqual(capture(db, self.source, PARTITION), 0)
             replay = []
-            self.assertEqual(drain(db, replay.append), 2)
+            self.assertEqual(drain(db, replay.append), (2, 0))
             self.assertEqual(replay, [first, second])
             self.assertEqual(self.pending(db), [])
 
@@ -135,19 +137,34 @@ class OutboxTest(unittest.TestCase):
         with patch("urllib.request.OpenerDirector.open", side_effect=open_request):
             with self.connect() as db:
                 capture(db, self.source, PARTITION)
-                self.assertEqual(drain(db, send, now=lambda: 10), 0)
+                self.assertEqual(drain(db, send, now=lambda: 10), (0, 0))
                 self.assertEqual(self.pending(db)[0][1:], (1, 11.0))
             with self.connect() as db:
-                self.assertEqual(drain(db, send, now=lambda: 10.5), 0)
+                self.assertEqual(drain(db, send, now=lambda: 10.5), (0, 0))
                 self.assertEqual(len(requests), 1)
-                self.assertEqual(drain(db, send, now=lambda: 11), 0)
+                self.assertEqual(drain(db, send, now=lambda: 11), (0, 0))
                 self.assertEqual(self.pending(db)[0][1:], (2, 13.0))
-                self.assertEqual(drain(db, send, now=lambda: 13), 0)
+                self.assertEqual(drain(db, send, now=lambda: 13), (0, 0))
                 self.assertEqual(self.pending(db)[0][1:], (3, 17.0))
-                self.assertEqual(drain(db, send, now=lambda: 17), 1)
+                self.assertEqual(drain(db, send, now=lambda: 17), (1, 0))
                 self.assertEqual(self.pending(db), [])
         self.assertEqual(len(set(requests)), 1)
         self.assertEqual(len(committed), 1)
+
+    def test_permanent_http_errors_dead_letter_without_blocking_the_queue(self):
+        self.write(251)
+        with self.connect() as db:
+            self.assertEqual(capture(db, self.source, PARTITION), 251)
+            first, second = [record[0] for record in self.pending(db)]
+
+        def send(payload):
+            raise HTTPError("https://example.test/api/usage/ingest", 409, "conflict", {}, None)
+
+        with self.connect() as db:
+            self.assertEqual(drain(db, send, max_batches=1), (0, 1))
+            dead = db.execute("SELECT payload_sha256, observation_count, http_status FROM dead_letter").fetchone()
+            self.assertEqual(dead, (digest(first), 250, 409))
+            self.assertEqual(self.pending(db)[0][0], second)
 
     def test_outbox_rejects_another_destination_and_replaced_source(self):
         self.write()
@@ -159,6 +176,22 @@ class OutboxTest(unittest.TestCase):
                 capture(db, self.source, PARTITION)
         with self.assertRaisesRegex(ValueError, "tenant changed"):
             open_outbox(self.outbox, ENDPOINT, "22222222-2222-4222-8222-222222222222")
+
+    def test_permanent_error_keeps_unparseable_payload_and_does_not_stop_drain(self):
+        malformed = [b'{"wrong_field":[]}', b'{"observations":5}', b'not JSON', b'\xff']
+        with self.connect() as db:
+            with db:
+                db.executemany("INSERT INTO outbox(payload) VALUES (?)", ((value,) for value in malformed))
+                db.execute("INSERT INTO outbox(payload) VALUES (?)", (b'{"observations":[]}',))
+
+            def send(payload):
+                if payload in malformed:
+                    raise HTTPError(ENDPOINT, 400, "invalid batch", {}, None)
+
+            self.assertEqual(drain(db, send), (1, len(malformed)))
+            self.assertEqual(self.pending(db), [])
+            self.assertEqual(db.execute("SELECT observation_count, payload FROM dead_letter ORDER BY id").fetchall(),
+                             [(0, value) for value in malformed])
 
 
 if __name__ == "__main__":

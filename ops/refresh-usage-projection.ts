@@ -1,5 +1,4 @@
-import { readFile } from 'node:fs/promises';
-import { parse } from 'yaml';
+import { loadUsagePricing } from './usage-pricing';
 import { getDb, resetDb } from '../src/lib/db';
 import { refreshUsageProjection } from '../src/lib/usage-projection';
 
@@ -11,18 +10,9 @@ async function main() {
   const db = getDb({ DATABASE_URL: process.env.ZECORI_USAGE_PROJECTION_DATABASE_URL });
   if (!db) throw new Error('Set ZECORI_USAGE_PROJECTION_DATABASE_URL to the app-role database URL');
 
-  const source = await readFile(pricingPath, 'utf8').catch(() => { throw new Error('Cannot read the pricing file'); });
-  let pricing;
-  try { pricing = parse(source); } catch { throw new Error('Invalid pricing YAML'); }
-  const record = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null && !Array.isArray(value);
-  if (!record(pricing) || !record(pricing.models) || (pricing.defaults !== undefined && !record(pricing.defaults))) {
-    throw new Error('Pricing YAML must contain a models map and may contain a defaults map');
-  }
+  const pricing = await loadUsagePricing(pricingPath);
   try {
-    const state = await refreshUsageProjection(db, tenant.toLowerCase(), {
-      pricing: { models: pricing.models, defaults: record(pricing.defaults) ? pricing.defaults : {} }, timezone,
-    });
+    const state = await refreshUsageProjection(db, tenant.toLowerCase(), { pricing, timezone });
     console.log(JSON.stringify({ priceVersion: state.priceVersion, refreshedAt: state.refreshedAt }));
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('Usage observations are missing')) throw error;
