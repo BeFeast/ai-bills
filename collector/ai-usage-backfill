@@ -79,10 +79,8 @@ def freeze(db, sources, *, extend=False):
             device, inode, size, checksum = existing[part]
             if (device, inode) != (stat.st_dev, stat.st_ino) or stat.st_size < size:
                 raise SnapshotError(f"partition replaced or truncated ({part})")
-            cursor = db.execute("SELECT cursor FROM backfill_partitions WHERE partition = ?", (part,)).fetchone()[0]
-            if cursor >= size or extend:
-                if prefix(source, size) != (size, checksum):
-                    raise SnapshotError(f"partition snapshot checksum mismatch ({part})")
+            if prefix(source, size) != (size, checksum):
+                raise SnapshotError(f"partition snapshot checksum mismatch ({part})")
         if not existing or (extend and stat.st_size > size):
             size, checksum = prefix(source, stat.st_size)
             manifest.append((part, stat.st_dev, stat.st_ino, size, checksum))

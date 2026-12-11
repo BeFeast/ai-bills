@@ -106,9 +106,8 @@ can go through live ingest or a separate history run.
 
 Exit code 75 means capture or delivery is still pending. Repeat the command
 without `--catch-up` to resume that snapshot. Use `--max-batches` to cap capture
-and delivery work per invocation on large snapshots so resumed runs do not
-re-hash an unchanged frozen watermark while the cursor is still inside the
-snapshot. Exit code 0 confirms that every complete row in the snapshot was
+and delivery work per invocation on large snapshots instead of processing the
+whole frozen watermark in one process. Exit code 0 confirms that every complete row in the snapshot was
 either acknowledged or recorded as rejected. Exit code `2` means one or more
 batches were dead-lettered. Capture commits the offset, queued deliveries,
 rejections and warnings together. The importer removes each queued payload only

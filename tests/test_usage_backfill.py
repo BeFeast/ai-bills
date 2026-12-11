@@ -133,22 +133,6 @@ class BackfillTest(unittest.TestCase):
             ])
             self.assertEqual([row["byte_length"] for row in issues], list(map(len, invalid)))
 
-    def test_resume_skips_watermark_rehash_while_cursor_is_inside_the_snapshot(self):
-        self.source.write_bytes(self.valid * 501)
-        with self.assertRaises(Interrupted):
-            self.run_history(lambda _: (_ for _ in ()).throw(Interrupted()), max_batches=1)
-        original_prefix = BACKFILL["prefix"]
-        calls = {"count": 0}
-
-        def counting_prefix(source, size):
-            calls["count"] += 1
-            return original_prefix(source, size)
-
-        BACKFILL["prefix"] = counting_prefix
-        self.addCleanup(lambda: BACKFILL.update(prefix=original_prefix))
-        self.assertFalse(self.run_history(lambda _: None, max_batches=1))
-        self.assertEqual(calls["count"], 0)
-
     def test_anomalous_rows_use_live_acceptance_and_report_warnings(self):
         rows = [
             b'{"via":"proxy","out_total":-2}\n',
