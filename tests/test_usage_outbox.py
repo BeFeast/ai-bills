@@ -152,18 +152,18 @@ class OutboxTest(unittest.TestCase):
         self.assertEqual(len(committed), 1)
 
     def test_permanent_http_errors_dead_letter_without_blocking_the_queue(self):
-        self.write(2)
+        self.write(251)
         with self.connect() as db:
-            self.assertEqual(capture(db, self.source, PARTITION), 2)
+            self.assertEqual(capture(db, self.source, PARTITION), 251)
             first, second = [record[0] for record in self.pending(db)]
 
         def send(payload):
             raise HTTPError("https://example.test/api/usage/ingest", 409, "conflict", {}, None)
 
         with self.connect() as db:
-            self.assertEqual(drain(db, send), (0, 1))
+            self.assertEqual(drain(db, send, max_batches=1), (0, 1))
             dead = db.execute("SELECT payload_sha256, observation_count, http_status FROM dead_letter").fetchone()
-            self.assertEqual(dead, (digest(first), 1, 409))
+            self.assertEqual(dead, (digest(first), 250, 409))
             self.assertEqual(self.pending(db)[0][0], second)
 
     def test_outbox_rejects_another_destination_and_replaced_source(self):
