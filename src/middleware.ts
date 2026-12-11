@@ -28,7 +28,7 @@ const withClerk = clerkMiddleware(async (auth, request) => {
   if (isPublic(request)) {
     // Keep collector bearer requests public to Clerk. For browser sessions, forward only
     // the verified identity so the Node handler can enforce the viewer restriction.
-    if (request.nextUrl.pathname === '/api/snapshot' && membershipMode() && !/^Bearer\s+\S+$/i.test(request.headers.get('authorization') ?? '')) {
+    if (['/api/snapshot', '/api/usage/ingest'].includes(request.nextUrl.pathname) && membershipMode() && !/^Bearer\s+\S+$/i.test(request.headers.get('authorization') ?? '')) {
       const { userId } = await auth();
       if (userId) headers.set(IDENTITY_HEADERS.userId, userId);
     }

@@ -113,9 +113,9 @@ export async function requireTenant(options: { device?: boolean; viewer?: 'read'
 
 const viewerForbidden = () => NextResponse.json({ error: 'Forbidden', reason: 'Viewer access is read-only' }, { status: 403, headers: { 'cache-control': 'no-store' } });
 
-/** Snapshot ingestion keeps its own bearer authorization. Check any forwarded Clerk session
+/** Collector endpoints keep their own bearer authorization. Check any forwarded Clerk session
  * against explicit memberships only, so a call to the collector endpoint cannot adopt a user. */
-export async function snapshotViewerForbidden(): Promise<NextResponse | null> {
+export async function collectorViewerForbidden(): Promise<NextResponse | null> {
   if (!membershipMode()) return null;
   const userId = (await headers()).get(IDENTITY_HEADERS.userId);
   const db = getDb();

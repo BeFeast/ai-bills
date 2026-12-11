@@ -1,10 +1,19 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/pglite';
 import { migrate } from 'drizzle-orm/pglite/migrator';
 import { schema, usageAttempts, usageObservations, usageSourceCheckpoints } from '../src/db/schema';
 import { APP_ROLE, MIGRATIONS_FOLDER, ensureTenant, withTenant, type Db } from '../src/lib/db';
+import { POST } from '../src/app/api/usage/ingest/route';
+import { bearerDigest } from '../src/lib/snapshot-ingest';
+import { ensureIngestTokens } from '../src/lib/tenant';
+
+vi.mock('../src/lib/db', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/lib/db')>()),
+  getDb: () => db,
+}));
 
 let pg: PGlite;
 let db: Db;
@@ -152,5 +161,92 @@ describe('usage ledger storage', () => {
         }
       }
     });
+  });
+});
+
+describe('usage batch endpoint', () => {
+  const firstToken = 'fixture-ingest-1';
+  const secondToken = 'fixture-ingest-2';
+  const sample = {
+    sourceId: 'proxy', sourceEventId: '1'.repeat(64), attemptIdentityHash: 'a'.repeat(64),
+    observedAt: '2026-01-01T01:02:03.123456Z', cacheRead: '0', outputTotal: '9223372036854775807',
+  };
+  const batch = JSON.stringify({ observations: [sample, { ...sample, sourceEventId: '2'.repeat(64) }] });
+  const post = (token: string, tenant: string, body = batch) => POST(new Request('https://example.test/api/usage/ingest', {
+    method: 'POST', headers: { authorization: `Bearer ${token}`, 'x-zecori-tenant': tenant }, body,
+  }));
+  const rows = (tenant: string) => withTenant(db, tenant, tx => tx.select().from(usageObservations));
+
+  it('commits the batch once even when the original HTTP response is lost', async () => {
+    const tenant = await ensureTenant(db, 'usage-batch-retry');
+    await ensureIngestTokens(db, tenant.id, [bearerDigest(`Bearer ${firstToken}`)!]);
+    const response = await post(firstToken, tenant.id);
+    expect(response.status).toBe(200);
+    // The collector did not receive the original response body.
+    await response.body?.cancel();
+    expect(await rows(tenant.id)).toHaveLength(2);
+
+    const replay = await post(firstToken, tenant.id);
+    expect(await replay.json()).toEqual({
+      committed: true, batchSha256: createHash('sha256').update(batch).digest('hex'), inserted: 0,
+    });
+    expect(await rows(tenant.id)).toHaveLength(2);
+    expect((await rows(tenant.id))[0]).toMatchObject({
+      inputUncached: null, cacheRead: 0n, outputTotal: 9223372036854775807n, tokenUsageKnown: false,
+    });
+  });
+
+  it('returns no receipt on a database outage and accepts the same batch on recovery', async () => {
+    const tenant = await ensureTenant(db, 'usage-batch-outage');
+    const token = 'fixture-ingest-outage';
+    await ensureIngestTokens(db, tenant.id, [bearerDigest(`Bearer ${token}`)!]);
+    const transaction = db.transaction.bind(db);
+    const unavailable = vi.spyOn(db, 'transaction')
+      .mockImplementationOnce(transaction) // The token lookup updates last-used time.
+      .mockRejectedValueOnce(new Error('DB unavailable'));
+    try {
+      const result = await post(token, tenant.id);
+      expect(result.status).toBe(503);
+      expect(await result.json()).not.toHaveProperty('committed');
+    } finally {
+      unavailable.mockRestore();
+    }
+    expect(await rows(tenant.id)).toHaveLength(0);
+    expect((await post(token, tenant.id)).status).toBe(200);
+    expect(await rows(tenant.id)).toHaveLength(2);
+  });
+
+  it('scopes identical keys to the authenticated tenant and rejects a cross-tenant assertion', async () => {
+    const a = await ensureTenant(db, 'usage-batch-a');
+    const b = await ensureTenant(db, 'usage-batch-b');
+    const token = 'fixture-ingest-a';
+    await ensureIngestTokens(db, a.id, [bearerDigest(`Bearer ${token}`)!]);
+    await ensureIngestTokens(db, b.id, [bearerDigest(`Bearer ${secondToken}`)!]);
+
+    expect((await post('unknown', a.id)).status).toBe(401);
+    expect((await post(token, a.id)).status).toBe(200);
+    expect((await post(token, b.id)).status).toBe(403);
+    expect(await rows(b.id)).toEqual([]);
+    expect((await post(secondToken, b.id)).status).toBe(200);
+    expect((await rows(a.id)).map(row => row.tenantId)).toEqual([a.id, a.id]);
+    expect((await rows(b.id)).map(row => row.tenantId)).toEqual([b.id, b.id]);
+  });
+
+  it('rejects the whole batch for unknown fields, credentials or invalid typed values', async () => {
+    const tenant = await ensureTenant(db, 'usage-batch-validation');
+    const token = 'fixture-ingest-validation';
+    await ensureIngestTokens(db, tenant.id, [bearerDigest(`Bearer ${token}`)!]);
+    const invalid = [
+      { tenantId: tenant.id }, { receivedAt: sample.observedAt }, { apiKey: 'fixture-key' },
+      { clientKeyId: 'fixture-key' }, { model: 'prefix/sk-example' }, { accountId: 'fixture-key' },
+      { observedAt: '2026-02-31T01:02:03Z' }, { outputTotal: '9223372036854775808' }, { cacheRead: -1 },
+    ];
+    for (const fields of invalid) {
+      expect((await post(token, tenant.id, JSON.stringify({
+        observations: [sample, { ...sample, ...fields }],
+      }))).status).toBe(400);
+    }
+    expect((await post(token, tenant.id, ' '.repeat(512 * 1024 + 1))).status).toBe(413);
+    expect(await rows(tenant.id)).toEqual([]);
   });
 });
