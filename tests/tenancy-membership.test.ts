@@ -300,6 +300,7 @@ describe('viewer access through the API handlers', () => {
     ['POST', '/api/routing/policy/validate', routing, { path: ['policy', 'validate'] }],
     ['POST', '/api/routing/suggestions/test', routing, { path: ['suggestions', 'test'] }],
     ['PUT', '/api/snapshot'],
+    ['POST', '/api/usage/ingest'],
     ['PUT', '/api/widget/preferences'],
     ['PATCH', '/api/overview'],
     ['POST', '/api/renewals'],

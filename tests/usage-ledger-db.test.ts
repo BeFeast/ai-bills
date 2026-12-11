@@ -200,7 +200,10 @@ describe('usage batch endpoint', () => {
     const tenant = await ensureTenant(db, 'usage-batch-outage');
     const token = 'fixture-ingest-outage';
     await ensureIngestTokens(db, tenant.id, [bearerDigest(`Bearer ${token}`)!]);
-    const unavailable = vi.spyOn(db, 'transaction').mockRejectedValueOnce(new Error('DB unavailable'));
+    const transaction = db.transaction.bind(db);
+    const unavailable = vi.spyOn(db, 'transaction')
+      .mockImplementationOnce(transaction) // The token lookup updates last-used time.
+      .mockRejectedValueOnce(new Error('DB unavailable'));
     try {
       const result = await post(token, tenant.id);
       expect(result.status).toBe(503);

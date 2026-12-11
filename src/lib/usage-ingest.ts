@@ -34,7 +34,6 @@ const model = (value: unknown): value is string =>
 const int64 = (value: unknown): value is string =>
   typeof value === 'string' && /^(0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= 9223372036854775807n;
 
-
 const optional = {
   observedAt: timestamp, clientKeyId: digest, accountId: digest, provider: code,
   model, transport: code, failed: flag, tokenUsageKnown: flag, partitionId: digest,

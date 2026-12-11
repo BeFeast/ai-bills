@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { bearerDigest, readBounded } from '@/lib/snapshot-ingest';
-import { tenantForIngestDigest } from '@/lib/tenant';
+import { collectorViewerForbidden, tenantForIngestDigest } from '@/lib/tenant';
 import { ingestUsageBatch, MAX_USAGE_BATCH_BYTES, parseUsageBatch } from '@/lib/usage-ingest';
 
 export const runtime = 'nodejs';
@@ -10,12 +10,14 @@ export const dynamic = 'force-dynamic';
 const headers = { 'cache-control': 'no-store' };
 
 export async function POST(request: Request) {
-  const digest = bearerDigest(request.headers.get('authorization'));
-  if (!digest) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers });
-  const db = getDb();
-  if (!db) return NextResponse.json({ error: 'Usage ingest unavailable' }, { status: 503, headers });
-
   try {
+    const forbidden = await collectorViewerForbidden();
+    if (forbidden) return forbidden;
+    const digest = bearerDigest(request.headers.get('authorization'));
+    if (!digest) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers });
+    const db = getDb();
+    if (!db) return NextResponse.json({ error: 'Usage ingest unavailable' }, { status: 503, headers });
+
     const tenant = await tenantForIngestDigest(db, digest);
     if (!tenant) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers });
     // This header is an assertion from the outbox. Only the bearer grants tenant access.

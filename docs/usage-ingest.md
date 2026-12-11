@@ -59,7 +59,14 @@ The outbox removes a batch only after checking this receipt.
 The compatibility collector can always replay a complete line from its
 append-only source until it commits that line into the local outbox. The
 CLIProxyAPI queue pop is destructive before the existing tap can write JSONL.
-Before live cutover, validate a producer-side durable spool or a replayable
-source with acknowledgments, and test a crash between pop and the first durable
-write. Keep the existing tap as the only consumer of the destructive endpoint.
-The compatibility collector cannot recover events that never reached JSONL.
+Keep the existing tap as the only consumer of the destructive endpoint during
+compatibility testing. The compatibility collector cannot recover events that
+never reached JSONL.
+
+The live design requires the producer to durably append typed, scrubbed events
+to replayable partitions before making them available to the collector. A
+producer that serves events over a queue must retain unacknowledged events and
+resend the same source occurrence IDs after a crash. Acknowledgment may move
+forward only through the last offset durably captured in the local outbox.
+Before live cutover, verify replay after a crash between delivery and the first
+durable collector write, and after capture but before acknowledgment.
