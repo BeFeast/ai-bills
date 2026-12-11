@@ -237,3 +237,34 @@ resend the same source occurrence IDs after a crash. Acknowledgment may move
 forward only through the last offset durably captured in the local outbox.
 Before live cutover, verify replay after a crash between delivery and the first
 durable collector write, and after capture but before acknowledgment.
+
+## Operator checklist for reader cutover
+
+- [ ] Record the deployed image revision and digest, applied schema migrations,
+  tested collector revision, and tenant, pricing and timezone for the shadow run.
+  Deploy the compatible server first. Keep the legacy JSON/SQLite reader active.
+- [ ] Finish the historical backfill and catch up all live and late-writing
+  partitions. Record original filenames, stable namespaces and complete-line
+  offsets. Confirm both outboxes are drained, with every dead letter, rejection
+  and warning accounted for before accepting parity.
+- [ ] Collect at least 72 hours of successful shadow comparisons, from baseline
+  through the final checkpoint. At each checkpoint compare the same source
+  prefix and exclusive end time. Record the exit status, differences,
+  delivery lag, dashboard freshness and refresh latency. Require coverage of
+  the rolling 24-hour window and local day and month totals, including client,
+  model and account breakdowns, token splits, unresolved attempts and
+  API-equivalent costs. Resolve any unexplained differences or missing coverage
+  before requesting sign-off. Check refresh p95 on a representative workload
+  against the approximately two-second target.
+- [ ] Attach fixture or staging evidence for tenant isolation, duplicate
+  delivery, retry after a lost receipt, and recovery after process interruption.
+  Verify replay at the producer boundary described above before cutover.
+- [ ] Record a recoverable database backup, the exact prior reader release or
+  configuration, the rollback procedure and the retention window. Obtain
+  separate approval for the dashboard reader change.
+- [ ] After switching the reader, compare the actual dashboard and affected
+  usage views against the final shadow checkpoint. Check freshness again after
+  new and late events arrive. Keep the legacy writers, rollup and usable prior
+  reader throughout the rollback window. On missing data, a freshness failure
+  or a material discrepancy, restore the prior reader, verify it in the
+  dashboard and retain the PostgreSQL ledger and outboxes for reconciliation.
