@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Capture append-only usage JSONL into an opt-in SQLite outbox and deliver due batches."""
+import argparse
+from contextlib import closing
+from http.client import HTTPException
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import sqlite3
+import sys
+import time
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.parse import urlsplit
+from uuid import UUID
+
+
+BATCH_ROWS = 250
+MAX_LINE_BYTES = 4 * 1024 * 1024
+MAX_BATCHES = 20
+REPORT = runpy.run_path(str(Path(__file__).with_name("ai-usage-report")))
+TAP = runpy.run_path(str(Path(__file__).with_name("ai-usage-tap")))
+TOKEN_FIELDS = {
+    "in_uncached": "inputUncached", "cache_read": "cacheRead",
+    "cache_write": "cacheWrite", "out_total": "outputTotal",
+}
+IDENTITIES = {
+    "U": "upstreamIdentityHash", "C": "correlationIdentityHash",
+    "A": "attemptIdentityHash", "R": "requestIdentityHash", "N": "nativeIdentityHash",
+}
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def observation(row, partition, offset):
+    if not isinstance(row, dict) or row.get("via") not in ("proxy", "direct"):
+        raise ValueError("unknown usage observation source")
+    instant = REPORT["parse_ts"](row.get("ts"))
+    safe_model = TAP["typed_model"](row.get("model"))
+    version = row.get("ledger_schema_version")
+    event = {
+        "sourceId": row["via"],
+        "sourceEventId": digest(f"{partition}:{offset}".encode()),
+        "partitionId": partition,
+        "sourceOffset": str(offset),
+        "tokenUsageKnown": REPORT["token_usage_known"](row),
+        "isTerminal": isinstance(row.get("terminal"), dict),
+    }
+    fields = {
+        "observedAt": instant.isoformat(timespec="microseconds").replace("+00:00", "Z") if instant else None,
+        "provider": TAP["typed_code"](row.get("provider")),
+        "model": safe_model,
+        "transport": TAP["typed_code"](row.get("transport")),
+        "nativeKind": TAP["typed_code"](row.get("native_kind")),
+        "failed": TAP["typed_bool"](row.get("failed")),
+        "ledgerSchemaVersion": version if type(version) is int and 0 < version <= 2147483647 else None,
+    }
+    event.update({key: value for key, value in fields.items() if value is not None})
+    for field, key in (("client", "clientKeyId"), ("account", "accountId")):
+        label = row.get(field)
+        if isinstance(label, str) and label.strip() and label != "unattributed":
+            event[key] = digest(label.encode())
+    for field, key in TOKEN_FIELDS.items():
+        value = row.get(field)
+        if type(value) is int and 0 <= value <= 9223372036854775807:
+            event[key] = str(value)
+    for key, value in REPORT["attempt_keys"](row, instant).items():
+        event[IDENTITIES[key]] = digest(value.encode())
+    fingerprint = REPORT["fingerprint"]({**row, "model": safe_model}) if safe_model else None
+    if fingerprint:
+        event["fingerprintHash"] = digest(json.dumps(fingerprint, separators=(",", ":")).encode())
+    return event
+
+
+def open_outbox(path, endpoint, tenant):
+    # Rollback journal plus EXTRA synchronous commits persist both cursor and batch
+    # before returning to the reader. The DB belongs to one destination and tenant.
+    db = sqlite3.connect(path)
+    try:
+        db.execute("PRAGMA synchronous = EXTRA")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS destination (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                endpoint TEXT NOT NULL, tenant TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                partition TEXT PRIMARY KEY, device INTEGER NOT NULL, inode INTEGER NOT NULL,
+                byte_offset INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, payload BLOB NOT NULL,
+                failures INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0
+            );
+        """)
+        with db:
+            db.execute("INSERT OR IGNORE INTO destination VALUES (1, ?, ?)", (endpoint, tenant))
+            if db.execute("SELECT endpoint, tenant FROM destination").fetchone() != (endpoint, tenant):
+                raise ValueError("outbox destination or tenant changed")
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def capture(db, path, partition, *, max_batches=MAX_BATCHES):
+    """Follow a single immutable file identity. A trailing partial line is retried."""
+    captured = 0
+    with path.open("rb") as source:
+        stat = os.fstat(source.fileno())
+        checkpoint = db.execute(
+            "SELECT device, inode, byte_offset FROM checkpoints WHERE partition = ?", (partition,),
+        ).fetchone()
+        offset = 0
+        if checkpoint:
+            device, inode, offset = checkpoint
+            if (device, inode) != (stat.st_dev, stat.st_ino) or stat.st_size < offset:
+                raise ValueError("source partition replaced or truncated")
+        source.seek(offset)
+        for _ in range(max_batches):
+            rows = []
+            while len(rows) < BATCH_ROWS:
+                offset = source.tell()
+                line = source.readline(MAX_LINE_BYTES + 1)
+                if len(line) > MAX_LINE_BYTES:
+                    raise ValueError(f"usage line too large at offset {offset}")
+                if not line.endswith(b"\n"):
+                    source.seek(offset)
+                    break
+                try:
+                    rows.append(observation(json.loads(line), partition, offset))
+                except (ValueError, KeyError, TypeError, OverflowError):
+                    raise ValueError(f"invalid usage line at offset {offset}") from None
+            if not rows:
+                break
+            payload = json.dumps({"observations": rows}, separators=(",", ":")).encode()
+            with db:
+                db.execute("INSERT INTO outbox(payload) VALUES (?)", (payload,))
+                db.execute("""
+                    INSERT INTO checkpoints VALUES (?, ?, ?, ?)
+                    ON CONFLICT(partition) DO UPDATE SET byte_offset = excluded.byte_offset
+                """, (partition, stat.st_dev, stat.st_ino, source.tell()))
+            captured += len(rows)
+            if len(rows) < BATCH_ROWS:
+                break
+    return captured
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def deliver(endpoint, tenant, token, payload):
+    request = Request(endpoint, method="POST", data=payload, headers={
+        "Content-Type": "application/json", "Authorization": f"Bearer {token}",
+        "X-Zecori-Tenant": tenant,
+    })
+    with build_opener(NoRedirect()).open(request, timeout=15) as response:
+        if response.status != 200:
+            raise ValueError("unexpected acknowledgment status")
+        receipt = json.loads(response.read(4097))
+    if (not isinstance(receipt, dict) or receipt.get("committed") is not True
+            or receipt.get("batchSha256") != digest(payload)):
+        raise ValueError("invalid commit acknowledgment")
+
+
+def drain(db, send, *, now=time.time, max_batches=MAX_BATCHES):
+    """Send oldest first. Failed or uncertain deliveries retain their exact payload."""
+    delivered = 0
+    for _ in range(max_batches):
+        batch = db.execute("SELECT id, payload, failures, retry_at FROM outbox ORDER BY id LIMIT 1").fetchone()
+        if not batch:
+            break
+        batch_id, payload, failures, retry_at = batch
+        if retry_at > now():
+            break
+        try:
+            send(payload)
+        except (OSError, HTTPException, ValueError) as error:
+            delay = min(300, 2 ** min(failures, 9))
+            with db:
+                db.execute("UPDATE outbox SET failures = ?, retry_at = ? WHERE id = ?",
+                           (failures + 1, now() + delay, batch_id))
+            status = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
+            print(f"usage delivery deferred for {delay}s ({status})", file=sys.stderr)
+            break
+        with db:
+            db.execute("DELETE FROM outbox WHERE id = ?", (batch_id,))
+        delivered += 1
+    return delivered
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--outbox", type=Path, required=True, help="local durable SQLite path")
+    parser.add_argument("--endpoint", required=True, help="HTTPS usage ingest endpoint")
+    parser.add_argument("--tenant", required=True, type=UUID, help="expected tenant UUID")
+    parser.add_argument("--source", required=True, help="stable namespace for source files")
+    parser.add_argument("files", nargs="*", type=Path, help="append-only ledger partitions (by filename)")
+    args = parser.parse_args()
+
+    endpoint = urlsplit(args.endpoint)
+    if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
+            or endpoint.query or endpoint.fragment):
+        parser.error("endpoint must be HTTPS without credentials, query or fragment")
+    if len({path.name for path in args.files}) != len(args.files):
+        parser.error("partition filenames must be distinct within the source namespace")
+
+    token = os.getenv("ZECORI_INGEST_TOKEN")
+    if not token and os.getenv("ZECORI_INGEST_TOKEN_FILE"):
+        token = Path(os.environ["ZECORI_INGEST_TOKEN_FILE"]).read_text().strip()
+    if not token or any(ch.isspace() for ch in token):
+        parser.error("set ZECORI_INGEST_TOKEN or ZECORI_INGEST_TOKEN_FILE")
+
+    os.umask(0o077)
+    tenant = str(args.tenant)
+    with args.outbox.with_suffix(args.outbox.suffix + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with closing(open_outbox(args.outbox, args.endpoint, tenant)) as db:
+            captured = 0
+            try:
+                for path in args.files:
+                    partition = digest(json.dumps([args.source, path.name]).encode())
+                    captured += capture(db, path, partition)
+            finally:
+                delivered = drain(db, lambda payload: deliver(args.endpoint, tenant, token, payload))
+            pending = db.execute("SELECT count(*) FROM outbox").fetchone()[0]
+            print(f"usage observations captured: {captured}, batches delivered: {delivered}, pending: {pending}")
+
+
+if __name__ == "__main__":
+    main()
