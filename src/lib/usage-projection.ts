@@ -47,7 +47,7 @@ async function projectSnapshot(input: string, output: string, scratch: string) {
   try {
     await new Promise<void>((resolve, reject) => {
       const worker = spawn('python3', [join(process.cwd(), 'collector/usage-postgres-project.py'), input], {
-        env: { PATH: process.env.PATH, TMPDIR: scratch },
+        env: { NODE_ENV: process.env.NODE_ENV, PATH: process.env.PATH, TMPDIR: scratch },
         stdio: ['ignore', file.fd, 'ignore'],
       });
       worker.once('error', reject);
