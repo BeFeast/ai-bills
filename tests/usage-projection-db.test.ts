@@ -139,6 +139,11 @@ it('separates ambiguous retries and incomplete usage and carries native ingress 
     retry('two', 'second'),
     event('legacy-ambiguous', since, { requestIdentityHash: request }),
     event('terminal', since, { isTerminal: true }),
+  ] });
+  await refreshUsageProjection(db, tenant, { timezone: 'UTC', pricing });
+  const initial = await withTenant(db, tenant, tx => tx.select().from(usageAttempts));
+  const incompleteProxy = initial.find(row => !row.tokenUsageKnown)!;
+  await ingest(tenant, { observations: [
     event('native-snapshot', since, {
       sourceId: 'direct', nativeIdentityHash: hash('native'), upstreamIdentityHash: up, accountId: undefined,
       accountPresent: false, provider: undefined, clientKeyId: hash('native-client'),
@@ -165,7 +170,8 @@ it('separates ambiguous retries and incomplete usage and carries native ingress 
   expect(attempts).toHaveLength(7);
   const native = attempts.find(row => row.proxyAttribution);
   expect(native).toMatchObject({
-    sourceId: 'direct', accountId: hash('account'), clientKeyId: hash('native-client'), provider: 'example',
+    attemptId: incompleteProxy.attemptId, sourceId: 'direct', accountId: hash('account'),
+    clientKeyId: hash('native-client'), provider: 'example',
     proxyAttribution: { clientKeyId: hash('client'), accountId: hash('account'), authType: 'oauth', billingMode: 'included' },
   });
   expect(new Date(native!.observedAt!).toISOString()).toBe('2026-12-02T01:10:00.000Z');

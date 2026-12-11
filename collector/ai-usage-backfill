@@ -16,6 +16,10 @@ INGEST = runpy.run_path(str(Path(__file__).with_name("ai-usage-ingest")))
 CHUNK = 1024 * 1024
 
 
+class SnapshotError(ValueError):
+    pass
+
+
 def initialize(db):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS backfill_partitions (
@@ -25,6 +29,10 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS backfill_rejections (
             partition TEXT NOT NULL, byte_offset INTEGER NOT NULL, byte_length INTEGER NOT NULL,
             reason TEXT NOT NULL, PRIMARY KEY (partition, byte_offset)
+        );
+        CREATE TABLE IF NOT EXISTS backfill_watermarks (
+            partition TEXT NOT NULL, watermark INTEGER NOT NULL, checksum TEXT NOT NULL,
+            PRIMARY KEY (partition, watermark)
         );
     """)
 
@@ -39,7 +47,7 @@ def prefix(source, size):
         start = source.tell()
         chunk = source.read(min(CHUNK, size - start))
         if not chunk:
-            raise ValueError("partition truncated during checksum")
+            raise SnapshotError("partition truncated during checksum")
         newline = chunk.rfind(b"\n")
         if newline >= 0:
             running.update(chunk[:newline + 1])
@@ -50,31 +58,37 @@ def prefix(source, size):
     return watermark, complete.hexdigest()
 
 
-def freeze(db, sources):
+def freeze(db, sources, *, extend=False):
     """All file sizes are sampled before hashing and committed as one manifest."""
     identities = {part: os.fstat(source.fileno()) for part, source in sources.items()}
     existing = {row[0]: row[1:] for row in db.execute(
         "SELECT partition, device, inode, watermark, checksum FROM backfill_partitions"
     )}
     if existing and existing.keys() != sources.keys():
-        raise ValueError("supply the same source namespaces and partition filenames as the initial run")
+        raise SnapshotError("supply the same source namespaces and partition filenames as the initial run")
+    if extend and pending(db):
+        raise SnapshotError("resume the current snapshot through delivery before starting catch-up")
     manifest = []
     for part, source in sources.items():
         stat = identities[part]
         if existing:
             device, inode, size, checksum = existing[part]
             if (device, inode) != (stat.st_dev, stat.st_ino) or stat.st_size < size:
-                raise ValueError(f"partition replaced or truncated ({part})")
+                raise SnapshotError(f"partition replaced or truncated ({part})")
             if prefix(source, size) != (size, checksum):
-                raise ValueError(f"partition snapshot checksum mismatch ({part})")
-        else:
+                raise SnapshotError(f"partition snapshot checksum mismatch ({part})")
+        if not existing or (extend and stat.st_size > size):
             size, checksum = prefix(source, stat.st_size)
             manifest.append((part, stat.st_dev, stat.st_ino, size, checksum))
     with db:
         db.executemany("""
             INSERT INTO backfill_partitions (partition, device, inode, watermark, checksum)
             VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(partition) DO UPDATE SET watermark = excluded.watermark, checksum = excluded.checksum
         """, manifest)
+        db.executemany("""
+            INSERT OR IGNORE INTO backfill_watermarks VALUES (?, ?, ?)
+        """, ((part, size, checksum) for part, _, _, size, checksum in manifest))
 
 
 def invalid_constant(_value):
@@ -88,6 +102,9 @@ def normalize(line, partition, offset):
         return None, "invalid_json"
     if not isinstance(row, dict) or row.get("via") not in ("direct", "proxy"):
         return None, "invalid_source"
+    if any(row.get(field) is not None and not isinstance(row[field], str)
+           for field in ("ts", "model", "client", "account", "provider", "transport")):
+        return None, "invalid_observation_field"
     # Legacy rollup accepts absent buckets. Supplied legacy counts must be valid.
     # Versioned rows can represent incomplete token evidence.
     for name in INGEST["TOKEN_FIELDS"]:
@@ -121,7 +138,7 @@ def capture_batch(db, source, part, watermark, cursor):
         else:
             event, reason = normalize(line, part, offset)
         if not line.endswith(b"\n"):
-            raise ValueError(f"partition changed during capture ({part})")
+            raise SnapshotError(f"partition changed during capture ({part})")
         if reason:
             rejects.append((part, offset, source.tell() - offset, reason))
         else:
@@ -134,9 +151,16 @@ def capture_batch(db, source, part, watermark, cursor):
         db.execute("UPDATE backfill_partitions SET cursor = ? WHERE partition = ?", (source.tell(), part))
 
 
-def run(db, sources, send, *, max_batches=INGEST["MAX_BATCHES"]):
+def pending(db):
+    return db.execute("""
+        SELECT 1 FROM backfill_partitions WHERE cursor < watermark
+        UNION ALL SELECT 1 FROM outbox LIMIT 1
+    """).fetchone() is not None
+
+
+def run(db, sources, send, *, max_batches=INGEST["MAX_BATCHES"], extend=False):
     initialize(db)
-    freeze(db, sources)
+    freeze(db, sources, extend=extend)
     INGEST["drain"](db, send, max_batches=max_batches)
     if db.execute("SELECT 1 FROM outbox LIMIT 1").fetchone():
         return False
@@ -150,10 +174,7 @@ def run(db, sources, send, *, max_batches=INGEST["MAX_BATCHES"]):
         part, watermark, cursor = partition
         capture_batch(db, sources[part], part, watermark, cursor)
     INGEST["drain"](db, send, max_batches=max_batches)
-    return not db.execute("""
-        SELECT 1 FROM backfill_partitions WHERE cursor < watermark
-        UNION ALL SELECT 1 FROM outbox LIMIT 1
-    """).fetchone()
+    return not pending(db)
 
 
 def report(db):
@@ -165,6 +186,12 @@ def report(db):
     """):
         yield {"type": "partition", "partition_id": part, "watermark": watermark,
                "sha256": checksum, "captured_offset": cursor}
+    for part, watermark, checksum in db.execute("""
+        SELECT history.partition, history.watermark, history.checksum
+        FROM backfill_watermarks history JOIN backfill_partitions current USING (partition)
+        WHERE history.watermark < current.watermark ORDER BY history.partition, history.watermark
+    """):
+        yield {"type": "previous_watermark", "partition_id": part, "watermark": watermark, "sha256": checksum}
     for part, offset, length, reason in db.execute("""
         SELECT partition, byte_offset, byte_length, reason FROM backfill_rejections ORDER BY partition, byte_offset
     """):
@@ -180,6 +207,7 @@ def main():
     parser.add_argument("--partition", nargs=2, action="append", metavar=("SOURCE", "FILE"),
                         help="live ingest source namespace and original partition filename")
     parser.add_argument("--report", action="store_true", help="print the saved JSONL report without sending data")
+    parser.add_argument("--catch-up", action="store_true", help="freeze a new watermark after the current one is delivered")
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -187,6 +215,8 @@ def main():
             lock = stack.enter_context(args.state.with_suffix(args.state.suffix + ".lock").open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
             if args.report:
+                if args.catch_up:
+                    parser.error("--report and --catch-up are separate operations")
                 db = stack.enter_context(closing(INGEST["sqlite3"].connect(args.state.resolve().as_uri() + "?mode=ro", uri=True)))
                 for row in report(db):
                     print(json.dumps(row, separators=(",", ":")))
@@ -211,9 +241,13 @@ def main():
                     parser.error("partition filenames must be distinct within each source namespace")
                 sources[part] = stack.enter_context(path.open("rb"))
             db = stack.enter_context(closing(INGEST["open_outbox"](args.state, args.endpoint, tenant)))
-            done = run(db, sources, lambda payload: INGEST["deliver"](args.endpoint, tenant, token, payload))
+            done = run(db, sources, lambda payload: INGEST["deliver"](args.endpoint, tenant, token, payload),
+                       extend=args.catch_up)
             print("History snapshot delivered" if done else "History snapshot pending")
             return 0 if done else 75
+    except SnapshotError as error:
+        print(f"History backfill stopped: {error}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, INGEST["sqlite3"].Error) as error:
         print(f"History backfill stopped ({type(error).__name__})", file=sys.stderr)
         return 1

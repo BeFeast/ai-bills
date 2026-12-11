@@ -28,7 +28,13 @@ def indexed_observation(seq, row):
 
 def attempt_rows(source, index, prices):
     kept = index.kept(include_proxy_attribution=True)
-    identities = index.db.execute("SELECT canon FROM obs WHERE keep = 1 ORDER BY seq")
+    identities = index.db.execute("""
+        SELECT coalesce(proxy.via, winner.via), coalesce(proxy.canon, winner.canon)
+        FROM obs AS winner
+        LEFT JOIN pairs ON pairs.native = winner.seq AND pairs.native_wins
+        LEFT JOIN obs AS proxy ON proxy.seq = pairs.proxy
+        WHERE winner.keep = 1 ORDER BY winner.seq
+    """)
     wanted = next(kept, None)
     resolved_prices = {}
     for seq, line in enumerate(source):
@@ -39,7 +45,7 @@ def attempt_rows(source, index, prices):
         row = json.loads(line)
         _, status, account, provider, observed_at, ingress_seq, client, proxy_provider, proxy_account, auth, billing = wanted
         wanted = next(kept, None)
-        canon, = next(identities)
+        identity = next(identities)
         counts = {key: row[key] if row["token_subtotal_known"] else None for key in TOKENS}
         legacy_names = dict(zip(REPORT["TOKEN_FIELDS"], (
             int(count) if count is not None else None for count in counts.values()
@@ -57,7 +63,7 @@ def attempt_rows(source, index, prices):
             "authType": auth, "billingMode": billing,
         }
         yield {
-            "attempt_id": REPORT["row_digest"]([source_id, canon]),
+            "attempt_id": REPORT["row_digest"](identity),
             "source_id": source_id, "observed_at": observed_at or row["observed_at"],
             "client_key_id": row["client_key_id"], "account_id": row["account_id"] or account,
             "provider": row["provider"] or provider, "model": row["model"], "transport": row["transport"],

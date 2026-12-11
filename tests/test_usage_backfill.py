@@ -30,9 +30,9 @@ class BackfillTest(unittest.TestCase):
     def connect(self):
         return closing(INGEST["open_outbox"](self.outbox, ENDPOINT, TENANT))
 
-    def run_history(self, send, max_batches=20):
+    def run_history(self, send, max_batches=20, *, extend=False):
         with self.connect() as db, self.source.open("rb") as source:
-            return BACKFILL["run"](db, {self.partition: source}, send, max_batches=max_batches)
+            return BACKFILL["run"](db, {self.partition: source}, send, max_batches=max_batches, extend=extend)
 
     def test_lost_acknowledgment_resumes_frozen_history_while_live_catches_up(self):
         malformed = b'broken sk-fixture-row\n'
@@ -78,6 +78,13 @@ class BackfillTest(unittest.TestCase):
             self.assertEqual(INGEST["capture"](live, other, self.partition), 250)
             INGEST["drain"](live, commit)
         self.assertEqual(len(delivered), 251)
+        self.assertTrue(self.run_history(commit, extend=True))
+        self.assertEqual(len(delivered), 253)
+        with self.connect() as db:
+            self.assertIn({
+                "type": "previous_watermark", "partition_id": self.partition,
+                "watermark": len(frozen), "sha256": sha256(frozen).hexdigest(),
+            }, list(BACKFILL["report"](db)))
 
     def test_capture_rolls_back_rejection_payload_and_cursor_together(self):
         self.source.write_bytes(b'bad\n' + self.valid)

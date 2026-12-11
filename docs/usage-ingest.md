@@ -23,9 +23,8 @@ collector and reuse it between runs. It is bound to the exact HTTPS endpoint and
 tenant UUID. The source namespace must be stable and unique to one JSONL writer
 set within the tenant. Pass each partition by its original filename, including
 old partitions that may still receive late events. Each supplied file starts at
-byte zero on first use. Supply current partitions deliberately during Stage 2.
-Historical import, reconciliation and aggregate refresh come in Stage 3. A run
-with no filenames drains already-captured batches.
+byte zero on first use. Supply current partitions deliberately. A run with no
+filenames drains already-captured batches.
 
 The collector queues complete lines in SQLite and advances their file offset in
 the same durable transaction. It leaves trailing partial lines for the next run.
@@ -48,11 +47,92 @@ existing attempt identity rules and hashes those keys separately so distinct
 source observations of the same attempt remain visible. It sends no raw input
 rows or credentials.
 
+Updated collectors also send a canonical content digest, token subtotal evidence,
+and typed attribution metadata. PostgreSQL stores this evidence separately so
+replaying Stage 2 deliveries can fill it without rewriting the observations.
+
 The server commits the whole batch in the authenticated tenant's RLS context.
 Repeated delivery keys keep the first observation. An HTTP 200 response with
 `committed: true` and the matching `batchSha256` confirms the exact request
 payload, even if every observation was already committed on a prior attempt.
 The outbox removes a batch only after checking this receipt.
+
+## Import a history snapshot
+
+Use the same source namespace and original partition filenames as live ingest.
+Each partition's stable digest and byte offsets make overlapping live deliveries
+and historical replay idempotent. Use a separate persistent SQLite state file
+for the import. Run with the same ingest bearer configuration as live ingest.
+
+```sh
+python3 collector/ai-usage-backfill \
+  --endpoint https://zecori.example/api/usage/ingest \
+  --tenant 11111111-1111-4111-8111-111111111111 \
+  --state ./usage-history.sqlite \
+  --partition collector-a ./ledger-2026-11.jsonl \
+  --partition collector-a ./ledger-2026-12.jsonl
+```
+
+The first invocation freezes the supplied partition set and the offsets of the
+last complete lines. It stores each prefix's SHA-256 and verifies the prefixes
+when resumed. Keep the original files append-only and in place. A trailing
+partial line is eligible at the next watermark once it has a newline. Use
+`--catch-up` with the same arguments after the current snapshot is delivered
+to freeze a new watermark for the same partitions. New partition filenames
+can go through live ingest or a separate history run.
+
+Exit code 75 means capture or delivery is still pending. Repeat the command
+without `--catch-up` to resume that snapshot. Exit code 0 confirms that every
+complete row in the snapshot was either acknowledged or recorded as rejected.
+Capture commits the offset, queued deliveries and rejection records together.
+The importer removes each queued payload only after a matching receipt.
+
+```sh
+python3 collector/ai-usage-backfill --state ./usage-history.sqlite --report
+```
+
+The JSONL report includes current and previous watermarks, captured offsets,
+checksums, pending batches and rejected byte ranges with reason codes. A
+rejected row can be located in the source by partition and offset. The report
+stores no source filenames or row contents.
+
+## Refresh PostgreSQL usage aggregates
+
+Apply migration 0012 and run the projector explicitly from a source checkout
+with the application dependencies, Bun and Python 3.11+. Use the app-role
+database URL in `ZECORI_USAGE_PROJECTION_DATABASE_URL` and supply the usage
+report's pricing YAML and IANA timezone.
+
+```sh
+bun ops/refresh-usage-projection.ts 11111111-1111-4111-8111-111111111111 \
+  ./pricing.yml Etc/UTC
+```
+
+Replay Stage 2 partitions with the updated importer before the first refresh.
+The projector aborts without publishing if a nonterminal observation is missing
+reconciliation evidence. The shared attempt reconciler operates on a single
+PostgreSQL observation snapshot. Publishing attempts, affected buckets and the
+price version is one tenant-scoped transaction. Refresh again to include rows
+that committed during the snapshot or to apply changed prices. The refresh
+resolves the full tenant snapshot and writes only changed attempts and buckets.
+
+`usage_aggregates` stores UTC hours and local calendar days, grouped by client
+key, provider, account, model, source and reconciliation status. Unresolved rows
+have their own groups and are excluded from confirmed totals. Null client or
+account dimensions represent missing attribution. Attempts without a resolved
+timestamp remain available in `usage_attempts`. The projector uses attribution
+from the typed ledger and exact-join ingress. It has no dependency on the
+report host's optional routing SQLite database.
+
+`priced_api_micros` sums verified API-equivalent costs in millionths of a US
+dollar. An absent verified cost stays null. A complete zero-token observation
+has a known cost of zero. Use `api_unknown` to detect partial price coverage.
+`estimated_api_micros` holds lineage estimates separately. These columns are
+independent of actual charges and subscription allocation.
+
+`readUsageLast24Hours` combines complete hour buckets with timestamped
+attempts in the two partial hours. Its interval includes the lower boundary and
+excludes the supplied end. It uses the last committed PostgreSQL projection.
 
 ## Proxy queue recovery boundary
 
