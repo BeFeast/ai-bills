@@ -50,10 +50,15 @@ rows or credentials.
 Updated collectors also send a canonical content digest, token subtotal evidence,
 and typed attribution metadata. PostgreSQL stores this evidence separately so
 replaying Stage 2 deliveries can fill it without rewriting the observations.
+The projection fingerprint is sent separately when Stage 2 would omit the
+fingerprint because the model is absent or fails typed validation.
 
 The server commits the whole batch in the authenticated tenant's RLS context.
-Repeated delivery keys keep the first observation. An HTTP 200 response with
-`committed: true` and the matching `batchSha256` confirms the exact request
+Repeated delivery keys keep the first observation. An evidence-bearing replay
+must match its stored typed fields. A mismatch returns HTTP 409 and rolls back
+the batch. Check the source namespace and partition filename before retrying.
+An HTTP 200 response with `committed: true` and the matching `batchSha256`
+confirms the exact request
 payload, even if every observation was already committed on a prior attempt.
 The outbox removes a batch only after checking this receipt.
 
@@ -84,17 +89,25 @@ can go through live ingest or a separate history run.
 Exit code 75 means capture or delivery is still pending. Repeat the command
 without `--catch-up` to resume that snapshot. Exit code 0 confirms that every
 complete row in the snapshot was either acknowledged or recorded as rejected.
-Capture commits the offset, queued deliveries and rejection records together.
+Capture commits the offset, queued deliveries, rejections and warnings together.
 The importer removes each queued payload only after a matching receipt.
 
 ```sh
 python3 collector/ai-usage-backfill --state ./usage-history.sqlite --report
 ```
 
+Live capture and history replay use the same JSON decoder and observation
+conversion. Rows with unusable timestamps, non-string labels, or supplied
+token counts outside the nonnegative signed 64-bit integer range (including
+floats and `NaN`) still replay. The typed payload omits those values. A
+non-object terminal marker keeps the Stage 2 interpretation of a usage row.
+The import report records these anomalies as `row_warning` entries. Legacy JSON
+accounting can interpret malformed values differently from the typed projection.
+
 The JSONL report includes current and previous watermarks, captured offsets,
-checksums, pending batches and rejected byte ranges with reason codes. A
-rejected row can be located in the source by partition and offset. The report
-stores no source filenames or row contents.
+checksums, pending batches, warnings and rejected byte ranges with reason codes.
+Find a row by its partition and offset. The report stores no source filenames
+or row contents.
 
 ## Refresh PostgreSQL usage aggregates
 
@@ -120,9 +133,22 @@ resolves the full tenant snapshot and writes only changed attempts and buckets.
 key, provider, account, model, source and reconciliation status. Unresolved rows
 have their own groups and are excluded from confirmed totals. Null client or
 account dimensions represent missing attribution. Attempts without a resolved
-timestamp remain available in `usage_attempts`. The projector uses attribution
-from the typed ledger and exact-join ingress. It has no dependency on the
-report host's optional routing SQLite database.
+timestamp remain available in `usage_attempts`. `readUsageCalendarPeriod`
+combines local day buckets with those untimed attempts for `day` and `month`
+totals as of the supplied local report date (`YYYY-MM-DD`). Each group reports
+its `untimed_requests`. The untimed contribution follows the report date across
+day and month boundaries, matching the legacy JSON rollup for absent timestamps.
+If a non-null timestamp cannot be parsed, PostgreSQL also treats it as untimed.
+For an unparseable timestamp string the legacy JSON rollup uses its first ten
+characters as the day and omits rows outside its selected period.
+
+The collector interprets parseable timestamps without an offset as UTC before
+placing them in PostgreSQL buckets using the projection timezone. Legacy JSON
+calendar totals use the literal date prefix (`ts[:10]`) for these naive
+timestamps, so their day or month can differ near local midnight.
+
+The projector uses attribution from the typed ledger and exact-join ingress.
+It has no dependency on the report host's optional routing SQLite database.
 
 `priced_api_micros` sums verified API-equivalent costs in millionths of a US
 dollar. An absent verified cost stays null. A complete zero-token observation

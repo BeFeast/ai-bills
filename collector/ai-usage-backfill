@@ -30,6 +30,10 @@ def initialize(db):
             partition TEXT NOT NULL, byte_offset INTEGER NOT NULL, byte_length INTEGER NOT NULL,
             reason TEXT NOT NULL, PRIMARY KEY (partition, byte_offset)
         );
+        CREATE TABLE IF NOT EXISTS backfill_warnings (
+            partition TEXT NOT NULL, byte_offset INTEGER NOT NULL, byte_length INTEGER NOT NULL,
+            reason TEXT NOT NULL, PRIMARY KEY (partition, byte_offset, reason)
+        );
         CREATE TABLE IF NOT EXISTS backfill_watermarks (
             partition TEXT NOT NULL, watermark INTEGER NOT NULL, checksum TEXT NOT NULL,
             PRIMARY KEY (partition, watermark)
@@ -91,38 +95,21 @@ def freeze(db, sources, *, extend=False):
         """, ((part, size, checksum) for part, _, _, size, checksum in manifest))
 
 
-def invalid_constant(_value):
-    raise ValueError("invalid JSON constant")
-
-
-def normalize(line, partition, offset):
-    try:
-        row = json.loads(line, parse_constant=invalid_constant)
-    except (ValueError, RecursionError):
-        return None, "invalid_json"
-    if not isinstance(row, dict) or row.get("via") not in ("direct", "proxy"):
-        return None, "invalid_source"
+def observation_warnings(row, event):
+    if any(row.get(name) is not None and key not in event for name, key in INGEST["TOKEN_FIELDS"].items()):
+        yield "omitted_token_count"
+    if row.get("ts") is not None and "observedAt" not in event:
+        yield "unusable_timestamp"
     if any(row.get(field) is not None and not isinstance(row[field], str)
-           for field in ("ts", "model", "client", "account", "provider", "transport")):
-        return None, "invalid_observation_field"
-    # Legacy rollup accepts absent buckets. Supplied legacy counts must be valid.
-    # Versioned rows can represent incomplete token evidence.
-    for name in INGEST["TOKEN_FIELDS"]:
-        value = row.get(name)
-        if type(value) is int and value > 9223372036854775807:
-            return None, "token_out_of_range"
-        if (row.get("ledger_schema_version") is None and value is not None
-                and (type(value) is not int or value < 0)):
-            return None, "invalid_legacy_tokens"
-    try:
-        return INGEST["observation"](row, partition, offset), None
-    except (ValueError, TypeError, OverflowError, RecursionError, KeyError):
-        return None, "invalid_observation"
+           for field in ("model", "client", "account", "provider", "transport")):
+        yield "invalid_observation_field"
+    if row.get("terminal") is not None and not event["isTerminal"]:
+        yield "invalid_terminal_marker"
 
 
 def capture_batch(db, source, part, watermark, cursor):
     source.seek(cursor)
-    events, rejects = [], []
+    events, rejects, warnings = [], [], []
     for _ in range(INGEST["BATCH_ROWS"]):
         offset = source.tell()
         if offset == watermark:
@@ -134,20 +121,24 @@ def capture_batch(db, source, part, watermark, cursor):
                 line = source.readline(min(CHUNK, watermark - source.tell()))
                 if not line:
                     break
-            event, reason = None, "line_too_large"
+            rejects.append((part, offset, source.tell() - offset, "line_too_large"))
         else:
-            event, reason = normalize(line, part, offset)
+            span = (part, offset, len(line))
+            try:
+                row, event = INGEST["decode_observation"](line, part, offset)
+            except INGEST["ObservationError"] as error:
+                rejects.append((*span, str(error)))
+            else:
+                events.append(event)
+                warnings.extend((*span, reason) for reason in observation_warnings(row, event))
         if not line.endswith(b"\n"):
             raise SnapshotError(f"partition changed during capture ({part})")
-        if reason:
-            rejects.append((part, offset, source.tell() - offset, reason))
-        else:
-            events.append(event)
     with db:
         if events:
             payload = json.dumps({"observations": events}, separators=(",", ":")).encode()
             db.execute("INSERT INTO outbox(payload) VALUES (?)", (payload,))
         db.executemany("INSERT INTO backfill_rejections VALUES (?, ?, ?, ?)", rejects)
+        db.executemany("INSERT INTO backfill_warnings VALUES (?, ?, ?, ?)", warnings)
         db.execute("UPDATE backfill_partitions SET cursor = ? WHERE partition = ?", (source.tell(), part))
 
 
@@ -178,7 +169,7 @@ def run(db, sources, send, *, max_batches=INGEST["MAX_BATCHES"], extend=False):
 
 
 def report(db):
-    """Stream structured provenance and rejections without exposing filenames or input."""
+    """Stream provenance, rejections and warnings without exposing filenames or input."""
     pending, = db.execute("SELECT count(*) FROM outbox").fetchone()
     yield {"type": "delivery", "pending_batches": pending}
     for part, watermark, checksum, cursor in db.execute("""
@@ -192,10 +183,13 @@ def report(db):
         WHERE history.watermark < current.watermark ORDER BY history.partition, history.watermark
     """):
         yield {"type": "previous_watermark", "partition_id": part, "watermark": watermark, "sha256": checksum}
-    for part, offset, length, reason in db.execute("""
-        SELECT partition, byte_offset, byte_length, reason FROM backfill_rejections ORDER BY partition, byte_offset
+    for part, offset, length, reason, kind in db.execute("""
+        SELECT partition, byte_offset, byte_length, reason, 'rejected_row' FROM backfill_rejections
+        UNION ALL
+        SELECT partition, byte_offset, byte_length, reason, 'row_warning' FROM backfill_warnings
+        ORDER BY partition, byte_offset, reason
     """):
-        yield {"type": "rejected_row", "partition_id": part, "byte_offset": offset,
+        yield {"type": kind, "partition_id": part, "byte_offset": offset,
                "byte_length": length, "reason": reason}
 
 

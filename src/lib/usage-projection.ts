@@ -199,6 +199,39 @@ export type UsageWindowGroup = {
   priced_api_micros: string | null; estimated_api_micros: string | null; api_equivalent_micros: string | null;
 };
 
+const bucketMetrics = sql`requests, failed, rate_limited, token_usage_unknown, api_unknown,
+  input_uncached, cache_read, cache_write, output_total, priced_api_micros, estimated_api_micros`;
+const windowTotals = sql`dimensions, sum(requests)::text as requests, sum(failed)::text as failed,
+  sum(rate_limited)::text as rate_limited, sum(token_usage_unknown)::text as token_usage_unknown,
+  sum(api_unknown)::text as api_unknown, sum(input_uncached)::text as input_uncached,
+  sum(cache_read)::text as cache_read, sum(cache_write)::text as cache_write,
+  sum(output_total)::text as output_total, sum(priced_api_micros)::text as priced_api_micros,
+  sum(estimated_api_micros)::text as estimated_api_micros,
+  case when sum(api_unknown) = 0 and dimensions ->> 'status' is null
+    then sum(priced_api_micros)::text end as api_equivalent_micros`;
+
+/** Read the local day or month to date, treating untimed attempts as belonging to the report date. */
+export async function readUsageCalendarPeriod(db: Db, tenantId: string, period: 'day' | 'month', today: string) {
+  return withTenant(db, tenantId, tx => rows<UsageWindowGroup & { untimed_requests: string }>(tx, sql`
+    with bounds as (
+      select date_trunc(${period}, ${today}::date::timestamp) at time zone timezone as lo,
+        (${today}::date + 1)::timestamp at time zone timezone as hi
+      from usage_projection_state where tenant_id = ${tenantId}
+    ), pieces as (
+      select dimensions, ${bucketMetrics}, 0 as untimed_requests
+      from usage_aggregates cross join bounds
+      where tenant_id = ${tenantId} and grain = 'day' and bucket_start >= lo and bucket_start < hi
+      union all
+      select ${dimensions}, ${attemptMetrics}, count(*) as untimed_requests
+      from usage_attempts cross join bounds
+      where tenant_id = ${tenantId} and observed_at is null
+      group by 1
+    )
+    select ${windowTotals}, sum(untimed_requests)::text as untimed_requests
+    from pieces group by dimensions order by dimensions
+  `));
+}
+
 /** Read [end - 24 hours, end) from full UTC buckets plus attempts in both partial hours. */
 export async function readUsageLast24Hours(db: Db, tenantId: string, end: string): Promise<UsageWindowGroup[]> {
   return withTenant(db, tenantId, tx => rows<UsageWindowGroup>(tx, sql`
@@ -211,8 +244,7 @@ export async function readUsageLast24Hours(db: Db, tenantId: string, end: string
         date_trunc('hour', hi, 'UTC') as last
       from bounds
     ), pieces as (
-      select dimensions, requests, failed, rate_limited, token_usage_unknown, api_unknown,
-        input_uncached, cache_read, cache_write, output_total, priced_api_micros, estimated_api_micros
+      select dimensions, ${bucketMetrics}
       from usage_aggregates cross join full_hours
       where tenant_id = ${tenantId} and grain = 'hour' and bucket_start >= first and bucket_start < last
       union all
@@ -222,14 +254,6 @@ export async function readUsageLast24Hours(db: Db, tenantId: string, end: string
         or (observed_at >= last and observed_at < hi))
       group by 1
     )
-    select dimensions, sum(requests)::text as requests, sum(failed)::text as failed,
-      sum(rate_limited)::text as rate_limited, sum(token_usage_unknown)::text as token_usage_unknown,
-      sum(api_unknown)::text as api_unknown, sum(input_uncached)::text as input_uncached,
-      sum(cache_read)::text as cache_read, sum(cache_write)::text as cache_write,
-      sum(output_total)::text as output_total, sum(priced_api_micros)::text as priced_api_micros,
-      sum(estimated_api_micros)::text as estimated_api_micros,
-      case when sum(api_unknown) = 0 and dimensions ->> 'status' is null
-        then sum(priced_api_micros)::text end as api_equivalent_micros
-    from pieces group by dimensions order by dimensions
+    select ${windowTotals} from pieces group by dimensions order by dimensions
   `));
 }

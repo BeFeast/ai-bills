@@ -3,7 +3,7 @@ import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { bearerDigest, readBounded } from '@/lib/snapshot-ingest';
 import { collectorViewerForbidden, tenantForIngestDigest } from '@/lib/tenant';
-import { ingestUsageBatch, MAX_USAGE_BATCH_BYTES, parseUsageBatch } from '@/lib/usage-ingest';
+import { ingestUsageBatch, MAX_USAGE_BATCH_BYTES, parseUsageBatch, UsageObservationConflict } from '@/lib/usage-ingest';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -34,7 +34,10 @@ export async function POST(request: Request) {
     // for the same payload even when every observation already exists.
     const batchSha256 = createHash('sha256').update(body.text).digest('hex');
     return NextResponse.json({ committed: true, batchSha256, inserted }, { headers });
-  } catch {
+  } catch (error) {
+    if (error instanceof UsageObservationConflict) {
+      return NextResponse.json({ error: error.message }, { status: 409, headers });
+    }
     // DB/driver errors can contain query parameters. Keep them out of logs and responses.
     return NextResponse.json({ error: 'Usage ingest unavailable' }, { status: 503, headers });
   }

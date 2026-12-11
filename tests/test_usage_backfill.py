@@ -119,8 +119,7 @@ class BackfillTest(unittest.TestCase):
 
     def test_malformed_and_oversized_rows_are_reported_and_later_rows_continue(self):
         invalid = [
-            b'[]\n', b'{"via":"unknown"}\n', b'{"via":"proxy","out_total":-2}\n',
-            b'{"via":"proxy","out_total":9223372036854775808}\n',
+            b'[]\n', b'{"via":"unknown"}\n',
             b'x' * (INGEST["MAX_LINE_BYTES"] + 1) + b'\n',
         ]
         self.source.write_bytes(b"".join(invalid) + self.valid)
@@ -130,9 +129,34 @@ class BackfillTest(unittest.TestCase):
         with self.connect() as db:
             issues = list(BACKFILL["report"](db))[2:]
             self.assertEqual([row["reason"] for row in issues], [
-                "invalid_source", "invalid_source", "invalid_legacy_tokens", "token_out_of_range", "line_too_large",
+                "invalid_source", "invalid_source", "line_too_large",
             ])
             self.assertEqual([row["byte_length"] for row in issues], list(map(len, invalid)))
+
+    def test_anomalous_rows_use_live_acceptance_and_report_warnings(self):
+        rows = [
+            b'{"via":"proxy","out_total":-2}\n',
+            b'{"via":"proxy","out_total":12.0}\n',
+            b'{"via":"proxy","out_total":9223372036854775808}\n',
+            b'{"via":"proxy","out_total":NaN,"status":Infinity,"extra":"\\ud800"}\n',
+            b'{"via":"proxy","ts":42,"account":17}\n',
+            b'{"via":"proxy","terminal":"malformed"}\n',
+        ]
+        self.source.write_bytes(b"".join(rows))
+        history, live = [], []
+        self.assertTrue(self.run_history(history.append))
+        with closing(INGEST["open_outbox"](self.root / "live.sqlite", ENDPOINT, TENANT)) as db:
+            self.assertEqual(INGEST["capture"](db, self.source, self.partition), len(rows))
+            INGEST["drain"](db, live.append)
+        self.assertEqual(history, live)
+        self.assertEqual(len(json.loads(history[0])["observations"]), len(rows))
+        with self.connect() as db:
+            warnings = list(BACKFILL["report"](db))[2:]
+        self.assertTrue(all(row["type"] == "row_warning" for row in warnings))
+        self.assertEqual([row["reason"] for row in warnings], [
+            "omitted_token_count", "omitted_token_count", "omitted_token_count", "omitted_token_count",
+            "invalid_observation_field", "unusable_timestamp", "invalid_terminal_marker",
+        ])
 
 
 if __name__ == "__main__":

@@ -9,13 +9,14 @@ import { schema, usageAggregates, usageAttempts, usageObservationEvidence, usage
   usageProjectionState } from '../src/db/schema';
 import { APP_ROLE, ensureTenant, MIGRATIONS_FOLDER, withTenant, type Db } from '../src/lib/db';
 import { ingestUsageBatch, parseUsageBatch } from '../src/lib/usage-ingest';
-import { readUsageLast24Hours, refreshUsageProjection } from '../src/lib/usage-projection';
+import { readUsageCalendarPeriod, readUsageLast24Hours, refreshUsageProjection } from '../src/lib/usage-projection';
 
 let pg: PGlite;
 let db: Db;
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const pricing = { models: { priced: { in: 1, out: 2 } } };
 const end = '2026-12-02T10:30:00Z';
+const fixtureData = () => JSON.parse(execFileSync('python3', ['tests/usage_projection_fixture.py'], { encoding: 'utf8' }));
 
 beforeAll(async () => {
   pg = new PGlite();
@@ -42,7 +43,7 @@ function event(id: string, observedAt: string | undefined, overrides: Record<str
 }
 
 it('matches full JSON and SQLite rollups over the same backfill watermark', async () => {
-  const fixture = JSON.parse(execFileSync('python3', ['tests/usage_projection_fixture.py'], { encoding: 'utf8' }));
+  const fixture = fixtureData();
   const tenant = (await ensureTenant(db, 'projection-parity')).id;
   let expected = 0;
   for (const batch of fixture.batches) {
@@ -54,39 +55,80 @@ it('matches full JSON and SQLite rollups over the same backfill watermark', asyn
 
   await refreshUsageProjection(db, tenant, { timezone: 'Asia/Jerusalem', pricing: fixture.pricing });
   const rolling = await readUsageLast24Hours(db, tenant, '2026-11-01T10:00:00Z');
-  const days = await withTenant(db, tenant, tx => tx.select().from(usageAggregates).where(eq(usageAggregates.grain, 'day')));
-  const localToday = days.filter(row => new Date(row.bucketStart).toISOString() === '2026-10-31T22:00:00.000Z');
+  const localToday = await readUsageCalendarPeriod(db, tenant, 'day', '2026-11-01');
+  const month = await readUsageCalendarPeriod(db, tenant, 'month', '2026-11-01');
   for (const [groups, legacy] of [
-    [rolling.map(row => ({
-      ...row, inputUncached: row.input_uncached, cacheRead: row.cache_read, cacheWrite: row.cache_write,
-      outputTotal: row.output_total, rateLimited: row.rate_limited, apiUnknown: row.api_unknown,
-      pricedApiMicros: row.priced_api_micros, estimatedApiMicros: row.estimated_api_micros,
-    })), fixture.report.last_24h],
-    [localToday, fixture.report.today],
+    [rolling, fixture.report.last_24h], [localToday, fixture.report.today], [month, fixture.report.month],
   ] as const) {
     const confirmed = groups.filter(row => row.dimensions.status === null);
     const unresolved = groups.filter(row => row.dimensions.status === 'unreconciled_native');
-    const sum = (values: (string | bigint | null)[]) => values.reduce<number>((total, n) => total + Number(n ?? 0), 0);
+    const sum = (values: (string | null)[]) => values.reduce<number>((total, n) => total + Number(n ?? 0), 0);
     expect(sum(confirmed.map(row => row.requests))).toBe(legacy.reconciliation.confirmed_requests);
     expect(sum(unresolved.map(row => row.requests))).toBe(legacy.reconciliation.unreconciled_native_observations);
-    expect(sum(unresolved.flatMap(row => [row.inputUncached, row.cacheRead, row.cacheWrite, row.outputTotal])))
+    expect(sum(unresolved.flatMap(row => [row.input_uncached, row.cache_read, row.cache_write, row.output_total])))
       .toBe(legacy.reconciliation.unreconciled_native_token_observations);
     expect(confirmed.map(row => row.dimensions.accountId)).toContain(hash('sk-fixture-only'));
     expect({
-      in_uncached: sum(confirmed.map(row => row.inputUncached)), cache_read: sum(confirmed.map(row => row.cacheRead)),
-      cache_write: sum(confirmed.map(row => row.cacheWrite)), out_total: sum(confirmed.map(row => row.outputTotal)),
+      in_uncached: sum(confirmed.map(row => row.input_uncached)), cache_read: sum(confirmed.map(row => row.cache_read)),
+      cache_write: sum(confirmed.map(row => row.cache_write)), out_total: sum(confirmed.map(row => row.output_total)),
     }).toEqual(legacy.counts);
-    expect(sum(confirmed.map(row => row.rateLimited))).toBe(legacy.rate_limited);
-    expect(sum(confirmed.map(row => row.pricedApiMicros)) / 1e6).toBe(legacy.priced_api_equivalent_usd);
-    expect(sum(confirmed.map(row => row.estimatedApiMicros)) / 1e6).toBe(legacy.estimated_api_equivalent_usd);
-    expect(sum(confirmed.map(row => row.apiUnknown))).toBeGreaterThan(0);
+    expect(sum(confirmed.map(row => row.rate_limited))).toBe(legacy.rate_limited);
+    expect(sum(confirmed.map(row => row.priced_api_micros)) / 1e6).toBe(legacy.priced_api_equivalent_usd);
+    expect(sum(confirmed.map(row => row.estimated_api_micros)) / 1e6).toBe(legacy.estimated_api_equivalent_usd);
+    expect(sum(confirmed.map(row => row.api_unknown))).toBeGreaterThan(0);
   }
+  const untimed = (row: { dimensions: { clientKeyId: string | null } }) => row.dimensions.clientKeyId === hash('untimed');
+  expect(localToday.find(untimed)).toMatchObject({ output_total: '9', requests: '1', untimed_requests: '1' });
+  expect(await readUsageCalendarPeriod(db, tenant, 'day', '2026-12-01')).toEqual([localToday.find(untimed)]);
+  expect(await readUsageCalendarPeriod(db, tenant, 'month', '2026-12-01')).toEqual([localToday.find(untimed)]);
+  expect(rolling.find(untimed)).toBeUndefined();
   expect(rolling.find(row => row.dimensions.model === 'unknown')).toMatchObject({
     api_equivalent_micros: null, priced_api_micros: null, estimated_api_micros: null,
   });
   expect(rolling.find(row => row.dimensions.model === 'gpt-5.2')).toMatchObject({
     api_equivalent_micros: null, priced_api_micros: null, estimated_api_micros: '2000040',
   });
+});
+
+it('replays anomalous Stage 2 deliveries to the same projection as a fresh backfill', async () => {
+  const { anomalies, pricing } = fixtureData();
+  const replayed = (await ensureTenant(db, 'projection-anomalies-replayed')).id;
+  const fresh = (await ensureTenant(db, 'projection-anomalies-fresh')).id;
+  const options = { timezone: 'UTC', pricing };
+  const count = anomalies.stage2.observations.length;
+  expect(await ingest(replayed, anomalies.stage2)).toBe(count);
+  await expect(refreshUsageProjection(db, replayed, options)).rejects.toThrow('missing reconciliation evidence');
+
+  for (const batch of anomalies.replay) {
+    expect(await ingest(replayed, batch)).toBe(0);
+    expect(await ingest(fresh, batch)).toBe(batch.observations.length);
+  }
+  const evidence = await withTenant(db, replayed, tx => tx.select().from(usageObservationEvidence));
+  expect(evidence).toHaveLength(count);
+  const untypedModel = anomalies.stage2.observations.find((row: { model?: string }) => row.model === undefined);
+  expect(evidence.find(row => row.sourceEventId === untypedModel.sourceEventId)?.fingerprintHash).toMatch(/^[0-9a-f]{64}$/);
+  await refreshUsageProjection(db, replayed, options);
+  await refreshUsageProjection(db, fresh, options);
+  const totals = await readUsageCalendarPeriod(db, replayed, 'day', '2026-11-01');
+  expect(totals).toEqual(await readUsageCalendarPeriod(db, fresh, 'day', '2026-11-01'));
+  expect(totals.find(row => row.dimensions.model === 'priced')).toMatchObject({
+    requests: '6', untimed_requests: '1', output_total: '0',
+  });
+  expect(totals.find(row => row.dimensions.model === null)).toMatchObject({ requests: '1', output_total: '4' });
+});
+
+it('rejects mismatched evidence on a reused delivery key and rolls back the whole batch', async () => {
+  const tenant = (await ensureTenant(db, 'projection-conflicting-evidence')).id;
+  const original = event('old', '2026-12-01T11:59:59.123456Z');
+  const { contentHash, tokenSubtotalKnown, accountPresent, rateLimited, ...stage2 } = original;
+  await ingest(tenant, { observations: [stage2] });
+  for (const mismatch of [{ observedAt: '2026-12-01T11:59:59.123457Z' }, { outputTotal: '5' }]) {
+    await expect(ingest(tenant, { observations: [event('new', end), { ...original, ...mismatch }] }))
+      .rejects.toThrow('Usage evidence does not match the stored observation');
+    expect(await withTenant(db, tenant, tx => tx.select().from(usageObservationEvidence))).toEqual([]);
+    expect(await withTenant(db, tenant, tx => tx.select().from(usageObservations))).toHaveLength(1);
+  }
+  expect(await ingest(tenant, { observations: [original] })).toBe(0);
 });
 
 it('attaches evidence to a Stage 2 replay and atomically replaces old buckets on late correction and price change', async () => {
