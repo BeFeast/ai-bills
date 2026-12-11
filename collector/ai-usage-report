@@ -497,7 +497,7 @@ def attempt_keys(row, instant=None):
 def row_digest(row):
     """SHA-256 of the row's canonical JSON: equal digests mean the same observation."""
     return hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
-                                     default=str).encode()).hexdigest()
+                                     default=str).encode(errors="surrogatepass")).hexdigest()
 
 def _text(value):
     return value if isinstance(value, str) and value else None
@@ -787,7 +787,7 @@ def is_rate_limited(row):
         return False
     try:
         return int(status) == 429
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
 
 ROLLUP_DIMENSIONS = ("client", "model", "via", "account", "upstream", "project")

@@ -21,6 +21,7 @@ from uuid import UUID
 BATCH_ROWS = 250
 MAX_LINE_BYTES = 4 * 1024 * 1024
 MAX_BATCHES = 20
+MAX_INT64 = 9223372036854775807
 REPORT = runpy.run_path(str(Path(__file__).with_name("ai-usage-report")))
 TAP = runpy.run_path(str(Path(__file__).with_name("ai-usage-tap")))
 TOKEN_FIELDS = {
@@ -37,9 +38,17 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def partition_id(source, filename):
+    return digest(json.dumps([source, filename]).encode())
+
+
+class ObservationError(ValueError):
+    pass
+
+
 def observation(row, partition, offset):
     if not isinstance(row, dict) or row.get("via") not in ("proxy", "direct"):
-        raise ValueError("unknown usage observation source")
+        raise ObservationError("invalid_source")
     instant = REPORT["parse_ts"](row.get("ts"))
     safe_model = TAP["typed_model"](row.get("model"))
     version = row.get("ledger_schema_version")
@@ -50,6 +59,14 @@ def observation(row, partition, offset):
         "sourceOffset": str(offset),
         "tokenUsageKnown": REPORT["token_usage_known"](row),
         "isTerminal": isinstance(row.get("terminal"), dict),
+        "contentHash": REPORT["row_digest"](row),
+        "tokenSubtotalKnown": row.get("ledger_schema_version") is None or (
+            row.get("ledger_schema_version") == 2
+            and row.get("schema") in (None, 2)
+            and row.get("quality") in (None, "complete")
+        ),
+        "rateLimited": REPORT["is_rate_limited"](row),
+        "accountPresent": bool(row.get("account")),
     }
     fields = {
         "observedAt": instant.isoformat(timespec="microseconds").replace("+00:00", "Z") if instant else None,
@@ -57,6 +74,8 @@ def observation(row, partition, offset):
         "model": safe_model,
         "transport": TAP["typed_code"](row.get("transport")),
         "nativeKind": TAP["typed_code"](row.get("native_kind")),
+        "authType": TAP["typed_code"](row.get("auth_type")),
+        "billingMode": TAP["typed_code"](row.get("billing_mode")),
         "failed": TAP["typed_bool"](row.get("failed")),
         "ledgerSchemaVersion": version if type(version) is int and 0 < version <= 2147483647 else None,
     }
@@ -67,14 +86,29 @@ def observation(row, partition, offset):
             event[key] = digest(label.encode())
     for field, key in TOKEN_FIELDS.items():
         value = row.get(field)
-        if type(value) is int and 0 <= value <= 9223372036854775807:
+        if type(value) is int and 0 <= value <= MAX_INT64:
             event[key] = str(value)
     for key, value in REPORT["attempt_keys"](row, instant).items():
         event[IDENTITIES[key]] = digest(value.encode())
-    fingerprint = REPORT["fingerprint"]({**row, "model": safe_model}) if safe_model else None
+    fingerprint = REPORT["fingerprint"]({**row, "model": row.get("model") if isinstance(row.get("model"), str) else None})
     if fingerprint:
-        event["fingerprintHash"] = digest(json.dumps(fingerprint, separators=(",", ":")).encode())
+        key = "fingerprintHash" if safe_model else "projectionFingerprintHash"
+        event[key] = digest(json.dumps(fingerprint, separators=(",", ":")).encode())
     return event
+
+
+def decode_observation(line, partition, offset):
+    """Use the same JSON and typed projection for live capture and history replay."""
+    try:
+        row = json.loads(line)
+    except (ValueError, RecursionError):
+        raise ObservationError("invalid_json") from None
+    try:
+        return row, observation(row, partition, offset)
+    except ObservationError:
+        raise
+    except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        raise ObservationError("invalid_observation") from None
 
 
 def open_outbox(path, endpoint, tenant):
@@ -132,8 +166,9 @@ def capture(db, path, partition, *, max_batches=MAX_BATCHES):
                     source.seek(offset)
                     break
                 try:
-                    rows.append(observation(json.loads(line), partition, offset))
-                except (ValueError, KeyError, TypeError, OverflowError):
+                    _, event = decode_observation(line, partition, offset)
+                    rows.append(event)
+                except ObservationError:
                     raise ValueError(f"invalid usage line at offset {offset}") from None
             if not rows:
                 break
@@ -225,7 +260,7 @@ def main():
             captured = 0
             try:
                 for path in args.files:
-                    partition = digest(json.dumps([args.source, path.name]).encode())
+                    partition = partition_id(args.source, path.name)
                     captured += capture(db, path, partition)
             finally:
                 delivered = drain(db, lambda payload: deliver(args.endpoint, tenant, token, payload))

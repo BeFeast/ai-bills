@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { bigint, boolean, check, doublePrecision, index, integer, jsonb, pgTable, primaryKey, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
+import { bigint, boolean, check, doublePrecision, foreignKey, index, integer, jsonb, numeric, pgTable, primaryKey, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 
 /**
  * Tenancy schema (spec: Dev/Areas/ai-bills/specs/2026-09-21-multi-tenancy.md). Every table that
@@ -76,12 +76,75 @@ export const usageAttempts = pgTable('usage_attempts', {
   ...usageColumns(),
   attemptId: text('attempt_id').notNull(),
   reconciliationStatus: text('reconciliation_status'),
+  sourceId: text('source_id'),
+  rateLimited: boolean('rate_limited').notNull().default(false),
+  apiEquivalentMicros: numeric('api_equivalent_micros'),
+  estimatedApiMicros: numeric('estimated_api_micros'),
+  proxyAttribution: jsonb('proxy_attribution').$type<{
+    clientKeyId: string | null; provider: string | null; accountId: string | null;
+    authType: string | null; billingMode: string | null;
+  }>(),
 }, table => [
   primaryKey({ columns: [table.tenantId, table.attemptId] }),
   index('usage_attempts_tenant_time_idx').on(table.tenantId, table.observedAt),
   index('usage_attempts_tenant_key_time_idx').on(table.tenantId, table.clientKeyId, table.observedAt),
   index('usage_attempts_tenant_model_time_idx').on(table.tenantId, table.model, table.observedAt),
   check('usage_attempts_tokens_check', sql`${table.inputUncached} >= 0 AND ${table.cacheRead} >= 0 AND ${table.cacheWrite} >= 0 AND ${table.outputTotal} >= 0`),
+]);
+
+/** Append-only evidence can arrive on replay of a delivery originally sent by Stage 2. */
+export const usageObservationEvidence = pgTable('usage_observation_evidence', {
+  tenantId: uuid('tenant_id').notNull(),
+  sourceId: text('source_id').notNull(),
+  sourceEventId: text('source_event_id').notNull(),
+  contentHash: text('content_hash').notNull(),
+  tokenSubtotalKnown: boolean('token_subtotal_known').notNull(),
+  rateLimited: boolean('rate_limited').notNull(),
+  fingerprintHash: text('fingerprint_hash'),
+  // The legacy native-account predicate uses the presence of an account label.
+  accountPresent: boolean('account_present').notNull(),
+  authType: text('auth_type'),
+  billingMode: text('billing_mode'),
+}, table => [
+  primaryKey({ columns: [table.tenantId, table.sourceId, table.sourceEventId] }),
+  foreignKey({ name: 'usage_observation_evidence_event_fk',
+    columns: [table.tenantId, table.sourceId, table.sourceEventId],
+    foreignColumns: [usageObservations.tenantId, usageObservations.sourceId, usageObservations.sourceEventId],
+  }).onDelete('restrict'),
+]);
+
+export const usageProjectionState = pgTable('usage_projection_state', {
+  tenantId: uuid('tenant_id').primaryKey().references(() => tenants.id, { onDelete: 'cascade' }),
+  priceVersion: text('price_version').notNull(),
+  timezone: text('timezone').notNull(),
+  refreshedAt: timestamp('refreshed_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+});
+
+export type UsageDimensions = {
+  clientKeyId: string | null; provider: string | null; accountId: string | null;
+  model: string | null; sourceId: string | null; status: string | null;
+};
+
+/** One row per distinct accounting group and UTC hour or local calendar day. */
+export const usageAggregates = pgTable('usage_aggregates', {
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  grain: text('grain', { enum: ['hour', 'day'] }).notNull(),
+  bucketStart: timestamp('bucket_start', { withTimezone: true, mode: 'string' }).notNull(),
+  dimensions: jsonb('dimensions').$type<UsageDimensions>().notNull(),
+  requests: bigint('requests', { mode: 'bigint' }).notNull(),
+  failed: bigint('failed', { mode: 'bigint' }).notNull(),
+  rateLimited: bigint('rate_limited', { mode: 'bigint' }).notNull(),
+  tokenUsageUnknown: bigint('token_usage_unknown', { mode: 'bigint' }).notNull(),
+  apiUnknown: bigint('api_unknown', { mode: 'bigint' }).notNull(),
+  inputUncached: numeric('input_uncached').notNull(),
+  cacheRead: numeric('cache_read').notNull(),
+  cacheWrite: numeric('cache_write').notNull(),
+  outputTotal: numeric('output_total').notNull(),
+  pricedApiMicros: numeric('priced_api_micros'),
+  estimatedApiMicros: numeric('estimated_api_micros'),
+}, table => [
+  primaryKey({ columns: [table.tenantId, table.grain, table.bucketStart, table.dimensions] }),
+  check('usage_aggregates_grain_check', sql`${table.grain} IN ('hour', 'day')`),
 ]);
 
 /** Committed progress for one immutable source partition. Source rollover gets a new partition ID. */
@@ -252,4 +315,5 @@ export const widgetPreferences = pgTable('widget_preferences', {
 export const schema = {
   renewalEvents, widgetPreferences, tenants, memberships, ingestTokens, deviceTokens, snapshots, quotaObservations,
   journalRecords, subscriptionOverrides, historyPoints, usageObservations, usageAttempts, usageSourceCheckpoints,
+  usageObservationEvidence, usageProjectionState, usageAggregates,
 };
