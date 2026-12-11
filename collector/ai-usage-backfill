@@ -79,8 +79,10 @@ def freeze(db, sources, *, extend=False):
             device, inode, size, checksum = existing[part]
             if (device, inode) != (stat.st_dev, stat.st_ino) or stat.st_size < size:
                 raise SnapshotError(f"partition replaced or truncated ({part})")
-            if prefix(source, size) != (size, checksum):
-                raise SnapshotError(f"partition snapshot checksum mismatch ({part})")
+            cursor = db.execute("SELECT cursor FROM backfill_partitions WHERE partition = ?", (part,)).fetchone()[0]
+            if cursor >= size or extend:
+                if prefix(source, size) != (size, checksum):
+                    raise SnapshotError(f"partition snapshot checksum mismatch ({part})")
         if not existing or (extend and stat.st_size > size):
             size, checksum = prefix(source, stat.st_size)
             manifest.append((part, stat.st_dev, stat.st_ino, size, checksum))
@@ -171,7 +173,11 @@ def run(db, sources, send, *, max_batches=INGEST["MAX_BATCHES"], extend=False):
 def report(db):
     """Stream provenance, rejections and warnings without exposing filenames or input."""
     pending, = db.execute("SELECT count(*) FROM outbox").fetchone()
-    yield {"type": "delivery", "pending_batches": pending}
+    dead, = db.execute("SELECT count(*) FROM dead_letter").fetchone()
+    yield {"type": "delivery", "pending_batches": pending, "dead_letter_batches": dead}
+    for sha, count, status, reason, failed_at in INGEST["dead_letter_report"](db):
+        yield {"type": "dead_letter", "payload_sha256": sha, "observation_count": count,
+               "http_status": status, "reason": reason, "failed_at": failed_at}
     for part, watermark, checksum, cursor in db.execute("""
         SELECT partition, watermark, checksum, cursor FROM backfill_partitions ORDER BY partition
     """):
@@ -202,6 +208,8 @@ def main():
                         help="live ingest source namespace and original partition filename")
     parser.add_argument("--report", action="store_true", help="print the saved JSONL report without sending data")
     parser.add_argument("--catch-up", action="store_true", help="freeze a new watermark after the current one is delivered")
+    parser.add_argument("--max-batches", type=int, default=INGEST["MAX_BATCHES"],
+                        help="limit capture and delivery batches per invocation")
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -236,8 +244,11 @@ def main():
                 sources[part] = stack.enter_context(path.open("rb"))
             db = stack.enter_context(closing(INGEST["open_outbox"](args.state, args.endpoint, tenant)))
             done = run(db, sources, lambda payload: INGEST["deliver"](args.endpoint, tenant, token, payload),
-                       extend=args.catch_up)
+                       extend=args.catch_up, max_batches=args.max_batches)
+            dead, = db.execute("SELECT count(*) FROM dead_letter").fetchone()
             print("History snapshot delivered" if done else "History snapshot pending")
+            if dead:
+                return 2
             return 0 if done else 75
     except SnapshotError as error:
         print(f"History backfill stopped: {error}", file=sys.stderr)

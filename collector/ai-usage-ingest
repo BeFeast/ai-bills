@@ -130,6 +130,11 @@ def open_outbox(path, endpoint, tenant):
                 id INTEGER PRIMARY KEY AUTOINCREMENT, payload BLOB NOT NULL,
                 failures INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS dead_letter (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, payload_sha256 TEXT NOT NULL,
+                observation_count INTEGER NOT NULL, http_status INTEGER,
+                reason TEXT NOT NULL, failed_at REAL NOT NULL, payload BLOB NOT NULL
+            );
         """)
         with db:
             db.execute("INSERT OR IGNORE INTO destination VALUES (1, ?, ?)", (endpoint, tenant))
@@ -190,6 +195,19 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def non_retryable_http(error):
+    if not isinstance(error, HTTPError):
+        return False
+    return error.code not in (408, 429) and 400 <= error.code < 500
+
+
+def dead_letter_report(db):
+    return db.execute("""
+        SELECT payload_sha256, observation_count, http_status, reason, failed_at
+        FROM dead_letter ORDER BY id
+    """).fetchall()
+
+
 def deliver(endpoint, tenant, token, payload):
     request = Request(endpoint, method="POST", data=payload, headers={
         "Content-Type": "application/json", "Authorization": f"Bearer {token}",
@@ -205,8 +223,8 @@ def deliver(endpoint, tenant, token, payload):
 
 
 def drain(db, send, *, now=time.time, max_batches=MAX_BATCHES):
-    """Send oldest first. Failed or uncertain deliveries retain their exact payload."""
-    delivered = 0
+    """Send oldest first. Retryable failures keep the head batch; permanent 4xx/409 moves to dead_letter."""
+    delivered = dead_lettered = 0
     for _ in range(max_batches):
         batch = db.execute("SELECT id, payload, failures, retry_at FROM outbox ORDER BY id LIMIT 1").fetchone()
         if not batch:
@@ -217,6 +235,20 @@ def drain(db, send, *, now=time.time, max_batches=MAX_BATCHES):
         try:
             send(payload)
         except (OSError, HTTPException, ValueError) as error:
+            if non_retryable_http(error):
+                parsed = json.loads(payload)
+                observation_count = len(parsed["observations"]) if isinstance(parsed, dict) else 0
+                failed_at = now()
+                with db:
+                    db.execute("""
+                        INSERT INTO dead_letter (payload_sha256, observation_count, http_status, reason, failed_at, payload)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    """, (digest(payload), observation_count, error.code, f"HTTP {error.code}", failed_at, payload))
+                    db.execute("DELETE FROM outbox WHERE id = ?", (batch_id,))
+                dead_lettered += 1
+                print(f"usage delivery dead-lettered (HTTP {error.code}, {observation_count} observations)",
+                      file=sys.stderr)
+                continue
             delay = min(300, 2 ** min(failures, 9))
             with db:
                 db.execute("UPDATE outbox SET failures = ?, retry_at = ? WHERE id = ?",
@@ -227,7 +259,7 @@ def drain(db, send, *, now=time.time, max_batches=MAX_BATCHES):
         with db:
             db.execute("DELETE FROM outbox WHERE id = ?", (batch_id,))
         delivered += 1
-    return delivered
+    return delivered, dead_lettered
 
 
 def main():
@@ -263,9 +295,12 @@ def main():
                     partition = partition_id(args.source, path.name)
                     captured += capture(db, path, partition)
             finally:
-                delivered = drain(db, lambda payload: deliver(args.endpoint, tenant, token, payload))
+                delivered, dead_lettered = drain(db, lambda payload: deliver(args.endpoint, tenant, token, payload))
             pending = db.execute("SELECT count(*) FROM outbox").fetchone()[0]
-            print(f"usage observations captured: {captured}, batches delivered: {delivered}, pending: {pending}")
+            print(f"usage observations captured: {captured}, batches delivered: {delivered}, "
+                  f"dead-lettered: {dead_lettered}, pending: {pending}")
+            if dead_lettered:
+                sys.exit(2)
 
 
 if __name__ == "__main__":

@@ -61,6 +61,24 @@ An HTTP 200 response with `committed: true` and the matching `batchSha256`
 confirms the exact request
 payload, even if every observation was already committed on a prior attempt.
 The outbox removes a batch only after checking this receipt.
+Permanent HTTP 4xx responses and HTTP 409 evidence conflicts do not block the
+outbox head forever. Those batches move to a local `dead_letter` table with a
+structured report entry (payload digest, observation count, status and reason),
+exit code `2`, and the original payload kept for inspection without printing
+raw credentials. Retryable outages and HTTP 408/429 still use exponential
+backoff on the head batch.
+
+Deploy the Zecori server build with Stage 3 ingest and projection routes before
+widening collector delivery. Older collectors against a newer server can replay
+idempotently. A newer collector against an older server may send evidence fields
+the server rejects with HTTP 409; keep the prior server live until collectors
+are updated.
+
+The compatibility collectors bind each partition to `(device, inode)`. Log
+rotation that creates a new inode for the same filename requires a new
+partition name. Rotation with `copytruncate` leaves the inode unchanged: the
+collector cannot tell that bytes were rewritten and may treat replaced bytes as
+late appends. Prefer rename-based rotation during the compatibility window.
 
 ## Import a history snapshot
 
@@ -87,10 +105,14 @@ to freeze a new watermark for the same partitions. New partition filenames
 can go through live ingest or a separate history run.
 
 Exit code 75 means capture or delivery is still pending. Repeat the command
-without `--catch-up` to resume that snapshot. Exit code 0 confirms that every
-complete row in the snapshot was either acknowledged or recorded as rejected.
-Capture commits the offset, queued deliveries, rejections and warnings together.
-The importer removes each queued payload only after a matching receipt.
+without `--catch-up` to resume that snapshot. Use `--max-batches` to cap capture
+and delivery work per invocation on large snapshots so resumed runs do not
+re-hash an unchanged frozen watermark while the cursor is still inside the
+snapshot. Exit code 0 confirms that every complete row in the snapshot was
+either acknowledged or recorded as rejected. Exit code `2` means one or more
+batches were dead-lettered. Capture commits the offset, queued deliveries,
+rejections and warnings together. The importer removes each queued payload only
+after a matching receipt.
 
 ```sh
 python3 collector/ai-usage-backfill --state ./usage-history.sqlite --report
@@ -159,6 +181,30 @@ independent of actual charges and subscription allocation.
 `readUsageLast24Hours` combines complete hour buckets with timestamped
 attempts in the two partial hours. Its interval includes the lower boundary and
 excludes the supplied end. It uses the last committed PostgreSQL projection.
+
+## Shadow parity verification (opt-in)
+
+During the 72-hour shadow gate, compare PostgreSQL rollups with the legacy JSON
+or SQLite rollup on the same watermark. Load the projection database URL in
+`ZECORI_USAGE_PROJECTION_DATABASE_URL`, point `AI_USAGE_LEDGER_DIR` at the
+same append-only JSONL directory the collector uses, and run:
+
+```sh
+bun ops/usage-shadow-verify.ts 11111111-1111-4111-8111-111111111111 \
+  ./pricing.yml Etc/UTC 2026-11-01T10:00:00Z ./rollup.v1.state.sqlite
+```
+
+The command prints a JSON parity report with per-window summary and
+client/model/account slices. A zero-diff report exits `0`; mismatches exit
+non-zero and list field-level deltas without raw credentials or private host
+identifiers. The dashboard reader can stay on snapshot rollups while collectors
+continue Postgres ingest and local outbox delivery; switching the reader back
+to SQLite or JSON does not remove observations already committed to
+PostgreSQL.
+
+Representative refresh latency (`p50`/`p95` against the ~2 second target on
+synthetic volume) is measured by `tests/usage-projection-benchmark.test.ts` on
+build-slot or CI, not on production hosts.
 
 ## Proxy queue recovery boundary
 
