@@ -1,10 +1,11 @@
-import { usageObservations } from '@/db/schema';
+import { usageObservationEvidence, usageObservations } from '@/db/schema';
 import { withTenant, type Db } from './db';
 
 export const MAX_USAGE_BATCH_ROWS = 250;
 export const MAX_USAGE_BATCH_BYTES = 512 * 1024;
 
-type Observation = Omit<typeof usageObservations.$inferInsert, 'tenantId' | 'receivedAt'>;
+type Evidence = Omit<typeof usageObservationEvidence.$inferInsert, 'tenantId' | 'sourceId' | 'sourceEventId' | 'fingerprintHash'>;
+type Observation = Omit<typeof usageObservations.$inferInsert, 'tenantId' | 'receivedAt'> & { evidence?: Evidence };
 type Check<T> = (value: unknown) => value is T;
 
 const object = (value: unknown): value is Record<string, unknown> =>
@@ -42,7 +43,9 @@ const optional = {
   requestIdentityHash: digest, nativeIdentityHash: digest, fingerprintHash: digest,
 };
 const integers = ['sourceOffset', 'inputUncached', 'cacheRead', 'cacheWrite', 'outputTotal'] as const;
-const fields = new Set(['sourceId', 'sourceEventId', ...Object.keys(optional), ...integers]);
+const evidenceFlags = ['tokenSubtotalKnown', 'rateLimited', 'accountPresent'] as const;
+const fields = new Set(['sourceId', 'sourceEventId', ...Object.keys(optional), ...integers,
+  'contentHash', 'authType', 'billingMode', ...evidenceFlags]);
 
 export function parseUsageBatch(raw: string): Observation[] | null {
   let batch: unknown;
@@ -56,6 +59,12 @@ export function parseUsageBatch(raw: string): Observation[] | null {
       !source(row.sourceId) || !digest(row.sourceEventId)) return null;
 
     const observation: Observation = { sourceId: row.sourceId, sourceEventId: row.sourceEventId };
+    if (['contentHash', 'authType', 'billingMode', ...evidenceFlags].some(key => Object.hasOwn(row, key))) {
+      const { contentHash, tokenSubtotalKnown, rateLimited, accountPresent, authType, billingMode } = row;
+      if (!digest(contentHash) || !flag(tokenSubtotalKnown) || !flag(rateLimited) || !flag(accountPresent) ||
+          (authType !== undefined && !code(authType)) || (billingMode !== undefined && !code(billingMode))) return null;
+      observation.evidence = { contentHash, tokenSubtotalKnown, rateLimited, accountPresent, authType, billingMode };
+    }
     for (const [key, check] of Object.entries(optional)) {
       if (!Object.hasOwn(row, key)) continue;
       if (!check(row[key])) return null;
@@ -73,9 +82,12 @@ export function parseUsageBatch(raw: string): Observation[] | null {
 
 export async function ingestUsageBatch(db: Db, tenantId: string, observations: Observation[]): Promise<number> {
   return withTenant(db, tenantId, async tx => {
-    const inserted = await tx.insert(usageObservations).values(observations.map(row => ({ ...row, tenantId })))
+    const inserted = await tx.insert(usageObservations).values(observations.map(({ evidence, ...row }) => ({ ...row, tenantId })))
       .onConflictDoNothing({ target: [usageObservations.tenantId, usageObservations.sourceId, usageObservations.sourceEventId] })
       .returning({ id: usageObservations.sourceEventId });
+    const evidence = observations.flatMap(({ evidence, sourceId, sourceEventId, fingerprintHash }) =>
+      evidence ? [{ ...evidence, tenantId, sourceId, sourceEventId, fingerprintHash }] : []);
+    if (evidence.length) await tx.insert(usageObservationEvidence).values(evidence).onConflictDoNothing();
     return inserted.length;
   });
 }

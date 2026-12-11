@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Freeze, import and report on an append-only JSONL history snapshot."""
+import argparse
+from contextlib import ExitStack, closing
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+from urllib.parse import urlsplit
+from uuid import UUID
+
+INGEST = runpy.run_path(str(Path(__file__).with_name("ai-usage-ingest")))
+CHUNK = 1024 * 1024
+
+
+def initialize(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS backfill_partitions (
+            partition TEXT PRIMARY KEY, device INTEGER NOT NULL, inode INTEGER NOT NULL,
+            watermark INTEGER NOT NULL, checksum TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS backfill_rejections (
+            partition TEXT NOT NULL, byte_offset INTEGER NOT NULL, byte_length INTEGER NOT NULL,
+            reason TEXT NOT NULL, PRIMARY KEY (partition, byte_offset)
+        );
+    """)
+
+
+def prefix(source, size):
+    """Hash a fixed byte prefix, returning the checksum at the last complete line."""
+    source.seek(0)
+    running = hashlib.sha256()
+    complete = running.copy()
+    watermark = 0
+    while source.tell() < size:
+        start = source.tell()
+        chunk = source.read(min(CHUNK, size - start))
+        if not chunk:
+            raise ValueError("partition truncated during checksum")
+        newline = chunk.rfind(b"\n")
+        if newline >= 0:
+            running.update(chunk[:newline + 1])
+            complete = running.copy()
+            watermark = start + newline + 1
+            chunk = chunk[newline + 1:]
+        running.update(chunk)
+    return watermark, complete.hexdigest()
+
+
+def freeze(db, sources):
+    """All file sizes are sampled before hashing and committed as one manifest."""
+    identities = {part: os.fstat(source.fileno()) for part, source in sources.items()}
+    existing = {row[0]: row[1:] for row in db.execute(
+        "SELECT partition, device, inode, watermark, checksum FROM backfill_partitions"
+    )}
+    if existing and existing.keys() != sources.keys():
+        raise ValueError("supply the same source namespaces and partition filenames as the initial run")
+    manifest = []
+    for part, source in sources.items():
+        stat = identities[part]
+        if existing:
+            device, inode, size, checksum = existing[part]
+            if (device, inode) != (stat.st_dev, stat.st_ino) or stat.st_size < size:
+                raise ValueError(f"partition replaced or truncated ({part})")
+            if prefix(source, size) != (size, checksum):
+                raise ValueError(f"partition snapshot checksum mismatch ({part})")
+        else:
+            size, checksum = prefix(source, stat.st_size)
+            manifest.append((part, stat.st_dev, stat.st_ino, size, checksum))
+    with db:
+        db.executemany("""
+            INSERT INTO backfill_partitions (partition, device, inode, watermark, checksum)
+            VALUES (?, ?, ?, ?, ?)
+        """, manifest)
+
+
+def invalid_constant(_value):
+    raise ValueError("invalid JSON constant")
+
+
+def normalize(line, partition, offset):
+    try:
+        row = json.loads(line, parse_constant=invalid_constant)
+    except (ValueError, RecursionError):
+        return None, "invalid_json"
+    if not isinstance(row, dict) or row.get("via") not in ("direct", "proxy"):
+        return None, "invalid_source"
+    # Legacy rollup accepts absent buckets. Supplied legacy counts must be valid.
+    # Versioned rows can represent incomplete token evidence.
+    for name in INGEST["TOKEN_FIELDS"]:
+        value = row.get(name)
+        if type(value) is int and value > 9223372036854775807:
+            return None, "token_out_of_range"
+        if (row.get("ledger_schema_version") is None and value is not None
+                and (type(value) is not int or value < 0)):
+            return None, "invalid_legacy_tokens"
+    try:
+        return INGEST["observation"](row, partition, offset), None
+    except (ValueError, TypeError, OverflowError, RecursionError, KeyError):
+        return None, "invalid_observation"
+
+
+def capture_batch(db, source, part, watermark, cursor):
+    source.seek(cursor)
+    events, rejects = [], []
+    for _ in range(INGEST["BATCH_ROWS"]):
+        offset = source.tell()
+        if offset == watermark:
+            break
+        limit = INGEST["MAX_LINE_BYTES"]
+        line = source.readline(min(limit + 1, watermark - offset))
+        if len(line) > limit:
+            while not line.endswith(b"\n") and source.tell() < watermark:
+                line = source.readline(min(CHUNK, watermark - source.tell()))
+                if not line:
+                    break
+            event, reason = None, "line_too_large"
+        else:
+            event, reason = normalize(line, part, offset)
+        if not line.endswith(b"\n"):
+            raise ValueError(f"partition changed during capture ({part})")
+        if reason:
+            rejects.append((part, offset, source.tell() - offset, reason))
+        else:
+            events.append(event)
+    with db:
+        if events:
+            payload = json.dumps({"observations": events}, separators=(",", ":")).encode()
+            db.execute("INSERT INTO outbox(payload) VALUES (?)", (payload,))
+        db.executemany("INSERT INTO backfill_rejections VALUES (?, ?, ?, ?)", rejects)
+        db.execute("UPDATE backfill_partitions SET cursor = ? WHERE partition = ?", (source.tell(), part))
+
+
+def run(db, sources, send, *, max_batches=INGEST["MAX_BATCHES"]):
+    initialize(db)
+    freeze(db, sources)
+    INGEST["drain"](db, send, max_batches=max_batches)
+    if db.execute("SELECT 1 FROM outbox LIMIT 1").fetchone():
+        return False
+    for _ in range(max_batches):
+        partition = db.execute("""
+            SELECT partition, watermark, cursor FROM backfill_partitions
+            WHERE cursor < watermark ORDER BY partition LIMIT 1
+        """).fetchone()
+        if not partition:
+            break
+        part, watermark, cursor = partition
+        capture_batch(db, sources[part], part, watermark, cursor)
+    INGEST["drain"](db, send, max_batches=max_batches)
+    return not db.execute("""
+        SELECT 1 FROM backfill_partitions WHERE cursor < watermark
+        UNION ALL SELECT 1 FROM outbox LIMIT 1
+    """).fetchone()
+
+
+def report(db):
+    """Stream structured provenance and rejections without exposing filenames or input."""
+    pending, = db.execute("SELECT count(*) FROM outbox").fetchone()
+    yield {"type": "delivery", "pending_batches": pending}
+    for part, watermark, checksum, cursor in db.execute("""
+        SELECT partition, watermark, checksum, cursor FROM backfill_partitions ORDER BY partition
+    """):
+        yield {"type": "partition", "partition_id": part, "watermark": watermark,
+               "sha256": checksum, "captured_offset": cursor}
+    for part, offset, length, reason in db.execute("""
+        SELECT partition, byte_offset, byte_length, reason FROM backfill_rejections ORDER BY partition, byte_offset
+    """):
+        yield {"type": "rejected_row", "partition_id": part, "byte_offset": offset,
+               "byte_length": length, "reason": reason}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", type=Path, required=True, help="local durable SQLite manifest and outbox")
+    parser.add_argument("--endpoint", help="HTTPS usage ingest endpoint")
+    parser.add_argument("--tenant", type=UUID, help="expected tenant UUID")
+    parser.add_argument("--partition", nargs=2, action="append", metavar=("SOURCE", "FILE"),
+                        help="live ingest source namespace and original partition filename")
+    parser.add_argument("--report", action="store_true", help="print the saved JSONL report without sending data")
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        with ExitStack() as stack:
+            lock = stack.enter_context(args.state.with_suffix(args.state.suffix + ".lock").open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if args.report:
+                db = stack.enter_context(closing(INGEST["sqlite3"].connect(args.state.resolve().as_uri() + "?mode=ro", uri=True)))
+                for row in report(db):
+                    print(json.dumps(row, separators=(",", ":")))
+                return 0
+            if not args.endpoint or not args.tenant or not args.partition:
+                parser.error("set --endpoint, --tenant and at least one --partition")
+            endpoint = urlsplit(args.endpoint)
+            if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
+                    or endpoint.query or endpoint.fragment):
+                parser.error("endpoint must be HTTPS without credentials, query or fragment")
+            token = os.getenv("ZECORI_INGEST_TOKEN")
+            if not token and os.getenv("ZECORI_INGEST_TOKEN_FILE"):
+                token = Path(os.environ["ZECORI_INGEST_TOKEN_FILE"]).read_text().strip()
+            if not token or any(ch.isspace() for ch in token):
+                parser.error("set ZECORI_INGEST_TOKEN or ZECORI_INGEST_TOKEN_FILE")
+            tenant = str(args.tenant)
+            sources = {}
+            for namespace, filename in args.partition:
+                path = Path(filename)
+                part = INGEST["partition_id"](namespace, path.name)
+                if part in sources:
+                    parser.error("partition filenames must be distinct within each source namespace")
+                sources[part] = stack.enter_context(path.open("rb"))
+            db = stack.enter_context(closing(INGEST["open_outbox"](args.state, args.endpoint, tenant)))
+            done = run(db, sources, lambda payload: INGEST["deliver"](args.endpoint, tenant, token, payload))
+            print("History snapshot delivered" if done else "History snapshot pending")
+            return 0 if done else 75
+    except (OSError, ValueError, INGEST["sqlite3"].Error) as error:
+        print(f"History backfill stopped ({type(error).__name__})", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
