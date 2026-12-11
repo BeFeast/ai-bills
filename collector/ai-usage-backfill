@@ -2,6 +2,7 @@
 """Freeze, import and report on an append-only JSONL history snapshot."""
 import argparse
 from contextlib import ExitStack, closing
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
@@ -18,6 +19,13 @@ CHUNK = 1024 * 1024
 
 class SnapshotError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class RunResult:
+    done: bool
+    delivered: int
+    dead_lettered: int
 
 
 def initialize(db):
@@ -150,12 +158,15 @@ def pending(db):
 
 
 def run(db, sources, send, *, max_batches=INGEST["MAX_BATCHES"], extend=False):
+    if max_batches < 1:
+        raise ValueError("max_batches must be positive")
     initialize(db)
     freeze(db, sources, extend=extend)
-    INGEST["drain"](db, send, max_batches=max_batches)
+    delivered, dead_lettered = INGEST["drain"](db, send, max_batches=max_batches)
     if db.execute("SELECT 1 FROM outbox LIMIT 1").fetchone():
-        return False
-    for _ in range(max_batches):
+        return RunResult(False, delivered, dead_lettered)
+    remaining = max_batches - delivered - dead_lettered
+    for _ in range(remaining):
         partition = db.execute("""
             SELECT partition, watermark, cursor FROM backfill_partitions
             WHERE cursor < watermark ORDER BY partition LIMIT 1
@@ -164,16 +175,16 @@ def run(db, sources, send, *, max_batches=INGEST["MAX_BATCHES"], extend=False):
             break
         part, watermark, cursor = partition
         capture_batch(db, sources[part], part, watermark, cursor)
-    INGEST["drain"](db, send, max_batches=max_batches)
-    return not pending(db)
+    new_delivered, new_dead = INGEST["drain"](db, send, max_batches=remaining)
+    return RunResult(not pending(db), delivered + new_delivered, dead_lettered + new_dead)
 
 
 def report(db):
     """Stream provenance, rejections and warnings without exposing filenames or input."""
     pending, = db.execute("SELECT count(*) FROM outbox").fetchone()
-    dead, = db.execute("SELECT count(*) FROM dead_letter").fetchone()
-    yield {"type": "delivery", "pending_batches": pending, "dead_letter_batches": dead}
-    for sha, count, status, reason, failed_at in INGEST["dead_letter_report"](db):
+    dead_letters = INGEST["dead_letter_report"](db)
+    yield {"type": "delivery", "pending_batches": pending, "dead_letter_batches": len(dead_letters)}
+    for sha, count, status, reason, failed_at in dead_letters:
         yield {"type": "dead_letter", "payload_sha256": sha, "observation_count": count,
                "http_status": status, "reason": reason, "failed_at": failed_at}
     for part, watermark, checksum, cursor in db.execute("""
@@ -207,8 +218,10 @@ def main():
     parser.add_argument("--report", action="store_true", help="print the saved JSONL report without sending data")
     parser.add_argument("--catch-up", action="store_true", help="freeze a new watermark after the current one is delivered")
     parser.add_argument("--max-batches", type=int, default=INGEST["MAX_BATCHES"],
-                        help="limit capture and delivery batches per invocation")
+                        help="limit queued delivery and new capture batches per invocation")
     args = parser.parse_args()
+    if args.max_batches < 1:
+        parser.error("--max-batches must be a positive integer")
     os.umask(0o077)
     try:
         with ExitStack() as stack:
@@ -241,13 +254,15 @@ def main():
                     parser.error("partition filenames must be distinct within each source namespace")
                 sources[part] = stack.enter_context(path.open("rb"))
             db = stack.enter_context(closing(INGEST["open_outbox"](args.state, args.endpoint, tenant)))
-            done = run(db, sources, lambda payload: INGEST["deliver"](args.endpoint, tenant, token, payload),
-                       extend=args.catch_up, max_batches=args.max_batches)
-            dead, = db.execute("SELECT count(*) FROM dead_letter").fetchone()
-            print("History snapshot delivered" if done else "History snapshot pending")
-            if dead:
+            result = run(db, sources, lambda payload: INGEST["deliver"](args.endpoint, tenant, token, payload),
+                         extend=args.catch_up, max_batches=args.max_batches)
+            pending_batches, = db.execute("SELECT count(*) FROM outbox").fetchone()
+            state = "complete" if result.done else "pending"
+            print(f"History snapshot {state}: {result.delivered} delivered, "
+                  f"{result.dead_lettered} dead-lettered, {pending_batches} queued")
+            if result.dead_lettered:
                 return 2
-            return 0 if done else 75
+            return 0 if result.done else 75
     except SnapshotError as error:
         print(f"History backfill stopped: {error}", file=sys.stderr)
         return 1

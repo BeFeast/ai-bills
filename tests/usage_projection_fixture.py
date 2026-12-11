@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import runpy
 from shutil import copyfile
+import sys
 import tempfile
 from unittest.mock import patch
 
@@ -18,7 +19,7 @@ def backfill_batches(backfill, stack, db_path, paths, *, expected_rejections=())
         for path in paths
     }
     batches = []
-    assert backfill["run"](db, sources, lambda payload: batches.append(json.loads(payload)))
+    assert backfill["run"](db, sources, lambda payload: batches.append(json.loads(payload))).done
     rejections = tuple(item["reason"] for item in backfill["report"](db) if item["type"] == "rejected_row")
     assert rejections == expected_rejections, rejections
     return batches
@@ -76,8 +77,14 @@ def main():
             full = report.rollup({}, MODELS, projects=PROJECTS)
             sqlite = report.incremental_rollup(state / "aggregate.sqlite", {}, MODELS, projects=PROJECTS)
         assert full == sqlite
-        print(json.dumps({"pricing": {"models": MODELS}, "batches": sends, "report": full,
-                          "anomalies": anomalous_replay(backfill, stack, state)}))
+        fixture = {"pricing": {"models": MODELS}, "batches": sends, "report": full,
+                   "anomalies": anomalous_replay(backfill, stack, state)}
+        if "--shadow" in sys.argv[1:]:
+            shadow = report.rollup({}, MODELS, projects=PROJECTS, end=NOW, shadow=True)
+            assert shadow == report.incremental_rollup(state / "shadow.sqlite", {}, MODELS, projects=PROJECTS,
+                                                       end=NOW, shadow=True)
+            fixture["shadow"] = shadow
+        print(json.dumps(fixture))
 
 
 if __name__ == "__main__":

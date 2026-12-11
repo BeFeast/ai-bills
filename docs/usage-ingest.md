@@ -65,8 +65,10 @@ Permanent HTTP 4xx responses and HTTP 409 evidence conflicts do not block the
 outbox head forever. Those batches move to a local `dead_letter` table with a
 structured report entry (payload digest, observation count, status and reason),
 exit code `2`, and the original payload kept for inspection without printing
-raw credentials. Retryable outages and HTTP 408/429 still use exponential
-backoff on the head batch.
+raw credentials. Exit code `2` describes new dead letters in that invocation.
+The outbox may still contain retryable work, including after exit code `2`.
+Check the pending count and keep running delivery while work remains. Retryable
+outages and HTTP 408/429 still use exponential backoff on the head batch.
 
 Deploy the Zecori server build with Stage 3 ingest and projection routes before
 widening collector delivery. Older collectors against a newer server can replay
@@ -104,14 +106,20 @@ partial line is eligible at the next watermark once it has a newline. Use
 to freeze a new watermark for the same partitions. New partition filenames
 can go through live ingest or a separate history run.
 
-Exit code 75 means capture or delivery is still pending. Repeat the command
-without `--catch-up` to resume that snapshot. Use `--max-batches` to cap capture
-and delivery work per invocation on large snapshots instead of processing the
-whole frozen watermark in one process. Exit code 0 confirms that every complete row in the snapshot was
-either acknowledged or recorded as rejected. Exit code `2` means one or more
-batches were dead-lettered. Capture commits the offset, queued deliveries,
-rejections and warnings together. The importer removes each queued payload only
-after a matching receipt.
+Exit code `75` means capture or delivery is still pending. Exit code `0` means
+the frozen prefix has been captured and the outbox is empty. Exit code `2`
+means at least one batch was dead-lettered during this invocation and can
+also accompany pending work. The command prints the current progress and
+delivery counts. The report keeps the accumulated dead-letter count and
+details. Repeat without `--catch-up` while the snapshot is pending.
+
+`--max-batches` accepts a positive integer. Each queued batch delivered or
+dead-lettered at startup consumes one slot. The remaining slots limit new
+capture batches, including batches containing only rejected rows, and those
+newly queued batches can be delivered in the same invocation. A deferred
+outbox head stops delivery and blocks further capture until it can be retried.
+Capture commits its offset, queued deliveries, rejections and warnings
+together. A matching receipt clears an acknowledged payload.
 
 ```sh
 python3 collector/ai-usage-backfill --state ./usage-history.sqlite --report
@@ -190,20 +198,28 @@ same append-only JSONL directory the collector uses, and run:
 
 ```sh
 bun ops/usage-shadow-verify.ts 11111111-1111-4111-8111-111111111111 \
-  ./pricing.yml Etc/UTC 2026-11-01T10:00:00Z ./rollup.v1.state.sqlite
+  ./pricing.yml Etc/UTC 2026-11-01T10:00:00Z ./shadow-rollup.sqlite
 ```
 
-The command prints a JSON parity report with per-window summary and
-client/model/account slices. A zero-diff report exits `0`; mismatches exit
-non-zero and list field-level deltas without raw credentials or private host
-identifiers. The dashboard reader can stay on snapshot rollups while collectors
-continue Postgres ingest and local outbox delivery; switching the reader back
-to SQLite or JSON does not remove observations already committed to
-PostgreSQL.
+Use the same pricing YAML and timezone as the projection refresh. The verifier
+checks both against the stored projection state. The supplied instant is the
+exclusive end of all three windows and determines the local day and month.
+Untimed attempts are compared in the calendar windows. Both inputs need to
+have processed the same source prefix, including late arrivals. The optional
+SQLite path stores a separate, incremental shadow rollup. Omitting it reads
+the legacy JSONL directly.
 
-Representative refresh latency (`p50`/`p95` against the ~2 second target on
-synthetic volume) is measured by `tests/usage-projection-benchmark.test.ts` on
-build-slot or CI, not on production hosts.
+The JSON report compares window totals and client, model and account metrics.
+Client and account keys appear as digests. A zero-diff result exits `0`.
+A mismatch exits `1` with field-level differences. Invalid inputs or a failed
+read also exit `1` and print an error to stderr. The normal dashboard snapshot
+reader can operate while collectors continue Postgres ingest and outbox
+delivery.
+
+`tests/usage-projection-benchmark.test.ts` reports refresh `p50` and `p95` over
+21 incremental refreshes of a synthetic 3,600-observation ledger. Set
+`USAGE_REFRESH_P95_TARGET_MS=2000` on a dedicated benchmark run to enforce the
+latency target. The standard CI run checks projection totals and logs latency.
 
 ## Proxy queue recovery boundary
 

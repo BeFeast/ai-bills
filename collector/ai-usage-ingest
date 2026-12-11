@@ -81,9 +81,8 @@ def observation(row, partition, offset):
     }
     event.update({key: value for key, value in fields.items() if value is not None})
     for field, key in (("client", "clientKeyId"), ("account", "accountId")):
-        label = row.get(field)
-        if isinstance(label, str) and label.strip() and label != "unattributed":
-            event[key] = digest(label.encode())
+        if label := REPORT["usage_identity_digest"](row.get(field)):
+            event[key] = label
     for field, key in TOKEN_FIELDS.items():
         value = row.get(field)
         if type(value) is int and 0 <= value <= MAX_INT64:
@@ -202,6 +201,8 @@ def non_retryable_http(error):
 
 
 def dead_letter_report(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dead_letter'").fetchone():
+        return []
     return db.execute("""
         SELECT payload_sha256, observation_count, http_status, reason, failed_at
         FROM dead_letter ORDER BY id
@@ -236,8 +237,12 @@ def drain(db, send, *, now=time.time, max_batches=MAX_BATCHES):
             send(payload)
         except (OSError, HTTPException, ValueError) as error:
             if non_retryable_http(error):
-                parsed = json.loads(payload)
-                observation_count = len(parsed["observations"]) if isinstance(parsed, dict) else 0
+                try:
+                    parsed = json.loads(payload)
+                except (ValueError, RecursionError):
+                    parsed = None
+                observations = parsed.get("observations") if isinstance(parsed, dict) else None
+                observation_count = len(observations) if isinstance(observations, list) else 0
                 failed_at = now()
                 with db:
                     db.execute("""

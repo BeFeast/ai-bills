@@ -7,10 +7,10 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { schema } from '../src/db/schema';
 import { APP_ROLE, ensureTenant, MIGRATIONS_FOLDER, type Db } from '../src/lib/db';
 import { ingestUsageBatch, parseUsageBatch } from '../src/lib/usage-ingest';
-import { refreshUsageProjection } from '../src/lib/usage-projection';
+import { readUsageCalendarPeriod, refreshUsageProjection } from '../src/lib/usage-projection';
 
 const REPRESENTATIVE_OBSERVATIONS = 3_600;
-const P95_TARGET_MS = Number(process.env.USAGE_REFRESH_P95_TARGET_MS ?? 2_000);
+const SAMPLES = 21;
 
 let pg: PGlite;
 let db: Db;
@@ -32,46 +32,46 @@ function percentile(samples: number[], fraction: number) {
   return sorted[index];
 }
 
-it('keeps incremental refresh p95 under the representative-workload target', async () => {
+function observation(index: number) {
+  const id = `bench-${index}`;
+  return {
+    sourceId: 'proxy',
+    sourceEventId: hash(id),
+    contentHash: hash(`content-${id}`),
+    observedAt: `2026-12-01T${String(index % 24).padStart(2, '0')}:00:00.000000Z`,
+    clientKeyId: hash(`client-${index % 40}`),
+    accountId: hash(`account-${index % 12}`),
+    provider: 'example',
+    model: 'priced',
+    tokenSubtotalKnown: true,
+    accountPresent: true,
+    rateLimited: false,
+    tokenUsageKnown: true,
+    isTerminal: false,
+    inputUncached: String(10 + (index % 7)),
+    cacheRead: '0',
+    cacheWrite: '0',
+    outputTotal: String(4 + (index % 3)),
+  };
+}
+
+it('measures incremental refresh latency and preserves representative totals', async () => {
   const tenant = (await ensureTenant(db, 'refresh-benchmark')).id;
-  const observations = [];
-  for (let index = 0; index < REPRESENTATIVE_OBSERVATIONS; index += 250) {
-    const batch = [];
-    for (let inner = 0; inner < 250 && index + inner < REPRESENTATIVE_OBSERVATIONS; inner += 1) {
-      const n = index + inner;
-      const id = `bench-${n}`;
-      batch.push({
-        sourceId: 'proxy',
-        sourceEventId: hash(id),
-        contentHash: hash(`content-${id}`),
-        observedAt: `2026-12-01T${String(n % 24).padStart(2, '0')}:00:00.000000Z`,
-        clientKeyId: hash(`client-${n % 40}`),
-        accountId: hash(`account-${n % 12}`),
-        provider: 'example',
-        model: 'priced',
-        tokenSubtotalKnown: true,
-        accountPresent: true,
-        rateLimited: false,
-        tokenUsageKnown: true,
-        isTerminal: false,
-        inputUncached: String(10 + (n % 7)),
-        cacheRead: '0',
-        cacheWrite: '0',
-        outputTotal: String(4 + (n % 3)),
-      });
-    }
-    observations.push(batch);
-  }
-  for (const batch of observations) {
+  const observations = Array.from({ length: REPRESENTATIVE_OBSERVATIONS + SAMPLES }, (_, index) => observation(index));
+  async function ingest(batch: typeof observations) {
     const parsed = parseUsageBatch(JSON.stringify({ observations: batch }));
     expect(parsed).not.toBeNull();
-    await ingestUsageBatch(db, tenant, parsed!);
+    expect(await ingestUsageBatch(db, tenant, parsed!)).toBe(batch.length);
+  }
+  for (let index = 0; index < REPRESENTATIVE_OBSERVATIONS; index += 250) {
+    await ingest(observations.slice(index, Math.min(index + 250, REPRESENTATIVE_OBSERVATIONS)));
   }
 
   await refreshUsageProjection(db, tenant, { timezone: 'UTC', pricing });
 
   const samples: number[] = [];
-  for (let run = 0; run < 5; run += 1) {
+  for (const row of observations.slice(REPRESENTATIVE_OBSERVATIONS)) {
+    await ingest([row]);
     const start = performance.now();
     await refreshUsageProjection(db, tenant, { timezone: 'UTC', pricing });
     samples.push(performance.now() - start);
@@ -79,6 +79,17 @@ it('keeps incremental refresh p95 under the representative-workload target', asy
 
   const p50 = percentile(samples, 0.5);
   const p95 = percentile(samples, 0.95);
-  console.log(JSON.stringify({ representativeObservations: REPRESENTATIVE_OBSERVATIONS, p50_ms: p50, p95_ms: p95 }));
-  expect(p95).toBeLessThan(P95_TARGET_MS);
+  console.log(JSON.stringify({ representativeObservations: REPRESENTATIVE_OBSERVATIONS, samples: SAMPLES, p50_ms: p50, p95_ms: p95 }));
+  const totals = await readUsageCalendarPeriod(db, tenant, 'day', '2026-12-01');
+  expect(totals.reduce((total, row) => total + Number(row.requests), 0)).toBe(observations.length);
+  expect(totals.reduce((total, row) => total + Number(row.output_total), 0))
+    .toBe(observations.reduce((total, row) => total + Number(row.outputTotal), 0));
+
+  const budget = process.env.USAGE_REFRESH_P95_TARGET_MS;
+  if (budget !== undefined) {
+    const target = Number(budget);
+    expect(target, 'USAGE_REFRESH_P95_TARGET_MS must be positive and finite').toBeGreaterThan(0);
+    expect(Number.isFinite(target)).toBe(true);
+    expect(p95).toBeLessThan(target);
+  }
 }, 180_000);

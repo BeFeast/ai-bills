@@ -726,7 +726,7 @@ def _selected_entries(rows, kept):
 def _selected(rows, kept):
     return (row for _, row in _selected_entries(rows, kept))
 
-def rows_for(day, keymap=None, *, start=None, end=None, include_proxy_attribution=False):
+def rows_for(day, keymap=None, *, start=None, end=None, include_proxy_attribution=False, shadow=False):
     # Preserve raw ledger; reconcile observations in the read projection only.
     # Account values are reduced to publishable labels on the way out (credential_label).
     keymap = load_keymap() if keymap is None else keymap
@@ -756,7 +756,7 @@ def rows_for(day, keymap=None, *, start=None, end=None, include_proxy_attributio
                 if row.get("via") == "direct" and row.get("native_kind") != "codex" and not row.get("account"):
                     # Without a join and without the signed-in identity the row cannot be placed.
                     row = dict(row, accounting_status=UNRECONCILED_NATIVE)
-                label = credential_label(row.get("account"), keymap)
+                label = row.get("account") if shadow else credential_label(row.get("account"), keymap)
                 yield row if label == row.get("account") else dict(row, account=label)
         finally:
             index.close()
@@ -791,8 +791,26 @@ def is_rate_limited(row):
         return False
 
 ROLLUP_DIMENSIONS = ("client", "model", "via", "account", "upstream", "project")
+SHADOW_DIMENSIONS = ("client", "model", "account")
+USAGE_COUNTS = ("in_uncached", "cache_read", "cache_write", "out_total")
+SHADOW_COUNTS = ("failed", "rate_limited", "token_usage_unknown", "untimed_requests", *USAGE_COUNTS)
+SHADOW_UNRESOLVED_COUNTS = ("requests", "tokens", *SHADOW_COUNTS)
 
-def usage_bucket():
+
+def usage_identity_digest(value):
+    if isinstance(value, str) and value.strip() and value != "unattributed":
+        return hashlib.sha256(value.encode()).hexdigest()
+    return None
+
+
+def shadow_identity(value):
+    return "" if value == "?" else usage_identity_digest(value) or ""
+
+
+def usage_bucket(shadow=False):
+    if shadow:
+        return {"shadow": {dim: collections.defaultdict(collections.Counter)
+                           for dim in ("summary", *SHADOW_DIMENSIONS)}}
     return {
         "total": collections.Counter(),
         "unreconciled": collections.Counter(),
@@ -804,7 +822,12 @@ def usage_bucket():
         "group_estimates": {dim: collections.defaultdict(dict) for dim in ROLLUP_DIMENSIONS},
     }
 
-def rollup_contribution(row, defaults, models, resolved, rules):
+
+def bucket_has_usage(bucket):
+    return bool(bucket["shadow"]["summary"] if "shadow" in bucket else bucket["total"] or bucket["unreconciled"])
+
+
+def rollup_contribution(row, defaults, models, resolved, rules, shadow=False):
     api, marginal, priced, estimated, source = price_row(row, defaults, models, resolved)
     counts = known_token_counts(row)
     tokens = sum(counts.values())
@@ -812,7 +835,8 @@ def rollup_contribution(row, defaults, models, resolved, rules):
     unpriced = not priced and tokens > 0 and known
     instant = parse_ts(row.get("ts"))
     model = row.get("model") or "?"
-    account = row.get("account") or "?"
+    account = shadow_identity(row.get("account")) if shadow else row.get("account") or "?"
+    client = shadow_identity(row.get("client")) if shadow else row.get("client") or "?"
     stats = dict(
         counts, api_micro=round(api * 1e6), marg_micro=round((marginal or 0) * 1e6),
         marg_unknown=int(marginal is None), api_unknown=int(unpriced or not known),
@@ -821,12 +845,20 @@ def rollup_contribution(row, defaults, models, resolved, rules):
         token_usage_unknown=int(not known), requests=1, failed=int(bool(row.get("failed"))),
         rate_limited=int(is_rate_limited(row)),
     )
-    keys = (row.get("client") or "?", model, row.get("via") or "?", account,
+    keys = (client, model, row.get("via") or "?", account,
             (row.get("provider") or "?", account), project_of(row, rules))
     return stats, row.get("accounting_status"), keys, tokens if unpriced else 0, source, instant.timestamp() if instant else None
 
 def add_contribution(bucket, contribution):
     stats, status, keys, unpriced_tokens, source, epoch = contribution
+    if "shadow" in bucket:
+        counts = {**stats, "untimed_requests": int(epoch is None)}
+        if status in UNRECONCILED_STATUSES:
+            counts = {"untimed_requests": counts["untimed_requests"],
+                      **{f"{status}_{field}": counts[field] for field in SHADOW_UNRESOLVED_COUNTS}}
+        for dim, key in zip(("summary", *SHADOW_DIMENSIONS), ("", keys[0], keys[1], keys[3])):
+            bucket["shadow"][dim][key].update(counts)
+        return
     if status in UNRECONCILED_STATUSES:
         unresolved = bucket["unreconciled"]
         unresolved.update(stats)
@@ -858,28 +890,58 @@ def rollup_dates(today, now, days):
     first_day = min(cutoff, month + "-01", local_day(window_start.isoformat()))
     return month, window_start, cutoff, first_day
 
-def rollup(defaults, models, days=30, projects=None):
+def rollup(defaults, models, days=30, projects=None, *, end=None, shadow=False):
     """Resolve and aggregate a full ledger snapshot without a persistent cache."""
-    today, now = local_day(), utc_now()
+    today, now = (local_day(end.isoformat()), end) if end is not None else (local_day(), utc_now())
     month, window_start, cutoff, first_day = rollup_dates(today, now, days)
-    periods = {name: usage_bucket() for name in ("today", "month", "last_24h")}
+    periods = {name: usage_bucket(shadow) for name in ("today", "month", "last_24h")}
     per_day = collections.defaultdict(collections.Counter)
     rules = load_projects() if projects is None else projects
     resolved = {}
-    for row in rows_for(None, start=date.fromisoformat(first_day), end=date.fromisoformat(today)):
-        day = local_day(row.get("ts"))
+    for row in rows_for(None, start=date.fromisoformat(first_day), end=date.fromisoformat(today), shadow=shadow):
+        day = today if row.get("ts") is None else local_day(row["ts"])
         if not day or day > today:
             continue
-        contribution = rollup_contribution(row, defaults, models, resolved, rules)
+        contribution = rollup_contribution(row, defaults, models, resolved, rules, shadow)
         stats, status, _, _, _, epoch = contribution
-        if day >= cutoff and status not in UNRECONCILED_STATUSES:
+        if end is not None and epoch is not None and epoch >= end.timestamp():
+            continue
+        if not shadow and day >= cutoff and status not in UNRECONCILED_STATUSES:
             per_day[day].update(stats)
         selected = (("today", day == today), ("month", day.startswith(month + "-")),
                     ("last_24h", epoch is not None and epoch >= window_start.timestamp()))
         for name, chosen in selected:
             if chosen:
                 add_contribution(periods[name], contribution)
+    if shadow:
+        return render_shadow(periods, now)
     return render_rollup(periods, per_day, today, now, month, window_start, cutoff, rules)
+
+
+def render_shadow(periods, now):
+    def metrics(counts):
+        unresolved = {f"{status}_{field}": str(counts[f"{status}_{field}"])
+                      for status in (UNRECONCILED_NATIVE, UNRECONCILED_LEGACY)
+                      for field in SHADOW_UNRESOLVED_COUNTS}
+        incomplete = counts["api_unknown"] or any(counts[f"{status}_requests"] for status in UNRECONCILED_STATUSES)
+        return {
+            "confirmed_requests": str(counts["requests"]),
+            **{field: str(counts[field]) for field in SHADOW_COUNTS},
+            **unresolved,
+            "priced_api_micros": str(counts["api_micro"]) if counts["requests"] > counts["api_unknown"] else None,
+            "estimated_api_micros": str(counts["est_micro"]) if counts["est_requests"] else None,
+            "api_equivalent_micros": None if incomplete else str(counts["api_micro"]),
+        }
+
+    report = {"generated": now.isoformat()}
+    for window, bucket in periods.items():
+        groups = bucket["shadow"]
+        report[window] = {
+            "summary": metrics(groups["summary"][""]),
+            **{f"by_{dim}": {key: metrics(counts) for key, counts in groups[dim].items()}
+               for dim in SHADOW_DIMENSIONS},
+        }
+    return report
 
 def render_rollup(periods, per_day, today, now, month, window_start, cutoff, rules):
     def amounts(counter):
@@ -957,6 +1019,8 @@ ROLLUP_STATE_SUFFIX = ".v1.state.sqlite"
 ROLLUP_COMPONENT_LIMIT = 50_000
 
 def encode_bucket(bucket):
+    if "shadow" in bucket:
+        return json.dumps(bucket, separators=(",", ":"), ensure_ascii=False)
     wire = dict(bucket)
     for field in BUCKET_GROUPS:
         wire[field] = {dim: list(values.items()) for dim, values in bucket[field].items()}
@@ -964,6 +1028,11 @@ def encode_bucket(bucket):
 
 def merge_bucket(target, encoded):
     source = json.loads(encoded)
+    if "shadow" in target:
+        for dim, groups in source["shadow"].items():
+            for key, counts in groups.items():
+                target["shadow"][dim][key].update(counts)
+        return
     for field in ("total", "unreconciled", "unpriced"):
         target[field].update(source[field])
     for model, counts in source["estimated"].items():
@@ -1017,17 +1086,19 @@ def routing_stamp():
             state.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
     return json.dumps(state)
 
-def rollup_state_signature(defaults, models, rules, keymap):
+def rollup_state_signature(defaults, models, rules, keymap, shadow=False):
     # Invalidate derived state on semantic input changes, without storing any keymap values here.
     digest = hashlib.sha256(Path(__file__).read_bytes())
-    digest.update(json.dumps([str(REPORT_TZ), defaults, models, rules, keymap], sort_keys=True, default=str).encode())
+    digest.update(json.dumps([str(REPORT_TZ), defaults, models, rules, keymap, shadow],
+                             sort_keys=True, default=str).encode())
     return digest.hexdigest()
 
 class IncrementalRollup:
-    def __init__(self, db, scratch, defaults, models, rules, keymap):
+    def __init__(self, db, scratch, defaults, models, rules, keymap, shadow=False):
         self.db = db
         self.scratch = scratch
         self.defaults, self.models, self.rules, self.keymap = defaults, models, rules, keymap
+        self.shadow = shadow
         self.resolved_prices = {}
         self.hours_changed = set()
 
@@ -1187,7 +1258,7 @@ class IncrementalRollup:
         for (seq, original), row in zip(batch, attribute_routing(rows)):
             if row.get("via") == "direct" and row.get("native_kind") != "codex" and not row.get("account"):
                 row = dict(row, accounting_status=UNRECONCILED_NATIVE)
-            account = credential_label(row.get("account"), self.keymap)
+            account = row.get("account") if self.shadow else credential_label(row.get("account"), self.keymap)
             if account != row.get("account"):
                 row = dict(row, account=account)
             # Untimed observations belong to the current local day in the full report.
@@ -1195,7 +1266,8 @@ class IncrementalRollup:
             day = local_day(row["ts"]) if row.get("ts") is not None else ""
             if not day and row.get("ts") is not None:
                 continue
-            contribution = rollup_contribution(row, self.defaults, self.models, self.resolved_prices, self.rules)
+            contribution = rollup_contribution(row, self.defaults, self.models, self.resolved_prices,
+                                               self.rules, self.shadow)
             epoch = contribution[-1]
             hour = int(epoch // 3600) if epoch is not None else UNTIMED_HOUR
             packed = json.dumps(contribution, separators=(",", ":"), ensure_ascii=False)
@@ -1212,7 +1284,7 @@ class IncrementalRollup:
             self.save_projected([(seq, json.loads(row)) for seq, row in batch])
 
     def accumulate(self, rows):
-        bucket = usage_bucket()
+        bucket = usage_bucket(self.shadow)
         for (packed,) in rows:
             add_contribution(bucket, json.loads(packed))
         return bucket
@@ -1225,57 +1297,79 @@ class IncrementalRollup:
             rows = self.db.execute("SELECT contribution FROM retained WHERE day = ? AND hour = ? ORDER BY seq",
                                    (day, hour))
             bucket = self.accumulate(rows)
-            if bucket["total"] or bucket["unreconciled"]:
+            if bucket_has_usage(bucket):
                 self.db.execute("REPLACE INTO hours VALUES (?, ?, ?)", (day, hour, encode_bucket(bucket)))
             else:
                 self.db.execute("DELETE FROM hours WHERE day = ? AND hour = ?", (day, hour))
         for day in sorted({day for day, _ in self.hours_changed}):
-            bucket = usage_bucket()
+            bucket = usage_bucket(self.shadow)
             for (payload,) in self.db.execute("SELECT payload FROM hours WHERE day = ? ORDER BY hour", (day,)):
                 merge_bucket(bucket, payload)
-            if bucket["total"] or bucket["unreconciled"]:
+            if bucket_has_usage(bucket):
                 self.db.execute("REPLACE INTO days VALUES (?, ?)", (day, encode_bucket(bucket)))
             else:
                 self.db.execute("DELETE FROM days WHERE day = ?", (day,))
 
-    def result(self, today, now, month, window_start, cutoff, first_day):
-        periods = {name: usage_bucket() for name in ("today", "month", "last_24h")}
+    def result(self, today, now, month, window_start, cutoff, first_day, *, end=None):
+        periods = {name: usage_bucket(self.shadow) for name in ("today", "month", "last_24h")}
         per_day = collections.defaultdict(collections.Counter)
         for day, payload in self.db.execute("SELECT day, payload FROM days WHERE day = '' OR day BETWEEN ? AND ?",
                                             (first_day, today)):
+            if end is not None and day == today:
+                continue
             day = day or today
             if day == today:
                 merge_bucket(periods["today"], payload)
             if day.startswith(month + "-"):
                 merge_bucket(periods["month"], payload)
-            if day >= cutoff:
+            if not self.shadow and day >= cutoff:
                 counts = json.loads(payload)["total"]
                 if counts:
                     per_day[day].update(counts)
 
-        # Merge complete hours. Only the boundary hour must be read at event granularity
-        # because the rolling window ends at the current second, not a calendar boundary.
+        if end is not None:
+            upper = int(end.timestamp() // 3600)
+            for (payload,) in self.db.execute("SELECT payload FROM hours WHERE day = ? AND hour < ?", (today, upper)):
+                for name in ("today", "month"):
+                    merge_bucket(periods[name], payload)
+            for (packed,) in self.db.execute(
+                    "SELECT contribution FROM retained WHERE day = ? AND hour = ? AND epoch < ?",
+                    (today, upper, end.timestamp())):
+                for name in ("today", "month"):
+                    add_contribution(periods[name], json.loads(packed))
+
+        # Merge complete hours. Only boundary hours need event-level reads.
+        # Legacy live reports have no explicit upper bound.
         start = window_start.timestamp()
         boundary = int(start // 3600)
-        for (payload,) in self.db.execute("SELECT payload FROM hours WHERE hour > ? AND day <= ?", (boundary, today)):
+        stop = int(end.timestamp() // 3600) if end is not None else 2 ** 63 - 1
+        for (payload,) in self.db.execute(
+                "SELECT payload FROM hours WHERE hour > ? AND hour < ? AND day <= ?", (boundary, stop, today)):
             merge_bucket(periods["last_24h"], payload)
         for (packed,) in self.db.execute(
             "SELECT contribution FROM retained INDEXED BY retained_epoch "
             "WHERE hour = ? AND epoch >= ? AND day <= ? ORDER BY seq",
             (boundary, start, today)):
             add_contribution(periods["last_24h"], json.loads(packed))
+        if end is not None:
+            for (packed,) in self.db.execute(
+                    "SELECT contribution FROM retained WHERE hour = ? AND epoch < ? AND day <= ?",
+                    (stop, end.timestamp(), today)):
+                add_contribution(periods["last_24h"], json.loads(packed))
+        if self.shadow:
+            return render_shadow(periods, now)
         return render_rollup(periods, per_day, today, now, month, window_start, cutoff, self.rules)
 
-def incremental_rollup(state_path, defaults, models, days=30, projects=None):
+def incremental_rollup(state_path, defaults, models, days=30, projects=None, *, end=None, shadow=False):
     """Transactionally update a private, rebuildable projection of the ledger."""
-    today, now = local_day(), utc_now()
+    today, now = (local_day(end.isoformat()), end) if end is not None else (local_day(), utc_now())
     month, window_start, cutoff, first_day = rollup_dates(today, now, days)
     if not os.path.isdir(LEDGER_DIR):
         raise FileNotFoundError("Token ledger source is unavailable")
     paths = dict(ledger_files(date.fromisoformat(first_day), date.fromisoformat(today)))
     rules = load_projects() if projects is None else projects
     keymap = load_keymap()
-    signature = rollup_state_signature(defaults, models, rules, keymap)
+    signature = rollup_state_signature(defaults, models, rules, keymap, shadow)
     route_stamp = routing_stamp()
     state = Path(state_path).expanduser().absolute()
     fd = os.open(state, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -1291,7 +1385,7 @@ def incremental_rollup(state_path, defaults, models, days=30, projects=None):
         db.executescript(ROLLUP_STATE_SCHEMA)
         with db:
             db.execute("BEGIN IMMEDIATE")
-            cache = IncrementalRollup(db, state.parent, defaults, models, rules, keymap)
+            cache = IncrementalRollup(db, state.parent, defaults, models, rules, keymap, shadow)
             first = cache.append(paths) if cache.metadata("signature") == signature else None
             full = first is None
             if full:
@@ -1307,7 +1401,7 @@ def incremental_rollup(state_path, defaults, models, days=30, projects=None):
             cache.update_aggregates(full=full)
             cache.set_metadata("signature", signature)
             cache.set_metadata("routing", route_stamp)
-            return cache.result(today, now, month, window_start, cutoff, first_day)
+            return cache.result(today, now, month, window_start, cutoff, first_day, end=end)
     finally:
         db.close()
 
@@ -1318,8 +1412,19 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--rollup", action="store_true", help="full dashboard payload on stdout")
     ap.add_argument("--rollup-state", help="private SQLite state path for an incremental rollup")
+    ap.add_argument("--shadow-end", help="generate a shadow rollup as of this ISO timestamp, using pricing JSON on stdin")
     args = ap.parse_args()
 
+    if args.shadow_end:
+        end = parse_ts(args.shadow_end)
+        if not args.rollup or end is None:
+            ap.error("--shadow-end requires --rollup and a valid ISO timestamp")
+        pricing = json.load(sys.stdin)
+        opts = {"end": end, "shadow": True}
+        d, m = pricing["defaults"], pricing["models"]
+        output = (incremental_rollup(args.rollup_state, d, m, **opts) if args.rollup_state else rollup(d, m, **opts))
+        print(json.dumps(output, ensure_ascii=False))
+        return
     if args.rollup:
         d, m = load_pricing()
         state = args.rollup_state

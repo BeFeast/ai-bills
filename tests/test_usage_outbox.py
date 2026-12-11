@@ -177,6 +177,22 @@ class OutboxTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tenant changed"):
             open_outbox(self.outbox, ENDPOINT, "22222222-2222-4222-8222-222222222222")
 
+    def test_permanent_error_keeps_unparseable_payload_and_does_not_stop_drain(self):
+        malformed = [b'{"wrong_field":[]}', b'{"observations":5}', b'not JSON', b'\xff']
+        with self.connect() as db:
+            with db:
+                db.executemany("INSERT INTO outbox(payload) VALUES (?)", ((value,) for value in malformed))
+                db.execute("INSERT INTO outbox(payload) VALUES (?)", (b'{"observations":[]}',))
+
+            def send(payload):
+                if payload in malformed:
+                    raise HTTPError(ENDPOINT, 400, "invalid batch", {}, None)
+
+            self.assertEqual(drain(db, send), (1, len(malformed)))
+            self.assertEqual(self.pending(db), [])
+            self.assertEqual(db.execute("SELECT observation_count, payload FROM dead_letter ORDER BY id").fetchall(),
+                             [(0, value) for value in malformed])
+
 
 if __name__ == "__main__":
     unittest.main()

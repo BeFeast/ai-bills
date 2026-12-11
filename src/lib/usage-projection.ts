@@ -149,7 +149,7 @@ async function rebuildBuckets(tx: Db, tenantId: string, timezone: string, full: 
 /** Refresh one tenant from one committed observation snapshot. The ingest writer can continue appending. */
 export async function refreshUsageProjection(db: Db, tenantId: string, { pricing, timezone }: RefreshOptions) {
   const serializedPrices = JSON.stringify(pricing);
-  const priceVersion = createHash('sha256').update(serializedPrices).digest('hex');
+  const priceVersion = usagePriceVersion(serializedPrices);
   const scratch = await mkdtemp(join(tmpdir(), 'usage-projection-'));
   try {
     return await withTenant(db, tenantId, async tx => {
@@ -192,11 +192,23 @@ export async function refreshUsageProjection(db: Db, tenantId: string, { pricing
   }
 }
 
+export function usagePriceVersion(serializedPricing: string) {
+  return createHash('sha256').update(serializedPricing).digest('hex');
+}
+
+export async function readUsageProjectionState(db: Db, tenantId: string) {
+  return withTenant(db, tenantId, async tx => {
+    const [state] = await tx.select().from(usageProjectionState).where(eq(usageProjectionState.tenantId, tenantId));
+    return state;
+  });
+}
+
 export type UsageWindowGroup = {
   dimensions: UsageDimensions;
   requests: string; failed: string; rate_limited: string; token_usage_unknown: string; api_unknown: string;
   input_uncached: string; cache_read: string; cache_write: string; output_total: string;
   priced_api_micros: string | null; estimated_api_micros: string | null; api_equivalent_micros: string | null;
+  untimed_requests?: string;
 };
 
 const bucketMetrics = sql`requests, failed, rate_limited, token_usage_unknown, api_unknown,
@@ -210,21 +222,24 @@ const windowTotals = sql`dimensions, sum(requests)::text as requests, sum(failed
   case when sum(api_unknown) = 0 and dimensions ->> 'status' is null
     then sum(priced_api_micros)::text end as api_equivalent_micros`;
 
-/** Read the local day or month to date, treating untimed attempts as belonging to the report date. */
-export async function readUsageCalendarPeriod(db: Db, tenantId: string, period: 'day' | 'month', today: string) {
+/** Read the local day or month through the report date, optionally stopping at an exclusive end on that date. */
+export async function readUsageCalendarPeriod(db: Db, tenantId: string, period: 'day' | 'month', today: string, end?: string) {
   return withTenant(db, tenantId, tx => rows<UsageWindowGroup & { untimed_requests: string }>(tx, sql`
     with bounds as (
       select date_trunc(${period}, ${today}::date::timestamp) at time zone timezone as lo,
-        (${today}::date + 1)::timestamp at time zone timezone as hi
+        ${today}::date::timestamp at time zone timezone as today_start,
+        (${today}::date + 1)::timestamp at time zone timezone as tomorrow_start
       from usage_projection_state where tenant_id = ${tenantId}
     ), pieces as (
       select dimensions, ${bucketMetrics}, 0 as untimed_requests
       from usage_aggregates cross join bounds
-      where tenant_id = ${tenantId} and grain = 'day' and bucket_start >= lo and bucket_start < hi
+      where tenant_id = ${tenantId} and grain = 'day' and bucket_start >= lo
+        and bucket_start < ${end === undefined ? sql`tomorrow_start` : sql`today_start`}
       union all
-      select ${dimensions}, ${attemptMetrics}, count(*) as untimed_requests
+      select ${dimensions}, ${attemptMetrics}, count(*) filter (where observed_at is null) as untimed_requests
       from usage_attempts cross join bounds
-      where tenant_id = ${tenantId} and observed_at is null
+      where tenant_id = ${tenantId} and (observed_at is null ${end === undefined ? sql`` : sql`
+        or (observed_at >= today_start and observed_at < least(${end}::timestamptz, tomorrow_start))`})
       group by 1
     )
     select ${windowTotals}, sum(untimed_requests)::text as untimed_requests

@@ -1,11 +1,16 @@
 """Recovery tests for the JSONL history importer using synthetic ledgers and deliveries."""
-from contextlib import closing
+from contextlib import closing, redirect_stdout, redirect_stderr
 from hashlib import sha256
+import io
 import json
+import os
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 BACKFILL = runpy.run_path(str(Path(__file__).resolve().parents[1] / "collector" / "ai-usage-backfill"))
 INGEST = BACKFILL["INGEST"]
@@ -55,10 +60,14 @@ class BackfillTest(unittest.TestCase):
         with self.source.open("ab") as source:
             source.write(b"\n" + self.valid)
 
-        self.assertTrue(self.run_history(commit, max_batches=1))
+        result = self.run_history(commit, max_batches=1)
+        self.assertFalse(result.done)
+        self.assertEqual((result.delivered, result.dead_lettered), (1, 0))
         self.assertEqual(sent[0], sent[1])
+        self.assertEqual(len(delivered), 250)
+        self.assertTrue(self.run_history(commit, max_batches=1).done)
         self.assertEqual(len(delivered), 251)
-        self.assertTrue(self.run_history(commit))
+        self.assertTrue(self.run_history(commit).done)
         self.assertEqual(len(sent), 3)
         with self.connect() as db:
             self.assertEqual(list(BACKFILL["report"](db)), [
@@ -78,7 +87,7 @@ class BackfillTest(unittest.TestCase):
             self.assertEqual(INGEST["capture"](live, other, self.partition), 250)
             INGEST["drain"](live, commit)
         self.assertEqual(len(delivered), 251)
-        self.assertTrue(self.run_history(commit, extend=True))
+        self.assertTrue(self.run_history(commit, extend=True).done)
         self.assertEqual(len(delivered), 253)
         with self.connect() as db:
             self.assertIn({
@@ -102,7 +111,7 @@ class BackfillTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM backfill_rejections").fetchone(), (0,))
             db.execute("DROP TRIGGER fail")
         sends = []
-        self.assertTrue(self.run_history(sends.append))
+        self.assertTrue(self.run_history(sends.append).done)
         self.assertEqual(len(sends), 1)
 
     def test_resume_refuses_a_mutated_prefix_before_resending(self):
@@ -113,7 +122,7 @@ class BackfillTest(unittest.TestCase):
             source.seek(3)
             source.write(b"x")
         with self.assertRaisesRegex(ValueError, "checksum mismatch"):
-            self.run_history(lambda _: self.fail("sent from an invalidated snapshot"))
+            self.run_history(lambda _: self.fail("sent from an invalidated snapshot"), max_batches=1)
         with self.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone(), (1,))
 
@@ -124,7 +133,7 @@ class BackfillTest(unittest.TestCase):
         ]
         self.source.write_bytes(b"".join(invalid) + self.valid)
         sends = []
-        self.assertTrue(self.run_history(sends.append))
+        self.assertTrue(self.run_history(sends.append).done)
         self.assertEqual(len(json.loads(sends[0])["observations"]), 1)
         with self.connect() as db:
             issues = list(BACKFILL["report"](db))[2:]
@@ -144,7 +153,7 @@ class BackfillTest(unittest.TestCase):
         ]
         self.source.write_bytes(b"".join(rows))
         history, live = [], []
-        self.assertTrue(self.run_history(history.append))
+        self.assertTrue(self.run_history(history.append).done)
         with closing(INGEST["open_outbox"](self.root / "live.sqlite", ENDPOINT, TENANT)) as db:
             self.assertEqual(INGEST["capture"](db, self.source, self.partition), len(rows))
             INGEST["drain"](db, live.append)
@@ -157,6 +166,45 @@ class BackfillTest(unittest.TestCase):
             "omitted_token_count", "omitted_token_count", "omitted_token_count", "omitted_token_count",
             "invalid_observation_field", "unusable_timestamp", "invalid_terminal_marker",
         ])
+
+    def cli(self, *args):
+        with patch.object(sys, "argv", ["ai-usage-backfill", "--state", str(self.outbox), *args]), \
+                redirect_stdout(io.StringIO()) as stdout:
+            return BACKFILL["main"](), stdout.getvalue()
+
+    def test_cli_reports_new_dead_letters_and_then_recovers(self):
+        self.source.write_bytes(self.valid * 251)
+        args = ("--endpoint", ENDPOINT, "--tenant", TENANT, "--partition", "fixture", str(self.source),
+                "--max-batches", "1")
+        conflict = HTTPError(ENDPOINT, 409, "test conflict", {}, None)
+        with patch.dict(os.environ, {"ZECORI_INGEST_TOKEN": "fixture-token"}), \
+                patch.dict(INGEST, {"deliver": lambda *args: None}):
+            with patch.dict(INGEST, {"deliver": lambda *args: (_ for _ in ()).throw(conflict)}):
+                code, output = self.cli(*args)
+                self.assertEqual(code, 2)
+                self.assertIn("pending", output)
+            self.assertEqual(self.cli(*args)[0], 0)
+            self.assertEqual(self.cli(*args)[0], 0)
+        code, output = self.cli("--report")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.splitlines()[0])["dead_letter_batches"], 1)
+
+    def test_report_reads_legacy_state_without_migrating_it(self):
+        with self.connect() as db:
+            BACKFILL["initialize"](db)
+            db.execute("DROP TABLE dead_letter")
+        code, output = self.cli("--report")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)["dead_letter_batches"], 0)
+        with closing(INGEST["sqlite3"].connect(self.outbox)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name = 'dead_letter'").fetchone())
+
+    def test_cli_rejects_nonpositive_or_noninteger_batch_limits(self):
+        for limit in ("0", "-2", "1.5"):
+            with self.subTest(limit=limit), redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as exit:
+                self.cli("--max-batches", limit)
+            self.assertEqual(exit.exception.code, 2)
+            self.assertIn("--max-batches", error.getvalue())
 
 
 if __name__ == "__main__":
