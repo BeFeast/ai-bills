@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 const panel = readFileSync('integrations/omarchy/befeast.zecori/Panel.qml', 'utf8');
 // Execute the actual QML JavaScript helpers, without requiring a running desktop or collector.
@@ -15,6 +15,24 @@ function present(payload: any, errorText = '') {
     var providers = selectedProviders(providerSummaries(accounts));
     ({ label: barLabel(), tooltip: barTooltip(), alarming: ${alarmExpression} });`, context);
 }
+
+describe('Omarchy Open Zecori action', () => {
+  const baseUrl = 'https://zecori.example.test/custom';
+
+  it.each([true, false])('closes the panel only if the browser accepts the URL (%s)', (accepted) => {
+    const openUrlExternally = vi.fn(() => accepted);
+    const close = vi.fn();
+    const result = runInNewContext(`${helpers}\nopenSite();`, {
+      root: { baseUrl, close },
+      Qt: { openUrlExternally },
+      console: { warn: vi.fn() },
+    });
+
+    expect(openUrlExternally).toHaveBeenCalledExactlyOnceWith(baseUrl);
+    expect(result).toBe(accepted);
+    expect(close).toHaveBeenCalledTimes(accepted ? 1 : 0);
+  });
+});
 
 describe('Linux bar provider averages (shared with macOS)', () => {
   for (const entry of cases) {
