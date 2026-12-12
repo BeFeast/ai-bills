@@ -36,7 +36,6 @@ describe('renewal history on the Subscriptions view', () => {
       // Viewers read the history but never get the editor that records decisions.
       expect(html.includes('aria-label="Edit ')).toBe(!readOnly);
     }
-    expect(historyHref('a b/c')).toBe('?view=subscriptions&sub=a+b%2Fc');
   });
   it('shows the opened history newest first, read-only, with who decided and what was done', () => {
     for (const readOnly of [false, true]) {
@@ -53,17 +52,95 @@ describe('renewal history on the Subscriptions view', () => {
       for (const choice of ['>Keep<', '>Downgrade<', '>Cancel<', '>Move workload<']) expect(card).not.toContain(choice);
     }
   });
-  it('reads the history address only on the Subscriptions view', () => {
+});
+
+describe('renewal history deep links', () => {
+  it('builds Subscriptions deep links with fixed param order and encoding', () => {
+    expect(historyHref('pro-a')).toBe('?view=subscriptions&sub=pro-a');
+    expect(historyHref('a b/c')).toBe('?view=subscriptions&sub=a+b%2Fc');
+    expect(historyHref('')).toBe('?view=subscriptions&sub=');
+  });
+
+  it('round-trips subscription id from href through location parsing', () => {
+    for (const id of ['pro-a', 'annual-plan', 'a b/c', 'tool+api']) {
+      const href = historyHref(id);
+      expect(historyFromLocation(href)).toBe(id);
+      expect(historyFromLocation(href.slice(1))).toBe(id);
+    }
+  });
+
+  it('parses sub only on the Subscriptions view and rejects oversize ids', () => {
     expect(historyFromLocation('?view=subscriptions&sub=pro-a')).toBe('pro-a');
     expect(historyFromLocation('?view=usage&sub=pro-a')).toBeNull();
     expect(historyFromLocation('?view=subscriptions')).toBeNull();
+    expect(historyFromLocation('?view=subscriptions&sub=')).toBeNull();
+    expect(historyFromLocation(`?view=subscriptions&sub=${'x'.repeat(200)}`)).toBe('x'.repeat(200));
     expect(historyFromLocation(`?view=subscriptions&sub=${'x'.repeat(201)}`)).toBeNull();
   });
-  it('describes every event kind', () => {
+});
+
+describe('historyEvent labels', () => {
+  it('describes card and reminder delivery rows', () => {
+    expect(historyEvent(entry({ kind: 'card_sent' }))).toEqual({ main: 'Decision card sent', sub: 'Telegram' });
+    expect(historyEvent(entry({ kind: 'card_delivered' }))).toEqual({ main: 'Card delivered', sub: 'Telegram' });
+    expect(historyEvent(entry({ kind: 'card_delivered', deliveryUnknown: true }))).toEqual({
+      main: 'Card delivery unknown',
+      sub: 'The send timed out; it may not have arrived',
+    });
+    expect(historyEvent(entry({ kind: 'reminder_sent' }))).toEqual({ main: 'Reminder sent', sub: 'Telegram, one day before the charge' });
+    expect(historyEvent(entry({ kind: 'reminder_delivered' }))).toEqual({ main: 'Reminder delivered', sub: 'Telegram' });
     expect(historyEvent(entry({ kind: 'reminder_delivered', deliveryUnknown: true })).main).toBe('Reminder delivery unknown');
+  });
+
+  it('describes resends, acknowledgements and execution reports', () => {
     expect(historyEvent(entry({ kind: 'resend', attempt: 2 }))).toEqual({ main: 'Message sent again', sub: 'Attempt 2' });
-    expect(historyEvent(entry({ kind: 'execution', state: 'pool_disabled', pool: 'pool-a', decisionChoice: 'move' }))).toEqual({ main: 'Pool pool-a disabled', sub: 'For Move workload' });
-    expect(historyEvent(entry({ kind: 'decision', choice: 'downgrade', source: 'link', targetPlan: 'Plus' })).sub).toBe('From the Telegram card · target plan Plus');
-    expect(historyEvent(entry({ kind: 'acknowledged', decisionChoice: 'keep' })).sub).toBe('Shows the decision (Keep)');
+    expect(historyEvent(entry({ kind: 'resend' }))).toEqual({ main: 'Message sent again', sub: null });
+    expect(historyEvent(entry({ kind: 'acknowledged', decisionChoice: 'keep' }))).toEqual({
+      main: 'Telegram message updated',
+      sub: 'Shows the decision (Keep)',
+    });
+    expect(historyEvent(entry({ kind: 'execution', state: 'started', decisionChoice: 'cancel' }))).toEqual({
+      main: 'Execution started',
+      sub: 'For Cancel',
+    });
+    expect(historyEvent(entry({ kind: 'execution', state: 'task_created' }))).toEqual({ main: 'Task created for an agent', sub: null });
+    expect(historyEvent(entry({ kind: 'execution', state: 'pool_disabled', pool: 'pool-a', decisionChoice: 'move' }))).toEqual({
+      main: 'Pool pool-a disabled',
+      sub: 'For Move workload',
+    });
+    expect(historyEvent(entry({ kind: 'execution', state: 'done', result: 'cancelled', decisionChoice: 'cancel' }))).toEqual({
+      main: 'Done: cancelled',
+      sub: 'For Cancel',
+    });
+    expect(historyEvent(entry({ kind: 'execution', state: 'other' }))).toEqual({ main: 'Execution report', sub: null });
+  });
+
+  it('describes decisions with source, actor and targets', () => {
+    expect(historyEvent(entry({ kind: 'decision', choice: 'keep', source: 'dashboard', actor: 'owner@example.test' }))).toEqual({
+      main: 'Decision: Keep',
+      sub: 'In Zecori by owner@example.test',
+    });
+    expect(historyEvent(entry({ kind: 'decision', choice: 'downgrade', source: 'link', targetPlan: 'Plus' }))).toEqual({
+      main: 'Decision: Downgrade',
+      sub: 'From the Telegram card · target plan Plus',
+    });
+    expect(historyEvent(entry({
+      kind: 'decision',
+      choice: 'move',
+      source: 'default',
+      actor: 'zecori',
+      reason: 'No answer by the charge date',
+    }))).toEqual({
+      main: 'Decision: Move workload',
+      sub: 'By default: no answer by the charge date',
+    });
+    expect(historyEvent(entry({ kind: 'decision', choice: 'keep', source: 'link' }))).toEqual({
+      main: 'Decision: Keep',
+      sub: 'From the Telegram card',
+    });
+    expect(historyEvent(entry({ kind: 'decision', choice: 'cancel', source: 'collector', targetPools: ['a', 'b'] }))).toEqual({
+      main: 'Decision: Cancel',
+      sub: 'collector · target pools a, b',
+    });
   });
 });
